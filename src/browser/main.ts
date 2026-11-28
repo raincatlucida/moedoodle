@@ -57,6 +57,7 @@ function send(command: Command) {
 
 const painter = new DrawingCanvas(canvas, send)
 const drawingTools = setupDrawingTools(painter, canvas)
+canvas.addEventListener('boardchange', renderLocalSidebar)
 
 const replay = createReplayController({
   painter,

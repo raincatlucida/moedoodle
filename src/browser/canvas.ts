@@ -314,6 +314,7 @@ export class DrawingCanvas {
     this.marks.clear()
     this.invalidateSettled()
     this.schedule()
+    this.canvas.dispatchEvent(new CustomEvent('boardchange'))
   }
 
   undo() {
@@ -329,12 +330,14 @@ export class DrawingCanvas {
       this.localRedo.push(entry)
       this.invalidateSettled()
       this.schedule()
+      this.canvas.dispatchEvent(new CustomEvent('boardchange'))
       return
     }
     this.marks.delete(entry.mark.id)
     this.localRedo.push(entry)
     this.invalidateSettled()
     this.schedule()
+    this.canvas.dispatchEvent(new CustomEvent('boardchange'))
   }
 
   redo() {
@@ -350,11 +353,13 @@ export class DrawingCanvas {
       this.marks.clear()
       this.invalidateSettled()
       this.schedule()
+      this.canvas.dispatchEvent(new CustomEvent('boardchange'))
       return
     }
     this.marks.set(entry.mark.id, structuredClone(entry.mark))
     this.localUndo.push(entry)
     this.schedule()
+    this.canvas.dispatchEvent(new CustomEvent('boardchange'))
   }
 
   setPenOnly(enabled: boolean) {
@@ -748,6 +753,7 @@ export class DrawingCanvas {
     } else this.removePreview(mark.id)
     if (this.canvas.hasPointerCapture(gesture.pointer)) this.canvas.releasePointerCapture(gesture.pointer)
     this.schedule()
+    if (this.local) this.canvas.dispatchEvent(new CustomEvent('boardchange'))
   }
 
   private watchPreview(mark: Mark) {
