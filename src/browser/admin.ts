@@ -573,13 +573,23 @@ export function setupAdmin(host: AdminHost) {
       const selectedIds = new Set<number>()
       const toolbar = document.createElement('div')
       toolbar.className = 'admin-toolbar'
+      const batchFeatureBtn = makeButton('批量同意精选', () => {
+        if (!selectedIds.size) return
+        void manage({ type: 'review-batch-feature', ids: [...selectedIds], enabled: true }).catch(showError)
+      })
+      const batchUnfeatureBtn = makeButton('批量取消精选', () => {
+        if (!selectedIds.size) return
+        void manage({ type: 'review-batch-feature', ids: [...selectedIds], enabled: false }).catch(showError)
+      })
       const batchDeleteBtn = makeButton('批量删除所选', () => {
         if (!selectedIds.size) return
-        if (!window.confirm(`确认删除选中的 ${selectedIds.size} 条云端复盘？`)) return
+        if (!window.confirm(`确认删除选中的 ${selectedIds.size} 条投稿/精选？`)) return
         void manage({ type: 'review-batch-remove', ids: [...selectedIds] }).catch(showError)
       })
+      batchFeatureBtn.disabled = true
+      batchUnfeatureBtn.disabled = true
       batchDeleteBtn.disabled = true
-      toolbar.append(document.createTextNode(`共 ${data.reviews.length} 条云端复盘`), batchDeleteBtn)
+      toolbar.append(document.createTextNode(`共 ${data.reviews.length} 条投稿与精选`), batchFeatureBtn, batchUnfeatureBtn, batchDeleteBtn)
 
       const tableWrap = document.createElement('div')
       tableWrap.className = 'admin-table-wrap'
@@ -591,8 +601,13 @@ export function setupAdmin(host: AdminHost) {
       checkAll.type = 'checkbox'
       const rowChecks: HTMLInputElement[] = []
       const syncSel = () => {
-        batchDeleteBtn.disabled = !selectedIds.size
-        batchDeleteBtn.textContent = selectedIds.size ? `批量删除 (${selectedIds.size})` : '批量删除所选'
+        const count = selectedIds.size
+        batchFeatureBtn.disabled = !count
+        batchUnfeatureBtn.disabled = !count
+        batchDeleteBtn.disabled = !count
+        batchFeatureBtn.textContent = count ? `批量同意精选 (${count})` : '批量同意精选'
+        batchUnfeatureBtn.textContent = count ? `批量取消精选 (${count})` : '批量取消精选'
+        batchDeleteBtn.textContent = count ? `批量删除 (${count})` : '批量删除所选'
       }
       checkAll.addEventListener('change', () => {
         selectedIds.clear()

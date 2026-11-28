@@ -557,7 +557,7 @@ export class Store {
         LEFT JOIN rankings ON accounts.id = rankings.account
         ORDER BY accounts.rowid DESC LIMIT 500
       `).all(),
-      reviews: this.db.prepare('SELECT id, title, answer, createdAt, featured, mode, author, roomCode, submissionReason, submitted FROM web_reviews ORDER BY submitted DESC, id DESC LIMIT 200').all(),
+      reviews: this.db.prepare('SELECT id, title, answer, createdAt, featured, mode, author, roomCode, submissionReason, submitted FROM web_reviews WHERE submitted = 1 OR featured = 1 ORDER BY featured ASC, submitted DESC, id DESC LIMIT 200').all(),
       words: this.words('全部'),
     }
   }
@@ -632,6 +632,20 @@ export class Store {
       throw error
     }
     return removed
+  }
+
+  batchFeatureReviews(ids: number[], featured: boolean) {
+    const stmt = this.db.prepare('UPDATE web_reviews SET featured = ? WHERE id = ?')
+    let updated = 0
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const id of ids) updated += Number(stmt.run(Number(featured), id).changes)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+    return updated
   }
 
   close() { this.db.close() }

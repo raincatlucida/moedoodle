@@ -767,22 +767,37 @@ test('keeps gallery submission reason private to admin and publishes when featur
   assert.equal(submitRes.response.status, 201)
   const reviewId = submitRes.data.review.id
 
+  // 未投稿且未精选的普通云端复盘不应出现在管理后台“历史与精选”列表中
+  const ordinaryRes = await request<{ review: Review }>(host.origin, '/api/reviews', {
+    cookie: authorCookie,
+    body: {
+      title: '普通本地同步复盘',
+      answer: '苹果',
+      marks: [{ id: randomUUID(), pen: { brush: 'round', color: '#152633', width: 6 }, points: [[0.2, 0.3, 0.5]], complete: true }],
+    },
+  })
+  assert.equal(ordinaryRes.response.status, 201)
+  const ordinaryId = ordinaryRes.data.review.id
+
   // 公开画廊此时不应包含未精选投稿
   const beforeFeatured = await request<{ reviews: Review[] }>(host.origin, '/api/reviews?featured=1')
   assert.equal(beforeFeatured.data.reviews.length, 0)
 
-  // 管理员可见投稿标记与原因，并可批量设为精选或删除词库
+  // 管理员可见投稿标记与原因，且不包含普通未投稿/未精选复盘
   const adminOverview = await request<{ reviews: (Review & { submissionReason?: string; submitted?: number })[] }>(
     host.origin, '/api/admin', { cookie: adminCookie },
   )
   const item = adminOverview.data.reviews.find(r => r.id === reviewId)
   assert.equal(item?.submitted, 1)
   assert.equal(item?.submissionReason, '这是我的秘密投稿理由')
+  assert.equal(adminOverview.data.reviews.some(r => r.id === ordinaryId), false)
 
-  await request(host.origin, '/api/admin/action', {
+  // 批量同意精选与批量取消精选
+  const batchFeatureRes = await request(host.origin, '/api/admin/action', {
     cookie: adminCookie,
-    body: { type: 'feature', id: reviewId, enabled: true },
+    body: { type: 'review-batch-feature', ids: [reviewId], enabled: true },
   })
+  assert.equal(batchFeatureRes.response.status, 200)
 
   // 设为精选后公开可见，且不泄露 submissionReason
   const afterFeatured = await request<{ reviews: (Review & { submissionReason?: string })[] }>(
