@@ -31,7 +31,7 @@ export function createReplayController(host: ReplayHost) {
   let replayPointIndex = 0
   let replayPlaying = false
   let replayNextAt = 0
-  let returnTarget: 'reviews' | 'admin' | 'lobby' = 'reviews'
+  let returnTarget: 'reviews' | 'admin' | 'lobby' | 'gallery' = 'reviews'
   let matchReplayBoard: Mark[] | undefined
   let currentReview: LocalReview | undefined
 
@@ -144,7 +144,7 @@ export function createReplayController(host: ReplayHost) {
       host.showProgress(0)
     } else {
       const current = host.getView()
-      returnTarget = current === 'admin' || current === 'lobby' ? current : 'reviews'
+      returnTarget = current === 'admin' || current === 'lobby' || current === 'gallery' ? current : 'reviews'
       host.setupStudio('replay', review.title)
       host.setInvite()
     }
@@ -164,7 +164,7 @@ export function createReplayController(host: ReplayHost) {
   async function openCloud(id: number) {
     const origin = host.getView()
     const { review } = await api<{ review: Review & { marks: Mark[] } }>('reviews/' + id)
-    if (!['reviews', 'admin', 'lobby'].includes(origin) || origin !== host.getView()) return
+    if (!['reviews', 'admin', 'lobby', 'gallery'].includes(origin) || origin !== host.getView()) return
     play({ title: review.title, answer: review.answer, marks: review.marks, createdAt: review.createdAt })
   }
 

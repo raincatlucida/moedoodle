@@ -1042,6 +1042,7 @@ bind('leave', () => {
       return
     }
     const target = replay.getReturnTarget()
+    if (target === 'gallery') { void showGallery().catch(showError); return }
     show(target)
     if (target === 'admin') void admin.renderAdmin().catch(showError)
     else if (target === 'reviews') void replay.loadReviews(true).catch(showError)

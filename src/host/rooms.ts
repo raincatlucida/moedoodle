@@ -362,7 +362,7 @@ export class Room {
     if (guess === candidate) return true
     const g = [...guess]
     const c = [...candidate]
-    if (c.length < 3 || Math.abs(g.length - c.length) > 1) return false
+    if (c.length < 4 || Math.abs(g.length - c.length) > 1) return false
     // 允许长词差 1 个字（插入/删除/替换）也视为同义相近词命中。
     let i = 0
     let j = 0

@@ -700,3 +700,108 @@ test('verifies an email with a private, single-use code for the bound address', 
   assert.deepEqual((await verify(delivered[1].token)).data, { email: 'old@example.test', verified: true })
   assert.equal((await verify(delivered[1].token)).response.status, 400)
 })
+
+test('awards 2 points for half-match and completes to 5 points for full or near-match', async t => {
+  const host = await startHost(':memory:', 'dist/site')
+  t.after(() => host.close())
+  const artistUser = await guest(host.origin, '画手')
+  const guesserUser = await guest(host.origin, '猜词人')
+  const artist = await openSocket(t, host.origin, artistUser.cookie)
+  const guesser = await openSocket(t, host.origin, guesserUser.cookie)
+
+  const room = (await request<{ room: RoomSummary }>(host.origin, '/api/rooms', {
+    cookie: artistUser.cookie,
+    body: {
+      title: '计分测试', mode: 'guess', capacity: 4, rounds: 1, seconds: 45,
+      wordSource: 'private', privateWords: [{ word: '长颈鹿', aliases: ['麒麟鹿'] }],
+    },
+  })).data.room
+  artist.send({ type: 'join', room: room.id, password: '' })
+  guesser.send({ type: 'join', room: room.id, password: '' })
+  await artist.event('state', event => event.state.players.filter(p => p.online).length === 2)
+  artist.send({ type: 'start' })
+  await Promise.all([
+    artist.event('state', event => event.state.phase === 'drawing'),
+    guesser.event('state', event => event.state.phase === 'drawing'),
+  ])
+
+  // 猜出“长颈”（命中 2/3 字 >= 一半），获得 2 分
+  guesser.send({ type: 'chat', text: '长颈' })
+  const halfState = await guesser.event('state', event => event.state.players.some(p => p.score === 2))
+  assert.equal(halfState.state.players.find(p => p.id === guesserUser.user.id)?.score, 2)
+
+  // 再次猜半对不重复加分
+  guesser.send({ type: 'chat', text: '颈鹿' })
+  await guesser.event('guess-feedback', event => event.feedback === 'close')
+
+  // 补全猜对（或相近词），补 +3 分至满分 5 分，画师得 3 分
+  guesser.send({ type: 'chat', text: '长颈鹿' })
+  const reveal = await guesser.event('state', event => event.state.phase === 'reveal')
+  assert.equal(reveal.state.players.find(p => p.id === guesserUser.user.id)?.score, 5)
+  assert.equal(reveal.state.players.find(p => p.id === artistUser.user.id)?.score, 3)
+})
+
+test('keeps gallery submission reason private to admin and publishes when featured', async t => {
+  const token = 'setup-secret-token-for-testing-24chars'
+  const host = await startHost(':memory:', 'dist/site', { setupToken: token })
+  t.after(() => host.close())
+  const adminRes = await request(host.origin, '/api/auth/setup-admin', {
+    body: { name: '管理员', username: 'admin1', password: 'admin-password', token },
+  })
+  assert.equal(adminRes.response.status, 200)
+  const adminCookie = sessionCookie(adminRes.response)
+  const authorRes = await request(host.origin, '/api/auth/register', {
+    body: { name: '小画家', username: 'painter1', password: 'painter-password' },
+  })
+  const authorCookie = sessionCookie(authorRes.response)
+
+  const submitRes = await request<{ review: Review }>(host.origin, '/api/reviews/submit', {
+    cookie: authorCookie,
+    body: {
+      title: '星空下的猫',
+      reason: '这是我的秘密投稿理由',
+      answer: '小猫',
+      marks: [{ id: randomUUID(), pen: { brush: 'round', color: '#152633', width: 6 }, points: [[0.1, 0.2, 0.5]], complete: true }],
+    },
+  })
+  assert.equal(submitRes.response.status, 201)
+  const reviewId = submitRes.data.review.id
+
+  // 公开画廊此时不应包含未精选投稿
+  const beforeFeatured = await request<{ reviews: Review[] }>(host.origin, '/api/reviews?featured=1')
+  assert.equal(beforeFeatured.data.reviews.length, 0)
+
+  // 管理员可见投稿标记与原因，并可批量设为精选或删除词库
+  const adminOverview = await request<{ reviews: (Review & { submissionReason?: string; submitted?: number })[] }>(
+    host.origin, '/api/admin', { cookie: adminCookie },
+  )
+  const item = adminOverview.data.reviews.find(r => r.id === reviewId)
+  assert.equal(item?.submitted, 1)
+  assert.equal(item?.submissionReason, '这是我的秘密投稿理由')
+
+  await request(host.origin, '/api/admin/action', {
+    cookie: adminCookie,
+    body: { type: 'feature', id: reviewId, enabled: true },
+  })
+
+  // 设为精选后公开可见，且不泄露 submissionReason
+  const afterFeatured = await request<{ reviews: (Review & { submissionReason?: string })[] }>(
+    host.origin, '/api/reviews?featured=1',
+  )
+  assert.equal(afterFeatured.data.reviews.length, 1)
+  assert.equal(afterFeatured.data.reviews[0].title, '星空下的猫')
+  assert.equal(afterFeatured.data.reviews[0].submissionReason, undefined)
+
+  // 批量词库增删接口
+  await request(host.origin, '/api/admin/action', {
+    cookie: adminCookie,
+    body: { type: 'word-batch-add', entries: [{ category: '测试类', word: '测试词一', aliases: ['同义一'] }] },
+  })
+  const afterAdd = await request<{ words: { id: number; word: string }[] }>(host.origin, '/api/admin', { cookie: adminCookie })
+  const added = afterAdd.data.words.find(w => w.word === '测试词一')
+  assert(added)
+  await request(host.origin, '/api/admin/action', {
+    cookie: adminCookie,
+    body: { type: 'word-batch-remove', ids: [added.id] },
+  })
+})
