@@ -158,6 +158,28 @@ class CloudMatchService {
     );
   }
 
+  Future<CloudUser?> restoreSession(String token) async {
+    if (token.trim().isEmpty) return null;
+    try {
+      final res = await http.get(
+        _apiUri('/api/auth/me'),
+        headers: {'Authorization': 'Bearer ${token.trim()}'},
+      );
+      if (res.statusCode != 200) return null;
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final user = CloudUser(
+        token: token.trim(),
+        username: data['username'] as String,
+        nickname: data['nickname'] as String,
+        role: (data['role'] as String?) ?? 'user',
+      );
+      currentUser = user;
+      return user;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<bool> needsAdminSetup() async {
     try {
       final res = await http.get(_apiUri('/api/auth/setup-status'));

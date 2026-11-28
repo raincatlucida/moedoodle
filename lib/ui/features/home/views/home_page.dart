@@ -149,7 +149,10 @@ class _HomePageState extends State<HomePage> {
                     password: passCtrl.text,
                     nickname: nickCtrl.text.trim(),
                   );
-                  final next = _settings.copyWith(displayName: admin.nickname);
+                  final next = _settings.copyWith(
+                    displayName: admin.nickname,
+                    authToken: admin.token,
+                  );
                   await widget.settingsRepo.save(next);
                   if (!mounted) return;
                   setState(() => _settings = next);
@@ -174,6 +177,10 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _loadSettings() async {
     final loaded = await widget.settingsRepo.load();
+    if (!mounted) return;
+    if (loaded.authToken.isNotEmpty) {
+      await widget.cloudService.restoreSession(loaded.authToken);
+    }
     if (!mounted) return;
     setState(() => _settings = loaded);
   }
@@ -395,7 +402,10 @@ class _HomePageState extends State<HomePage> {
                           username: userCtrl.text.trim(),
                           password: passCtrl.text,
                         );
-                  final next = _settings.copyWith(displayName: user.nickname);
+                  final next = _settings.copyWith(
+                    displayName: user.nickname,
+                    authToken: user.token,
+                  );
                   await widget.settingsRepo.save(next);
                   if (!mounted) return;
                   setState(() => _settings = next);
