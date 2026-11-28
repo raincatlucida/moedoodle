@@ -26,6 +26,7 @@ class CloudRoomSummary {
     required this.code,
     required this.title,
     required this.host,
+    this.roomMode = 'classic',
     required this.playerCount,
     required this.maxPlayers,
     required this.rounds,
@@ -37,6 +38,7 @@ class CloudRoomSummary {
   final String code;
   final String title;
   final String host;
+  final String roomMode;
   final int playerCount;
   final int maxPlayers;
   final int rounds;
@@ -49,6 +51,7 @@ class CloudRoomSummary {
       code: (json['code'] as String?) ?? '',
       title: (json['title'] as String?) ?? '画室',
       host: (json['host'] as String?) ?? '',
+      roomMode: (json['roomMode'] as String?) ?? 'classic',
       playerCount: (json['playerCount'] as num?)?.toInt() ?? 0,
       maxPlayers: (json['maxPlayers'] as num?)?.toInt() ?? 8,
       rounds: (json['rounds'] as num?)?.toInt() ?? 2,
@@ -219,6 +222,26 @@ class CloudMatchService {
     return user;
   }
 
+  Future<CloudUser> loginAsGuest({String nickname = ''}) async {
+    final res = await http.post(
+      _apiUri('/api/auth/guest'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({'nickname': nickname}),
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) {
+      throw Exception(data['error'] ?? '游客登录失败');
+    }
+    final user = CloudUser(
+      token: data['token'] as String,
+      username: data['username'] as String,
+      nickname: data['nickname'] as String,
+      role: (data['role'] as String?) ?? 'guest',
+    );
+    currentUser = user;
+    return user;
+  }
+
   Future<CloudUser> register({
     required String username,
     required String password,
@@ -287,6 +310,7 @@ class CloudMatchService {
   }
 
   String? currentRoomPassword;
+  String currentRoomMode = 'classic';
 
   Future<CloudRoomSummary> createAndJoinRoom({
     required String title,
@@ -294,6 +318,7 @@ class CloudMatchService {
     required int rounds,
     required int drawSeconds,
     required String category,
+    String roomMode = 'classic',
     String password = '',
   }) async {
     final user = currentUser;
@@ -308,6 +333,7 @@ class CloudMatchService {
       },
       body: jsonEncode({
         'title': title,
+        'roomMode': roomMode,
         'password': password,
         'maxPlayers': maxPlayers,
         'rounds': rounds,
@@ -321,7 +347,13 @@ class CloudMatchService {
     }
     final room = CloudRoomSummary.fromJson(data);
     currentRoomPassword = password;
-    await connectRoom(room.code, asHost: true, password: password);
+    currentRoomMode = room.roomMode;
+    await connectRoom(
+      room.code,
+      asHost: true,
+      password: password,
+      roomMode: room.roomMode,
+    );
     return room;
   }
 
@@ -345,6 +377,7 @@ class CloudMatchService {
     String roomCode, {
     bool asHost = false,
     String password = '',
+    String roomMode = 'classic',
   }) async {
     final user = currentUser;
     if (user == null) {
@@ -353,6 +386,7 @@ class CloudMatchService {
     await disconnect();
     currentRoomCode = roomCode;
     currentRoomPassword = password;
+    currentRoomMode = roomMode;
     isHost = asHost;
     final ch = WebSocketChannel.connect(
       _wsUri(roomCode, user.token, password: password),
@@ -366,6 +400,8 @@ class CloudMatchService {
           if (decoded is Map<String, dynamic>) {
             if (decoded['type'] == 'welcome') {
               isHost = (decoded['isHost'] as bool?) ?? isHost;
+              currentRoomMode =
+                  (decoded['roomMode'] as String?) ?? currentRoomMode;
             }
             _messageController.add(decoded);
           }

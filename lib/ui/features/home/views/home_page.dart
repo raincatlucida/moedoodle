@@ -385,6 +385,30 @@ class _HomePageState extends State<HomePage> {
           ),
           actions: [
             TextButton(
+              onPressed: () async {
+                widget.cloudService.serverUrl = serverCtrl.text.trim();
+                try {
+                  final guest = await widget.cloudService.loginAsGuest(
+                    nickname: nickCtrl.text.trim(),
+                  );
+                  final next = _settings.copyWith(
+                    displayName: guest.nickname,
+                    authToken: guest.token,
+                  );
+                  await widget.settingsRepo.save(next);
+                  if (!mounted) return;
+                  setState(() => _settings = next);
+                  success = true;
+                  if (ctx.mounted) Navigator.of(ctx).pop();
+                } catch (e) {
+                  setDialogState(
+                    () => errorText = '$e'.replaceFirst('Exception: ', ''),
+                  );
+                }
+              },
+              child: const Text('游客免注册玩'),
+            ),
+            TextButton(
               onPressed: () => Navigator.of(ctx).pop(),
               child: const Text('取消'),
             ),
@@ -438,6 +462,7 @@ class _HomePageState extends State<HomePage> {
       text: '${_settings.displayName} 的云端画室',
     );
     final roomPassCtrl = TextEditingController();
+    String roomMode = 'classic';
     int maxPlayers = 8;
     String selectedCategory = '全部';
     int drawSeconds = 75;
@@ -467,6 +492,16 @@ class _HomePageState extends State<HomePage> {
                   decoration: const InputDecoration(
                     labelText: '房间密码（可选，留空为公开房间）',
                   ),
+                ),
+                const SizedBox(height: 12),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'classic', label: Text('经典画猜')),
+                    ButtonSegment(value: 'tea', label: Text('茶绘共画')),
+                  ],
+                  selected: {roomMode},
+                  onSelectionChanged: (s) =>
+                      setDialogState(() => roomMode = s.first),
                 ),
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String>(
@@ -536,6 +571,7 @@ class _HomePageState extends State<HomePage> {
                 try {
                   await widget.cloudService.createAndJoinRoom(
                     title: titleCtrl.text.trim(),
+                    roomMode: roomMode,
                     password: roomPassCtrl.text.trim(),
                     maxPlayers: maxPlayers,
                     rounds: rounds,

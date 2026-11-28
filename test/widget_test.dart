@@ -45,7 +45,7 @@ void main() {
     expect(find.byTooltip('铅笔'), findsOneWidget);
     expect(find.byTooltip('发光笔'), findsOneWidget);
     expect(find.byTooltip('针管笔'), findsOneWidget);
-    expect(find.byTooltip('橡皮'), findsNothing);
+    expect(find.byTooltip('橡皮'), findsOneWidget);
     expect(find.byTooltip('填充'), findsOneWidget);
     expect(find.byTooltip('自由选色'), findsOneWidget);
     expect(find.byTooltip('返回主菜单'), findsOneWidget);

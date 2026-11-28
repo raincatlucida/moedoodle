@@ -41,12 +41,14 @@ class _CloudRoom {
     required this.rounds,
     required this.drawSeconds,
     required this.category,
+    this.roomMode = 'classic',
     this.password = '',
   });
 
   final String code;
   final String title;
   final String hostUsername;
+  final String roomMode;
   final String password;
   int maxPlayers;
   int rounds;
@@ -55,6 +57,9 @@ class _CloudRoom {
   String phase = 'lobby';
   int nextPlayerId = 1;
   final List<_RoomMember> members = [];
+  final List<Map<String, dynamic>> currentMarks = [];
+  final Map<String, int> scoreSnapshots = {};
+  final Set<int> skipVotes = {};
 
   bool get hasPassword => password.isNotEmpty;
 
@@ -62,6 +67,7 @@ class _CloudRoom {
         'code': code,
         'title': title,
         'host': hostUsername,
+        'roomMode': roomMode,
         'playerCount': members.length,
         'maxPlayers': maxPlayers,
         'rounds': rounds,
@@ -365,6 +371,31 @@ class MoewDoodleCloudServer {
         return;
       }
 
+      if (req.method == 'POST' && path == '/api/auth/guest') {
+        final body = await _readJsonBody(req);
+        final rawNick = (body['nickname'] as String? ?? '').trim();
+        final suffix = _randomHex(3);
+        final username = 'guest_$suffix';
+        final nickname = rawNick.isEmpty ? '游客_$suffix' : rawNick;
+        final token = _randomHex(24);
+        final now = DateTime.now().millisecondsSinceEpoch;
+        _db.execute(
+          'INSERT INTO users (username, nickname, salt, password_hash, role, banned, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)',
+          [username, nickname, 'guest', 'guest', 'guest', now],
+        );
+        _db.execute(
+          'INSERT INTO sessions (token, username, created_at) VALUES (?, ?, ?)',
+          [token, username, now],
+        );
+        await _sendJson(req.response, 200, {
+          'token': token,
+          'username': username,
+          'nickname': nickname,
+          'role': 'guest',
+        });
+        return;
+      }
+
       if (req.method == 'POST' && path == '/api/auth/register') {
         final body = await _readJsonBody(req);
         final username = (body['username'] as String? ?? '').trim();
@@ -529,6 +560,9 @@ class MoewDoodleCloudServer {
           code: code,
           title: (body['title'] as String? ?? '${user['nickname']} 的画室').trim(),
           hostUsername: user['username'] as String,
+          roomMode: (body['roomMode'] as String? ?? 'classic') == 'tea'
+              ? 'tea'
+              : 'classic',
           password: (body['password'] as String? ?? '').trim(),
           maxPlayers: ((body['maxPlayers'] as num?)?.toInt() ?? 8).clamp(2, 8),
           rounds: ((body['rounds'] as num?)?.toInt() ?? 2).clamp(1, 5),
@@ -894,7 +928,8 @@ class MoewDoodleCloudServer {
       nickname: user['nickname'] as String,
       isHost: isHost,
       socket: ws,
-    );
+    )
+      ..score = room.scoreSnapshots[user['username']] ?? 0;
     room.members.add(member);
 
     ws.add(jsonEncode({
@@ -902,7 +937,14 @@ class MoewDoodleCloudServer {
       'selfId': memberId,
       'isHost': isHost,
       'roomCode': code,
+      'roomMode': room.roomMode,
     }));
+    if (room.currentMarks.isNotEmpty) {
+      ws.add(jsonEncode({
+        'type': 'sync_marks',
+        'marks': room.currentMarks,
+      }));
+    }
     room.broadcastRoster();
 
     ws.listen(
@@ -913,7 +955,31 @@ class MoewDoodleCloudServer {
           if (msg is! Map<String, dynamic>) return;
           msg['senderId'] = member.id;
           final type = msg['type'] as String?;
-          if (type == 'roster' && member.isHost) {
+          if (type == 'stroke') {
+            final mark = msg['mark'];
+            if (mark is Map<String, dynamic>) {
+              room.currentMarks.add(mark);
+            }
+          } else if (type == 'clear') {
+            room.currentMarks.clear();
+          } else if (type == 'choosing' || type == 'start_match') {
+            room.currentMarks.clear();
+            room.skipVotes.clear();
+            room.phase = type == 'choosing' ? 'choosing' : 'drawing';
+          } else if (type == 'vote_skip') {
+            room.skipVotes.add(member.id);
+            final needed = ((room.members.length - 1) / 2).ceil().clamp(1, 8);
+            if (room.skipVotes.length >= needed) {
+              room.skipVotes.clear();
+              room.broadcast({'type': 'skip_approved'});
+            } else {
+              room.broadcast({
+                'type': 'system_notice',
+                'text': '🗳️ ${member.nickname} 投票跳过本轮（${room.skipVotes.length}/$needed）',
+              });
+            }
+            return;
+          } else if (type == 'roster' && member.isHost) {
             final rawPlayers = (msg['players'] as List?) ?? const [];
             for (final item in rawPlayers.whereType<Map<String, dynamic>>()) {
               final pid = (item['id'] as num?)?.toInt();
@@ -922,9 +988,11 @@ class MoewDoodleCloudServer {
                 target.score = (item['score'] as num?)?.toInt() ?? target.score;
                 target.hasGuessed =
                     (item['hasGuessed'] as bool?) ?? target.hasGuessed;
+                room.scoreSnapshots[target.username] = target.score;
               }
             }
           } else if (type == 'results' && member.isHost) {
+            room.phase = 'results';
             final sorted = List<_RoomMember>.from(room.members)
               ..sort((a, b) => b.score.compareTo(a.score));
             final winner = sorted.isNotEmpty ? sorted.first.nickname : '';
@@ -943,6 +1011,7 @@ class MoewDoodleCloudServer {
         } catch (_) {}
       },
       onDone: () {
+        room.scoreSnapshots[member.username] = member.score;
         room.members.removeWhere((m) => m.id == member.id);
         if (room.members.isEmpty) {
           _rooms.remove(code);
@@ -951,6 +1020,7 @@ class MoewDoodleCloudServer {
         }
       },
       onError: (_) {
+        room.scoreSnapshots[member.username] = member.score;
         room.members.removeWhere((m) => m.id == member.id);
         room.broadcastRoster();
       },

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../../../../domain/models/stroke.dart';
 import '../../../core/app_theme.dart';
+import '../../../core/image_exporter.dart';
 import 'sketch_canvas.dart';
 
 /// 逐笔逐点可调速矢量复盘回放弹窗（支持 0.5x / 1x / 2x / 4x 播放与进度拖动）。
@@ -220,6 +221,22 @@ class _ReviewReplayDialogState extends State<ReviewReplayDialog> {
                         _restartTimer();
                       },
                     ),
+                  OutlinedButton.icon(
+                    onPressed: widget.marks.isEmpty
+                        ? null
+                        : () async {
+                            final msg = await ImageExporter.exportPng(
+                              widget.marks,
+                              filenamePrefix: 'moewdoodle_${widget.title}',
+                            );
+                            if (!context.mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text(msg)),
+                            );
+                          },
+                    icon: const Icon(Icons.download_rounded, size: 16),
+                    label: const Text('导出 PNG'),
+                  ),
                 ],
               ),
             ],

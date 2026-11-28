@@ -112,6 +112,7 @@ class StudioViewModel extends ChangeNotifier {
   List<ReviewRecord> get reviewRecords => List.unmodifiable(_reviewRecords);
   int get practiceIndex => _practiceIndex;
   bool get isCloudMode => cloudService?.isConnected ?? false;
+  bool get isTeaMode => isCloudMode && cloudService?.currentRoomMode == 'tea';
   String? get cloudRoomCode => cloudService?.currentRoomCode;
   bool get isHost =>
       isCloudMode ? (cloudService?.isHost ?? false) : matchService.isHosting;
@@ -253,7 +254,9 @@ class StudioViewModel extends ChangeNotifier {
     final finalPressures = List<double>.from(_activePressures);
     final mark = StrokeMark(
       style: brushStyle,
-      colorValue: brushColor.toARGB32(),
+      colorValue: brushStyle == BrushStyle.eraser
+          ? AppTheme.background.toARGB32()
+          : brushColor.toARGB32(),
       width: brushWidth,
       points: finalPoints,
       pressures: finalPressures,
@@ -297,12 +300,20 @@ class StudioViewModel extends ChangeNotifier {
   void _initMultiplayer() {
     if (isCloudMode) {
       _msgSub = cloudService!.messages.listen(_handleNetworkMessage);
-      pushSystemChat(
-        isHost
-            ? '☁️ 云端画室已创建（房间码 ${cloudRoomCode ?? ''}），等待好友加入…'
-            : '☁️ 已加入云端画室（房间码 ${cloudRoomCode ?? ''}），等待房主开局…',
-        '☁️ 云端画室已就绪',
-      );
+      if (isTeaMode) {
+        matchState = matchState.copyWith(phase: MatchPhase.drawing);
+        pushSystemChat(
+          '🍵 茶绘自由共画已开启（房间 ${cloudRoomCode ?? ''}），大家可随时一起画画～',
+          '🍵 茶绘共画已开启',
+        );
+      } else {
+        pushSystemChat(
+          isHost
+              ? '☁️ 云端画室已创建（房间码 ${cloudRoomCode ?? ''}），等待好友加入…'
+              : '☁️ 已加入云端画室（房间码 ${cloudRoomCode ?? ''}），等待房主开局…',
+          '☁️ 云端画室已就绪',
+        );
+      }
       return;
     }
 
@@ -446,6 +457,21 @@ class StudioViewModel extends ChangeNotifier {
         SoundFx.alert(enabled: settings.soundEnabled);
         pushSystemChat('⏰ 本轮答案：$word', '⏰ 答案：$word');
         notifyListeners();
+      case 'sync_marks':
+        final rawList = (msg['marks'] as List?) ?? const [];
+        _marks
+          ..clear()
+          ..addAll(
+            rawList
+                .whereType<Map<String, dynamic>>()
+                .map(StrokeMark.fromJson),
+          );
+        notifyListeners();
+      case 'skip_approved':
+        if (isHost && matchState.phase == MatchPhase.drawing) {
+          pushSystemChat('🗳️ 多数玩家投票跳过本轮！', '🗳️ 投票跳过本轮');
+          _enterRevealPhase(matchState.currentWord);
+        }
       case 'system_notice':
         final notice = (msg['text'] as String?) ?? '';
         if (notice.isNotEmpty) {
@@ -578,6 +604,28 @@ class StudioViewModel extends ChangeNotifier {
     _startChoosingTurn(drawerId: nextDrawerId, roundNumber: nextRound);
   }
 
+  void requestClueHint() {
+    if (matchState.phase != MatchPhase.drawing || matchState.currentWord.isEmpty) {
+      return;
+    }
+    final word = matchState.currentWord;
+    final firstChar = String.fromCharCode(word.runes.first);
+    final cat = matchState.hintCategory.isNotEmpty
+        ? matchState.hintCategory
+        : matchConfig.category;
+    final hint = '🐾 小猫线索：${word.runes.length} 个字 · $cat · 首字「$firstChar」';
+    pushSystemChat(hint, hint);
+  }
+
+  void voteSkipTurn() {
+    if (mode != StudioMode.multiplayer ||
+        matchState.phase != MatchPhase.drawing) {
+      return;
+    }
+    _sendNet({'type': 'vote_skip'});
+    pushSystemChat('🗳️ 你已投票跳过本轮', '🗳️ 已投票跳过');
+  }
+
   void rematchMultiplayer() {
     if (!canStartMatch) return;
     final resetPlayers = [
@@ -673,9 +721,18 @@ class StudioViewModel extends ChangeNotifier {
         t.cancel();
         _enterRevealPhase(entry.word);
       } else {
-        matchState = matchState.copyWith(
-          secondsLeft: matchState.secondsLeft - 1,
-        );
+        final nextSec = matchState.secondsLeft - 1;
+        matchState = matchState.copyWith(secondsLeft: nextSec);
+        if (nextSec == (matchConfig.drawSeconds / 2).round()) {
+          final hint = '🐾 小猫提示：${entry.word.runes.length} 个字 · ${entry.category}';
+          _sendNet({'type': 'system_notice', 'text': hint});
+          pushSystemChat(hint, hint);
+        } else if (nextSec == 15 && entry.word.isNotEmpty) {
+          final firstChar = String.fromCharCode(entry.word.runes.first);
+          final hint = '🐾 冲刺提示：首字是「$firstChar」';
+          _sendNet({'type': 'system_notice', 'text': hint});
+          pushSystemChat(hint, hint);
+        }
         notifyListeners();
       }
     });

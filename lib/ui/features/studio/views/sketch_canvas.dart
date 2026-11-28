@@ -296,6 +296,18 @@ class _SketchCanvasState extends State<SketchCanvas> {
   }
 }
 
+class SketchCanvasPainterHelper {
+  const SketchCanvasPainterHelper._();
+
+  static void drawMark(
+    Canvas canvas,
+    Size size,
+    StrokeMark mark, {
+    required List<StrokeMark> priorMarks,
+  }) =>
+      _VectorSketchPainter.drawMark(canvas, size, mark, priorMarks: priorMarks);
+}
+
 class _VectorSketchPainter extends CustomPainter {
   const _VectorSketchPainter({
     required this.cachedPicture,

@@ -7,6 +7,7 @@ import '../../../../data/repositories/word_bank_repository.dart';
 import '../../../../domain/models/match_state.dart';
 import '../../../../domain/models/stroke.dart';
 import '../../../core/app_theme.dart';
+import '../../../core/image_exporter.dart';
 import '../view_models/studio_view_model.dart';
 import 'dynamic_island_chat.dart';
 import 'review_replay_dialog.dart';
@@ -203,6 +204,33 @@ class StudioPage extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
           ),
         ),
+        if (viewModel.mode == StudioMode.multiplayer &&
+            !viewModel.isTeaMode &&
+            viewModel.matchState.phase == MatchPhase.drawing) ...[
+          IconButton(
+            tooltip: '小猫线索提示',
+            icon: const Icon(Icons.pets_rounded, size: 19),
+            onPressed: viewModel.requestClueHint,
+          ),
+          IconButton(
+            tooltip: '投票跳过本轮',
+            icon: const Icon(Icons.skip_next_rounded, size: 20),
+            onPressed: viewModel.voteSkipTurn,
+          ),
+        ],
+        IconButton(
+          tooltip: '导出高清 PNG',
+          icon: const Icon(Icons.download_rounded, size: 20),
+          onPressed: viewModel.marks.isEmpty
+              ? null
+              : () async {
+                  final msg = await ImageExporter.exportPng(viewModel.marks);
+                  if (!context.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text(msg)),
+                  );
+                },
+        ),
         if (showCountdown) ...[
           SizedBox(
             width: 110,
@@ -273,6 +301,12 @@ class StudioPage extends StatelessWidget {
                 icon: Icons.format_color_fill_rounded,
                 selected: viewModel.brushStyle == BrushStyle.fill,
                 onTap: () => viewModel.selectBrush(BrushStyle.fill),
+              ),
+              _ToolIconButton(
+                tooltip: '橡皮',
+                icon: Icons.cleaning_services_rounded,
+                selected: viewModel.brushStyle == BrushStyle.eraser,
+                onTap: () => viewModel.selectBrush(BrushStyle.eraser),
               ),
             ],
           ),
