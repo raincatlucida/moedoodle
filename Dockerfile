@@ -1,18 +1,26 @@
-FROM ghcr.io/cirruslabs/flutter:3.41.0 AS web-builder
+FROM node:24-bookworm-slim AS build
 WORKDIR /app
-COPY pubspec.yaml pubspec.lock ./
-RUN flutter pub get
-COPY . .
-RUN flutter build web --release
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY index.html tsconfig.json vite.config.ts ./
+COPY src ./src
+COPY assets ./assets
+RUN npm run build && npm prune --omit=dev
 
-FROM dart:stable AS server-runtime
+FROM node:24-bookworm-slim
 WORKDIR /app
-COPY server/pubspec.yaml server/pubspec.lock ./server/
-RUN cd server && dart pub get
-COPY server/ ./server/
-COPY --from=web-builder /app/build/web ./build/web
-RUN mkdir -p /app/data
-ENV PORT=8080
-ENV DB_PATH=/app/data/moewdoodle.db
+ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
+    PORT=8080 \
+    DB_PATH=/app/data/moewdoodle-web.sqlite
+
+COPY --from=build /app/package.json ./package.json
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+RUN install -d -o node -g node /app/data
+USER node
+
 EXPOSE 8080
-CMD ["dart", "run", "server/bin/server.dart"]
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + process.env.PORT + '/healthz').then(r => { if (!r.ok) process.exitCode = 1 }).catch(() => { process.exitCode = 1 })"]
+CMD ["node", "dist/host/main.js"]

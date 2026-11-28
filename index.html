@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101522">
+  <meta name="description" content="喵朵朵多人画室，邀请好友一起画画。">
+  <link rel="icon" href="/assets/favicon.png" type="image/png">
+  <title>喵朵朵 · 多人画室</title>
+</head>
+<body>
+  <button id="nav-toggle" class="nav-toggle" aria-label="展开导航" aria-expanded="false" aria-controls="site-header"><span class="nav-indicator" aria-hidden="true"></span><span>喵朵朵</span><span aria-hidden="true">⌄</span></button>
+  <header id="site-header" class="site-header" inert>
+    <a class="brand" href="/" id="home-link"><span class="brand-mark" aria-hidden="true"></span><span class="brand-name">喵朵朵</span></a>
+    <nav aria-label="主导航">
+      <div class="nav-pages">
+        <button id="lobby-link" class="quiet">画室大厅</button>
+        <button id="review-link" class="quiet">复盘</button>
+        <button id="leaderboard-link" class="quiet">积分榜</button>
+        <button id="admin-link" class="quiet">管理后台</button>
+      </div>
+      <div class="nav-settings">
+        <button id="theme-toggle" class="quiet" aria-pressed="false">深色</button>
+        <button id="sound-toggle" class="quiet" aria-pressed="true">音效</button>
+        <button id="settings-link" class="quiet">设置</button>
+        <button id="user-link" class="quiet">登录</button>
+      </div>
+    </nav>
+  </header>
+  <main>
+    <section id="lobby">
+      <div class="hero">
+        <div class="hero-inner">
+          <h1>喵朵朵</h1>
+          <div class="actions">
+            <button id="create-link" class="primary">创建画室</button>
+            <button id="practice-link">自由试画</button>
+            <button id="solo-link">单人抽题</button>
+            <button id="home-reviews">复盘历史</button>
+            <button id="join-link">加入好友</button>
+            <button id="featured-link" hidden>精选画作</button>
+          </div>
+        </div>
+        <div class="hero-artwork">
+          <div class="hero-art" aria-hidden="true"></div>
+          <button id="art-credit" type="button" title="切换下一幅背景"></button>
+        </div>
+      </div>
+      <div class="lobby-content">
+        <div id="announcement" class="notice announcement" hidden></div>
+        <section id="featured-shelf" class="lobby-panel" hidden>
+          <h2>精选画作</h2>
+          <ul id="featured-cards" class="room-list"></ul>
+        </section>
+        <div class="lobby-grid">
+          <section class="lobby-panel">
+            <div class="section-head">
+              <h2>在线画室</h2>
+              <button id="refresh-rooms" class="quiet">刷新</button>
+            </div>
+            <ul id="rooms" class="room-list"></ul>
+          </section>
+          <dialog id="join-dialog" class="join-panel">
+            <div class="section-head"><h2>加入画室</h2><button data-close="join-dialog" class="quiet" aria-label="关闭">✕</button></div>
+            <form id="join-form">
+              <label>画室号<input name="room" required maxlength="6" pattern="[A-Za-z2-9]{6}" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="6 位画室号"></label>
+              <label>密码（可选）<input name="password" type="password" maxlength="64" autocomplete="off"></label>
+              <button type="submit">加入画室</button>
+            </form>
+            <ul id="join-rooms" aria-label="公开画室" class="room-list"></ul>
+          </dialog>
+        </div>
+      </div>
+    </section>
+    <section id="studio" hidden>
+          <div id="chat-island" class="chat-island" hidden>
+            <button id="chat-toggle" class="chat-toggle" aria-controls="chat-panel" aria-expanded="false"><span aria-hidden="true">◉</span><span id="chat-summary" aria-live="polite">聊天</span><span id="chat-unread" hidden></span></button>
+            <div id="chat-panel" class="panel" hidden>
+            <div class="section-head"><h2>聊天与动态</h2><button id="chat-close" class="quiet">收起</button></div>
+            <ol id="messages" class="chat" role="log" aria-live="polite"></ol>
+            <form id="chat-form" class="chat-form">
+              <input name="message" maxlength="240" autocomplete="off" aria-label="猜答案或发消息" placeholder="猜答案或发消息" required>
+              <button type="submit">发送</button>
+            </form>
+            </div>
+          </div>
+      <div class="studio-heading">
+        <div><p id="room-mode" class="eyebrow"></p><h1 id="room-title"></h1></div>
+        <div class="actions"><button id="studio-preferences" class="quiet" title="偏好设置" aria-label="偏好设置">⚙</button><button id="room-settings" class="quiet" hidden>画室设置</button><button id="invite" class="quiet">复制邀请</button><button id="leave" class="quiet">回大厅</button></div>
+      </div>
+      <div id="connection" class="notice" role="status" hidden></div>
+      <div id="studio-grid" class="studio-grid">
+        <div class="workbench">
+          <div class="board-heading"><strong id="round-status"></strong><progress id="round-progress" value="0" max="1" aria-label="作画剩余时间" hidden></progress><span id="clock" class="clock"></span></div>
+          <div class="board-stage">
+            <div class="drawing-box">
+              <canvas id="drawing" tabindex="0" width="800" height="600" aria-label="画板"></canvas>
+            </div>
+            <section id="round-overlay" class="phase-overlay" aria-label="对局状态" hidden>
+              <div class="phase-card">
+                <h2 id="phase-heading"></h2>
+                <p id="phase-description"></p>
+                <p id="phase-answer" class="phase-answer" hidden></p>
+                <ul id="phase-players" class="phase-players"></ul>
+                <div id="round-choices" class="actions" hidden></div>
+                <div id="round-results" hidden></div>
+                <div class="actions">
+                  <button id="phase-start" class="primary" hidden>开始对局</button>
+                  <button id="phase-share" hidden>分享房间</button>
+                  <button id="suggest-link" class="quiet" hidden>补充别名或提示</button>
+                  <button id="phase-review" hidden>查看本次复盘</button>
+                  <button id="phase-leave" hidden>返回大厅</button>
+                </div>
+              </div>
+            </section>
+          </div>
+          <div id="replay-controls" class="tools" hidden>
+            <button id="replay-play" class="quiet">暂停</button>
+            <button id="replay-reset" class="quiet">从头播放</button>
+            <label id="replay-round-field" hidden>题目<select id="replay-round"></select></label>
+            <label>进度<input id="replay-progress" type="range" min="0" max="0" value="0"></label>
+            <label>速度<select id="replay-speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+          </div>
+        </div>
+        <div class="studio-sidebar">
+          <section class="pen-panel panel" aria-label="画笔设置">
+            <h2>画笔</h2>
+          <div class="tools" aria-label="绘画工具">
+            <select id="brush" aria-label="笔刷" hidden></select>
+            <div id="brush-icons" class="brush-icons" role="group" aria-label="笔刷"></div>
+            <label>颜色<input id="pen-color" type="color" value="#152633"></label>
+            <label>粗细<input id="pen-width" type="range" min="1" max="80" value="7"></label>
+            <button id="pick" class="quiet" aria-label="吸管" title="吸管">◈</button>
+            <button id="undo" class="quiet" aria-label="撤销" title="撤销">↶</button>
+            <button id="redo" class="quiet" aria-label="重做" title="重做">↷</button>
+            <button id="solo-next" class="quiet" hidden>下一题</button>
+            <details class="tool-overflow"><summary>更多工具</summary><div class="tool-options">
+            <button id="clear" class="quiet">清空</button>
+            <button id="export" class="quiet">导出 PNG</button>
+            <button id="save-review" class="quiet" hidden>保存复盘</button>
+            <button id="import-board" class="quiet" hidden>导入笔迹</button>
+            <input id="board-file" type="file" accept=".json,application/json" hidden>
+            <button id="export-board" class="quiet" hidden>导出笔迹</button>
+            <label>导出底色<select id="export-background"><option value="white">白底</option><option value="dark">暗底</option></select></label>
+            <label>辅助线<select id="guides"><option value="none">关闭</option><option value="thirds">三分构图</option><option value="symmetry">中心对称</option><option value="perspective">一点透视</option></select></label>
+            <button id="zoom-out" class="quiet" aria-label="缩小画板">−</button>
+            <button id="zoom-in" class="quiet" aria-label="放大画板">＋</button>
+            <button id="reset-view" class="quiet">复原</button>
+            <div class="brush-icons" aria-label="微调画板位置">
+              <button id="nudge-left" class="quiet" title="向左平移" aria-label="向左平移">←</button>
+              <button id="nudge-up" class="quiet" title="向上平移" aria-label="向上平移">↑</button>
+              <button id="nudge-down" class="quiet" title="向下平移" aria-label="向下平移">↓</button>
+              <button id="nudge-right" class="quiet" title="向右平移" aria-label="向右平移">→</button>
+            </div>
+            <button id="hand-mode" class="quiet" aria-pressed="false">抓手</button>
+            </div></details>
+          </div>
+          </section>
+        <aside id="room-sidebar">
+          <div class="panel">
+            <div class="section-head"><h2>记分板</h2><button id="start" class="primary" hidden>开始对局</button></div>
+            <ul id="players" class="players"></ul>
+            <div class="room-actions">
+              <button id="toggle-host-draw" class="quiet" hidden>仅房主画</button><button id="hint" class="quiet">线索</button><button id="flower" class="quiet">送小红花</button>
+              <button id="skip" class="quiet">投票跳过</button><details id="room-overflow" class="tool-overflow"><summary>对局操作</summary><button id="restart" class="quiet">投票重开</button></details>
+            </div>
+          </div>
+        </aside>
+        </div>
+      </div>
+    </section>
+    <section id="reviews" class="page" hidden>
+      <div class="section-head"><h1>复盘历史</h1><label>来源<select id="review-source"><option value="all">全部记录</option><option value="local">本机复盘</option><option value="featured">云端精选</option></select></label></div>
+      <ul id="review-list" class="room-list"></ul>
+      <p id="review-count" role="status"></p>
+      <button id="review-more" class="quiet" hidden>加载更多</button>
+    </section>
+    <section id="admin" class="page" hidden>
+      <h1>画室管理</h1>
+      <nav id="admin-tabs" class="actions" aria-label="管理功能">
+        <button data-admin="rooms" aria-pressed="true">房间与公告</button>
+        <button data-admin="users" aria-pressed="false">用户管理</button>
+        <button data-admin="words" aria-pressed="false">云端词库</button>
+        <button data-admin="reviews" aria-pressed="false">复盘与精选</button>
+        <button data-admin="data" aria-pressed="false">数据管理</button>
+        <button data-admin="settings" aria-pressed="false">服务配置</button>
+      </nav>
+      <form id="service-form" class="compact-form" hidden>
+        <label>最大并发房间数<input name="maxRooms" type="number" min="1" max="200" required></label>
+        <label>非精选云端多人复盘上限<input name="maxCloudReviews" type="number" min="1" max="1000" required></label>
+        <label>非精选云端单人复盘上限<input name="maxSoloCloudReviews" type="number" min="1" max="500" required></label>
+        <label>本机复盘上限<input name="maxLocalReviews" type="number" min="1" max="50" required></label>
+        <label><span><input name="showRooms" type="checkbox"> 首页展示公开房间</span></label>
+        <label><span><input name="showFeatured" type="checkbox"> 首页展示精选画作</span></label>
+        <button type="submit">保存服务配置</button>
+      </form>
+      <div id="admin-data" hidden>
+        <p id="data-stats" role="status"></p>
+        <dl id="data-counts" class="data-counts"></dl>
+        <div class="actions">
+          <button id="preview-data" type="button">查看数据快照</button>
+          <a href="/api/admin/data/export" download>下载 JSON</a>
+          <button id="cleanup-unfeatured">清理非精选复盘</button>
+          <button id="cleanup-all">清空全部复盘</button>
+          <button id="cleanup-logs">清空对局日志</button>
+        </div>
+      </div>
+      <form id="notice-form" class="compact-form">
+        <label>公告<textarea name="value" maxlength="2000"></textarea></label><button type="submit">保存公告</button>
+      </form>
+      <form id="broadcast-form" class="compact-form">
+        <label>全服广播<input name="value" required maxlength="240"></label><button type="submit">发送广播</button>
+      </form>
+      <form id="word-form" class="compact-form">
+        <label>题目<input name="word" required maxlength="30"></label>
+        <label>分类<input name="category" required maxlength="20"></label>
+        <label>同义答案（用逗号分隔）<input name="aliases" maxlength="240"></label><button type="submit">保存题目</button>
+        <button id="cancel-word-edit" type="button" hidden>取消编辑</button>
+      </form>
+      <label id="word-filter-label">筛选题目<input id="word-filter" type="search" placeholder="按题目、别名或分类筛选"></label>
+      <div id="admin-lists"></div>
+    </section>
+  </main>
+  <output id="feedback" class="toast" aria-live="polite" hidden></output>
+  <dialog id="data-preview-dialog">
+    <div class="section-head"><h2>服务端数据快照</h2><button data-close="data-preview-dialog" class="quiet" aria-label="关闭">✕</button></div>
+    <pre id="data-preview-content" tabindex="0"></pre>
+  </dialog>
+  <dialog id="suggest-dialog">
+    <div class="section-head"><h2>补充题目</h2><button data-close="suggest-dialog" class="quiet" aria-label="关闭">✕</button></div>
+    <form id="suggest-form" class="dialog-form">
+      <p id="suggest-answer"></p>
+      <label>别名<input name="alias" maxlength="30"></label>
+      <label>线索<input name="hint" maxlength="100"></label>
+      <button type="submit" class="primary">提交建议</button>
+    </form>
+  </dialog>
+  <dialog id="settings-dialog">
+    <div class="section-head"><h2>画室偏好</h2><button data-close="settings-dialog" class="quiet" aria-label="关闭">✕</button></div>
+    <div class="dialog-form">
+      <label><span><input id="pen-only" type="checkbox"> 仅用触控笔落笔</span></label>
+      <label><span><input id="reduce-motion" type="checkbox"> 减少动画</span></label>
+      <label><span><input id="settings-sound" type="checkbox"> 音效反馈</span></label>
+      <label><span><input id="settings-dark" type="checkbox"> 深色模式</span></label>
+      <label id="wake-lock-setting" hidden><span><input id="wake-lock" type="checkbox"> 作画时保持屏幕常亮</span></label>
+    </div>
+    <form id="nickname-form" class="dialog-form" hidden>
+      <label>昵称<input name="name" maxlength="24" required></label>
+      <button type="submit">保存昵称</button>
+    </form>
+    <form id="email-form" class="dialog-form" hidden>
+      <label>邮箱<input name="email" type="email" required maxlength="254"></label>
+      <small id="email-status"></small>
+      <button type="submit">绑定邮箱</button>
+    </form>
+    <form id="verify-email-form" class="dialog-form" hidden>
+      <button id="request-email-code" type="button">发送验证邮件</button>
+      <label>验证码<input name="token" maxlength="128" autocomplete="one-time-code" required></label>
+      <button type="submit">验证邮箱</button>
+    </form>
+    <form id="password-form" class="dialog-form" hidden>
+      <label>当前密码<input name="current" type="password" autocomplete="current-password" required maxlength="128"></label>
+      <label>新密码<input name="replacement" type="password" autocomplete="new-password" required minlength="8" maxlength="128"></label>
+      <button type="submit">更换密码</button>
+    </form>
+  </dialog>
+  <dialog id="leaderboard-dialog">
+    <div class="section-head"><h2>全站榜单</h2><button data-close="leaderboard-dialog" class="quiet" aria-label="关闭">✕</button></div>
+    <div id="leaderboard-content" class="leaderboard-grid"></div>
+  </dialog>
+  <dialog id="solo-dialog">
+    <div class="section-head"><h2>单人练习</h2><button data-close="solo-dialog" class="quiet" aria-label="关闭">✕</button></div>
+    <form id="solo-form" class="dialog-form">
+      <label>题库分类<select name="category" id="solo-categories"><option>全部</option></select></label>
+      <label>题数<input type="number" name="rounds" min="1" max="12" value="5" required></label>
+      <label>每题秒数<input type="number" name="seconds" min="30" max="180" value="60" required></label>
+      <label><span><input type="checkbox" name="untimed"> 不限时，手动换题</span></label>
+      <button class="primary" type="submit">开始练习</button>
+    </form>
+  </dialog>
+  <dialog id="setup-dialog">
+    <div class="section-head"><h2>初始化管理员</h2><button data-close="setup-dialog" class="quiet" aria-label="关闭">✕</button></div>
+    <form id="setup-form" class="dialog-form">
+      <label>昵称<input name="name" maxlength="24" required></label>
+      <label>用户名<input name="username" autocomplete="username" maxlength="30" required></label>
+      <label>密码<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+      <label>部署时设置的初始化令牌<input name="token" type="password" autocomplete="off" maxlength="256" required></label>
+      <button type="submit" class="primary">初始化</button>
+    </form>
+  </dialog>
+  <dialog id="account-dialog">
+    <div class="section-head"><h2 id="account-title">进入喵朵朵</h2><button type="button" class="quiet" data-close="account-dialog" aria-label="关闭">✕</button></div>
+    <div id="account-tabs" class="actions">
+      <button data-auth="guest" class="quiet">游客进入</button><button data-auth="login" class="quiet">登录</button><button data-auth="register" class="quiet">注册</button>
+    </div>
+    <form id="account-form" class="dialog-form">
+      <label id="name-field">昵称<input name="name" maxlength="24" autocomplete="nickname" required></label>
+      <label id="username-field">用户名<input name="username" maxlength="30" autocomplete="username" pattern="[A-Za-z0-9_.\-]{3,30}"></label>
+      <label id="password-field">密码<input name="password" type="password" minlength="8" maxlength="128"></label>
+      <button type="submit" class="primary">继续</button>
+      <button id="quick-guest" type="button">游客免注册玩</button>
+    </form>
+    <button id="logout" class="quiet" hidden>退出当前账号</button>
+  </dialog>
+  <dialog id="create-dialog">
+    <div class="section-head"><h2 id="room-form-heading">创建画室</h2><button type="button" class="quiet" data-close="create-dialog" aria-label="关闭">✕</button></div>
+    <form id="create-form" class="dialog-form">
+      <label>画室名称<input name="title" maxlength="40" required></label>
+      <label>模式<select name="mode" id="room-mode-select"></select></label>
+      <details id="room-advanced">
+        <summary>高级设置</summary>
+        <div class="dialog-form">
+          <div class="form-grid">
+            <label>可见性<select name="visibility"><option value="public">公开大厅</option><option value="invite">仅邀请</option></select></label>
+            <label>人数上限<input name="capacity" type="number" min="2" max="8" value="8" required></label>
+          </div>
+          <label>画室密码（可选）<input name="password" type="password" maxlength="64" autocomplete="new-password"></label>
+          <label id="clear-room-password" hidden><span><input name="clearPassword" type="checkbox">取消现有密码</span></label>
+          <fieldset id="guess-fields" class="dialog-form">
+            <legend>猜画规则</legend>
+            <div class="form-grid">
+              <label>作画顺序<select name="artistOrder"><option value="rotate">轮流作画</option><option value="host">固定房主</option></select></label>
+              <label><span><input name="chooseWord" type="checkbox" checked> 画师选词</span></label>
+              <label>提示<select name="hints"><option value="automatic">自动和手动</option><option value="manual">仅手动</option><option value="off">关闭</option></select></label>
+              <label>回合数<input name="rounds" type="number" min="1" max="12" value="6" required></label>
+              <label>每轮秒数<input name="seconds" type="number" min="30" max="180" value="75" required></label>
+            </div>
+            <label>题目来源<select name="wordSource"><option value="default">全站词库</option><option value="private">仅私有词库</option><option value="mixed">全站与私有混合</option></select></label>
+            <label>全站分类<select name="category" id="categories"><option>全部</option></select></label>
+            <label id="private-word-field" hidden>私有题目<textarea name="privateWords" rows="5" aria-describedby="private-word-help"></textarea><small id="private-word-help">每行一题。用竖线分隔答案与同义答案，例如 小猫 | 猫咪。</small></label>
+          </fieldset>
+          <fieldset id="room-presets" class="dialog-form" hidden>
+            <legend>账号预设</legend>
+            <label>预设<select id="preset-select"><option value="">新建预设</option></select></label>
+            <label>预设名称<input id="preset-name" maxlength="40"></label>
+            <div class="actions">
+              <button id="preset-apply" type="button">加载</button>
+              <button id="preset-save" type="button">保存</button>
+              <button id="preset-delete" type="button">删除</button>
+            </div>
+          </fieldset>
+        </div>
+      </details>
+      <button id="room-submit" type="submit" class="primary">开画</button>
+    </form>
+  </dialog>
+  <script type="module" src="/src/browser/main.ts"></script>
+</body>
+</html>

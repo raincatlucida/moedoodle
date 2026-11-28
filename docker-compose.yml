@@ -1,16 +1,16 @@
 services:
   moewdoodle:
     build: .
-    container_name: moewdoodle-cloud
+    init: true
     ports:
-      - "8080:8080"
-    volumes:
-      - moewdoodle_data:/app/data
+      - "${PUBLISH_HOST:-127.0.0.1}:${PUBLISH_PORT:-8080}:8080"
     environment:
-      - PORT=8080
-      - DB_PATH=/app/data/moewdoodle.db
+      ADMIN_SETUP_TOKEN: "${ADMIN_SETUP_TOKEN:-}"
+      PUBLIC_ORIGIN: "${PUBLIC_ORIGIN:-}"
+      TRUST_PROXY_HOPS: "${TRUST_PROXY_HOPS:-0}"
+    volumes:
+      - web_data:/app/data
     restart: unless-stopped
 
 volumes:
-  moewdoodle_data:
-    name: moewdoodle_data
+  web_data:

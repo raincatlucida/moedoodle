@@ -1,0 +1,68 @@
+.advanced-drawing {
+  border: 1px solid var(--line);
+  border-top: 0;
+  background: var(--panel);
+}
+.advanced-drawing summary {
+  display: list-item;
+  cursor: pointer;
+  min-height: 42px;
+  padding: 11px 12px;
+  font-weight: 650;
+}
+.advanced-drawing fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0 10px;
+  min-inline-size: 0;
+}
+.drawing-fieldset-label {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.drawing-tool-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin: 8px 0;
+}
+.advanced-drawing > .drawing-tool-row { margin-inline: 10px; }
+.drawing-tool-row label { flex-direction: row; align-items: center; }
+.drawing-tool-row button { padding-inline: 8px; }
+.drawing-palette { display: flex; flex-wrap: wrap; gap: 5px; }
+.drawing-palette button { inline-size: 34px; min-block-size: 34px; }
+.drawing-palette button[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (pointer: coarse) {
+  .drawing-palette button { inline-size: 42px; min-block-size: 42px; }
+}
+
+.advanced-drawing {
+  border: 0;
+  border-top: 1px solid var(--line);
+  background: var(--surface-low, var(--panel));
+}
+.advanced-drawing fieldset { padding-inline: 16px; }
+.advanced-drawing summary { padding-inline: 16px; }
+.advanced-drawing > .drawing-tool-row { margin-inline: 16px; }
+.brush-preview {
+  margin: 10px 0 14px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-medium, 18px);
+  background: var(--surface-high, var(--paper));
+}
+.brush-preview canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: 480px;
+  border-radius: var(--radius-small, 12px);
+  background: #f8fbff;
+  cursor: default;
+  touch-action: auto;
+}
+.brush-preview figcaption { padding: 7px 4px 2px; color: var(--muted); font-size: .8rem; }

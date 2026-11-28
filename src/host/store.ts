@@ -1,0 +1,558 @@
+import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
+import { mkdirSync, statSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { promisify } from 'node:util'
+import type { Mark, Review, ReviewMode, Role, RoomConfig, RoomPreset, User } from '../shared/protocol.js'
+import { builtInWords } from './words.js'
+
+const deriveKey = promisify(scrypt)
+const maxDefaultWords = 3000
+const sessionLifetime = 30 * 24 * 60 * 60 * 1000
+const tokenHash = (token: string) => createHash('sha256').update(token).digest('hex')
+const dummyPasswordRecord = '0'.repeat(32) + ':' + '0'.repeat(128)
+interface Account extends User { username: string | null; password: string | null; banned: number }
+interface Word { word: string; category: string; aliases: string[] }
+
+async function derivePasswordRecord(password: string) {
+  const salt = randomBytes(16).toString('hex')
+  const key = await deriveKey(password, salt, 64) as Buffer
+  return salt + ':' + key.toString('hex')
+}
+
+async function matchesPassword(password: string, record: string) {
+  const legacy = /^dart-sha256:([a-f0-9]{32}):([a-f0-9]{64})$/i.exec(record)
+  if (legacy) {
+    const key = createHash('sha256').update(legacy[1] + ':' + password, 'utf8').digest()
+    // Keep a password derivation on the failed legacy path, as on unknown accounts.
+    if (timingSafeEqual(key, Buffer.from(legacy[2], 'hex'))) return true
+    await deriveKey(password, '0'.repeat(32), 64)
+    return false
+  }
+  const current = /^[a-f0-9]{32}:[a-f0-9]{128}$/i.test(record)
+  const [salt, hash] = (current ? record : dummyPasswordRecord).split(':')
+  const key = await deriveKey(password, salt, 64) as Buffer
+  return timingSafeEqual(key, Buffer.from(hash, 'hex')) && current
+}
+
+export interface ServiceSettings {
+  maxRooms: number
+  maxCloudReviews: number
+  maxSoloCloudReviews: number
+  maxLocalReviews: number
+  showRooms: boolean
+  showFeatured: boolean
+}
+
+const defaultSettings: ServiceSettings = {
+  maxRooms: 100, maxCloudReviews: 500, maxSoloCloudReviews: 20, maxLocalReviews: 20, showRooms: true, showFeatured: true,
+}
+
+export class Store {
+  private readonly db: DatabaseSync
+
+  constructor(private readonly path: string) {
+    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true })
+    this.db = new DatabaseSync(path)
+    try {
+      this.db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA busy_timeout = 3000;
+        CREATE TABLE IF NOT EXISTS accounts (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, username TEXT UNIQUE,
+          password TEXT, role TEXT NOT NULL, banned INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS web_sessions (
+          digest TEXT PRIMARY KEY, user TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+          expires INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS web_sessions_expiry ON web_sessions(expires);
+        CREATE TABLE IF NOT EXISTS web_reviews (
+          id INTEGER PRIMARY KEY, title TEXT NOT NULL, answer TEXT, marks TEXT NOT NULL,
+          createdAt INTEGER NOT NULL, featured INTEGER NOT NULL DEFAULT 0,
+          mode TEXT NOT NULL DEFAULT 'multiplayer', author TEXT, roomCode TEXT
+        );
+        CREATE TABLE IF NOT EXISTS review_access (
+          review INTEGER REFERENCES web_reviews(id) ON DELETE CASCADE,
+          user TEXT NOT NULL, PRIMARY KEY (review, user)
+        );
+        CREATE TABLE IF NOT EXISTS custom_words (
+          id INTEGER PRIMARY KEY, word TEXT NOT NULL UNIQUE, category TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS word_suggestions (
+          id INTEGER PRIMARY KEY, answer TEXT NOT NULL, alias TEXT NOT NULL, hint TEXT NOT NULL,
+          createdAt INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS match_logs (
+          id INTEGER PRIMARY KEY, title TEXT NOT NULL, players INTEGER NOT NULL,
+          completedRounds INTEGER NOT NULL, createdAt INTEGER NOT NULL, winner TEXT, roomCode TEXT
+        );
+        CREATE TABLE IF NOT EXISTS account_emails (
+          account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+          email TEXT UNIQUE NOT NULL, verified INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS email_verifications (
+          account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+          email TEXT NOT NULL, digest TEXT NOT NULL, expires INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS rankings (
+          account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+          score INTEGER NOT NULL DEFAULT 0, flowers INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS room_presets (
+          id TEXT PRIMARY KEY,
+          owner TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+          name TEXT NOT NULL, config TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS room_presets_owner ON room_presets(owner);
+        CREATE TABLE IF NOT EXISTS admin_audit (
+          id INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT, createdAt INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS web_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      `)
+      this.migrateStorage()
+      this.db.prepare('DELETE FROM web_sessions WHERE expires <= ?').run(Date.now())
+      this.db.prepare('DELETE FROM email_verifications WHERE expires <= ?').run(Date.now())
+      this.db.prepare(`DELETE FROM accounts WHERE role = 'guest'
+        AND NOT EXISTS (SELECT 1 FROM web_sessions WHERE web_sessions.user = accounts.id)`).run()
+    } catch (error) {
+      this.db.close()
+      throw error
+    }
+  }
+
+  async createUser(name: string, username?: string, password?: string, role: Role = 'member', firstAdmin = false): Promise<User> {
+    const id = randomUUID()
+    const passwordRecord = password === undefined ? null : await derivePasswordRecord(password)
+    const result = this.db.prepare(`
+      INSERT INTO accounts(id, name, username, password, role)
+      SELECT ?, ?, ?, ?, ? WHERE ? = 0 OR NOT EXISTS (SELECT 1 FROM accounts WHERE role = 'admin')
+    `).run(id, name, username ?? null, passwordRecord, role, Number(firstAdmin))
+    if (!result.changes) throw new Error('管理员已经初始化')
+    return { id, name, role }
+  }
+
+  hasAdmin() {
+    return Boolean(this.db.prepare("SELECT 1 FROM accounts WHERE role = 'admin' LIMIT 1").get())
+  }
+
+  profile(id: string) {
+    const row = this.db.prepare('SELECT email, verified FROM account_emails WHERE account = ?').get(id)
+    return { email: row?.email ?? null, verified: Boolean(row?.verified) }
+  }
+
+  rename(id: string, name: string) {
+    this.db.prepare('UPDATE accounts SET name = ? WHERE id = ?').run(name, id)
+  }
+
+  bindEmail(id: string, email: string) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      if (this.db.prepare('SELECT 1 FROM account_emails WHERE email = ? AND account <> ?').get(email, id)) {
+        this.db.exec('ROLLBACK')
+        return false
+      }
+      const updated = this.db.prepare(`
+        INSERT INTO account_emails(account, email) VALUES (?, ?)
+        ON CONFLICT(account) DO UPDATE SET email = excluded.email, verified = 0 WHERE email <> excluded.email
+      `).run(id, email)
+      if (updated.changes) this.db.prepare('DELETE FROM email_verifications WHERE account = ?').run(id)
+      this.db.exec('COMMIT')
+      return true
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  setEmailVerification(id: string, verified: boolean) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const updated = this.db.prepare('UPDATE account_emails SET verified = ? WHERE account = ?').run(Number(verified), id)
+      this.db.prepare('DELETE FROM email_verifications WHERE account = ?').run(id)
+      this.db.exec('COMMIT')
+      return updated.changes > 0
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  startEmailVerification(id: string, email: string) {
+    const token = randomBytes(24).toString('base64url')
+    const result = this.db.prepare(`
+      INSERT INTO email_verifications(account, email, digest, expires)
+      SELECT account, email, ?, ? FROM account_emails WHERE account = ? AND email = ? AND verified = 0
+      ON CONFLICT(account) DO UPDATE SET email = excluded.email, digest = excluded.digest, expires = excluded.expires
+    `).run(tokenHash(token), Date.now() + 30 * 60 * 1000, id, email)
+    return result.changes ? token : undefined
+  }
+
+  discardEmailVerification(id: string, token: string) {
+    this.db.prepare('DELETE FROM email_verifications WHERE account = ? AND digest = ?').run(id, tokenHash(token))
+  }
+
+  verifyEmail(id: string, token: string) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = this.db.prepare(`
+        UPDATE account_emails SET verified = 1 WHERE account = ? AND verified = 0 AND EXISTS (
+          SELECT 1 FROM email_verifications
+          WHERE account = account_emails.account AND email = account_emails.email AND digest = ? AND expires > ?
+        )
+      `).run(id, tokenHash(token), Date.now())
+      if (result.changes) this.discardEmailVerification(id, token)
+      this.db.exec('COMMIT')
+      return result.changes > 0
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  async changePassword(id: string, current: string, replacement: string) {
+    const record = this.db.prepare('SELECT password FROM accounts WHERE id = ?').get(id)?.password
+    if (typeof record !== 'string' || !await matchesPassword(current, record)) return false
+    const next = await derivePasswordRecord(replacement)
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const updated = this.db.prepare('UPDATE accounts SET password = ? WHERE id = ? AND password = ? AND banned = 0')
+        .run(next, id, record)
+      if (updated.changes) this.db.prepare('DELETE FROM web_sessions WHERE user = ?').run(id)
+      this.db.exec('COMMIT')
+      return updated.changes > 0
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  changeRole(id: string, role: 'member' | 'admin') {
+    return this.db.prepare("UPDATE accounts SET role = ? WHERE id = ? AND role <> 'guest' AND banned = 0").run(role, id).changes > 0
+  }
+
+  removeAccount(id: string) {
+    return this.db.prepare("DELETE FROM accounts WHERE id = ? AND role <> 'admin'").run(id).changes > 0
+  }
+
+  accountExists(username: string) {
+    return Boolean(this.db.prepare('SELECT 1 FROM accounts WHERE username = ?').get(username))
+  }
+
+  async login(username: string, password: string): Promise<User | null> {
+    const lookup = this.db.prepare('SELECT * FROM accounts WHERE username = ?')
+    const account = (lookup.get(username) ?? lookup.get(username.toLowerCase())) as unknown as Account | undefined
+    const record = account?.password ?? dummyPasswordRecord
+    const match = await matchesPassword(password, record)
+    if (!account || !account.password || !match || account.banned) return null
+    let expected = record
+    if (record.startsWith('dart-sha256:')) {
+      expected = await derivePasswordRecord(password)
+      const upgraded = this.db.prepare('UPDATE accounts SET password = ? WHERE id = ? AND password = ? AND banned = 0')
+        .run(expected, account.id, record)
+      if (!upgraded.changes) return null
+    }
+    // A concurrent credential change can invalidate the password while scrypt runs.
+    const current = this.db.prepare('SELECT id, name, role FROM accounts WHERE id = ? AND password = ? AND banned = 0')
+      .get(account.id, expected)
+    return current ? current as unknown as User : null
+  }
+
+  session(user: string) {
+    const token = randomBytes(32).toString('base64url')
+    this.db.prepare('INSERT INTO web_sessions VALUES (?, ?, ?)').run(tokenHash(token), user, Date.now() + sessionLifetime)
+    return { token, maxAge: sessionLifetime }
+  }
+
+  authenticate(token?: string) {
+    if (!token || !/^[a-zA-Z0-9_-]{43}$/.test(token)) return
+    return this.db.prepare(`
+      SELECT id, name, role FROM accounts JOIN web_sessions ON accounts.id = web_sessions.user
+      WHERE digest = ? AND expires > ? AND banned = 0
+    `).get(tokenHash(token), Date.now()) as unknown as User | undefined
+  }
+
+  logout(token?: string) {
+    if (token && /^[a-zA-Z0-9_-]{43}$/.test(token)) {
+      this.db.prepare('DELETE FROM web_sessions WHERE digest = ?').run(tokenHash(token))
+    }
+  }
+
+  private migrateStorage() {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const columns = this.db.prepare('PRAGMA table_info(custom_words)').all()
+      if (!columns.some(column => column.name === 'aliases')) {
+        this.db.exec("ALTER TABLE custom_words ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'")
+      }
+      const reviewColumns = this.db.prepare('PRAGMA table_info(web_reviews)').all()
+      if (!reviewColumns.some(column => column.name === 'mode')) {
+        this.db.exec("ALTER TABLE web_reviews ADD COLUMN mode TEXT NOT NULL DEFAULT 'multiplayer'")
+      }
+      if (!reviewColumns.some(column => column.name === 'author')) {
+        this.db.exec('ALTER TABLE web_reviews ADD COLUMN author TEXT')
+      }
+      if (!reviewColumns.some(column => column.name === 'roomCode')) {
+        this.db.exec('ALTER TABLE web_reviews ADD COLUMN roomCode TEXT')
+      }
+      const logColumns = this.db.prepare('PRAGMA table_info(match_logs)').all()
+      if (!logColumns.some(column => column.name === 'winner')) {
+        this.db.exec('ALTER TABLE match_logs ADD COLUMN winner TEXT')
+      }
+      if (!logColumns.some(column => column.name === 'roomCode')) {
+        this.db.exec('ALTER TABLE match_logs ADD COLUMN roomCode TEXT')
+      }
+      const marker = this.db.prepare("SELECT 1 FROM web_settings WHERE key = 'default_words_v1'").get()
+      if (!marker) {
+        const add = this.db.prepare('INSERT OR IGNORE INTO custom_words(word, category, aliases) VALUES (?, ?, ?)')
+        for (const word of builtInWords) add.run(word.word, word.category, JSON.stringify(word.aliases))
+        this.db.prepare("INSERT INTO web_settings VALUES ('default_words_v1', '1')").run()
+      }
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  categories() {
+    const rows = this.db.prepare("SELECT DISTINCT category FROM custom_words WHERE category <> '全部' ORDER BY category").all()
+    return ['全部', ...rows.map(row => String(row.category))]
+  }
+
+  words(category: string): (Word & { id: number })[] {
+    const rows = category === '全部'
+      ? this.db.prepare('SELECT id, word, category, aliases FROM custom_words ORDER BY category, word').all()
+      : this.db.prepare('SELECT id, word, category, aliases FROM custom_words WHERE category = ? ORDER BY word').all(category)
+    return rows.map(row => ({
+      id: Number(row.id), word: String(row.word), category: String(row.category),
+      aliases: JSON.parse(String(row.aliases)) as string[],
+    }))
+  }
+
+  presets(owner: string): RoomPreset[] {
+    return this.db.prepare('SELECT id, name, config FROM room_presets WHERE owner = ? ORDER BY name, id')
+      .all(owner).map(row => ({ id: String(row.id), name: String(row.name), config: JSON.parse(String(row.config)) as RoomConfig }))
+  }
+
+  addPreset(owner: string, name: string, config: RoomConfig): RoomPreset | undefined {
+    const id = randomUUID()
+    const result = this.db.prepare(`
+      INSERT INTO room_presets(id, owner, name, config) SELECT ?, ?, ?, ?
+      WHERE (SELECT count(*) FROM room_presets WHERE owner = ?) < 20
+    `).run(id, owner, name, JSON.stringify(config), owner)
+    if (result.changes) return { id, name, config }
+  }
+
+  updatePreset(owner: string, id: string, name: string, config: RoomConfig): RoomPreset | undefined {
+    const result = this.db.prepare('UPDATE room_presets SET name = ?, config = ? WHERE id = ? AND owner = ?')
+      .run(name, JSON.stringify(config), id, owner)
+    if (result.changes) return { id, name, config }
+  }
+
+  removePreset(owner: string, id: string) {
+    return this.db.prepare('DELETE FROM room_presets WHERE id = ? AND owner = ?').run(id, owner).changes > 0
+  }
+
+  saveReview(title: string, answer: string | null, marks: Mark[], users: Iterable<string>,
+    { mode = 'multiplayer', author = null, roomCode = null }: { mode?: ReviewMode; author?: string | null; roomCode?: string | null } = {},
+  ) {
+    if (!marks.length) return
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const createdAt = Date.now()
+      const result = this.db.prepare('INSERT INTO web_reviews(title, answer, marks, createdAt, mode, author, roomCode) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(title, answer, JSON.stringify(marks), createdAt, mode, author, roomCode)
+      const addAccess = this.db.prepare('INSERT INTO review_access VALUES (?, ?)')
+      for (const user of new Set(users)) addAccess.run(result.lastInsertRowid, user)
+      const settings = this.serviceSettings()
+      this.trimReviews(mode, mode === 'solo' ? settings.maxSoloCloudReviews : settings.maxCloudReviews)
+      this.db.exec('COMMIT')
+      return { id: Number(result.lastInsertRowid), title, answer, createdAt, featured: 0, mode, author }
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  private trimReviews(mode: ReviewMode, limit: number) {
+    this.db.prepare(`
+      DELETE FROM web_reviews WHERE id IN (
+        SELECT id FROM web_reviews WHERE mode = ? AND featured = 0 ORDER BY id DESC LIMIT -1 OFFSET ?
+      )
+    `).run(mode, limit)
+  }
+
+  reviews(user: string | undefined, before: number, featured: boolean) {
+    return this.db.prepare(`
+      SELECT id, title, answer, createdAt, featured, mode, author FROM web_reviews
+      WHERE id < ? AND (featured = 1 OR (? = 0 AND EXISTS (
+        SELECT 1 FROM review_access WHERE review = web_reviews.id AND user = ?
+      )))
+      ORDER BY id DESC LIMIT 12
+    `).all(before, Number(featured), user ?? '') as unknown as Review[]
+  }
+
+  reviewCount(user: string | undefined, featured: boolean) {
+    return Number(this.db.prepare(`
+      SELECT count(*) AS count FROM web_reviews WHERE featured = 1 OR (? = 0 AND EXISTS (
+        SELECT 1 FROM review_access WHERE review = web_reviews.id AND user = ?
+      ))
+    `).get(Number(featured), user ?? '')?.count ?? 0)
+  }
+
+  logMatch(title: string, players: number, rounds: number, roomCode: string, winner: string | null) {
+    this.db.prepare('INSERT INTO match_logs(title, players, completedRounds, createdAt, roomCode, winner) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(title, players, rounds, Date.now(), roomCode, winner)
+    this.db.exec('DELETE FROM match_logs WHERE id IN (SELECT id FROM match_logs ORDER BY id DESC LIMIT -1 OFFSET 2000)')
+  }
+
+  cleanupMatchLogs() {
+    return this.db.prepare('DELETE FROM match_logs').run().changes
+  }
+
+  review(id: number, user?: User) {
+    const row = this.db.prepare(`
+      SELECT id, title, answer, createdAt, featured, mode, author, marks FROM web_reviews
+      WHERE id = ? AND (featured = 1 OR ? = 1 OR EXISTS (
+        SELECT 1 FROM review_access WHERE review = web_reviews.id AND user = ?
+      ))
+    `).get(id, Number(user?.role === 'admin'), user?.id ?? '')
+    if (!row) return
+    return { ...row, marks: JSON.parse(String(row.marks)) as Mark[] }
+  }
+
+  serviceSettings(): ServiceSettings {
+    const row = this.db.prepare("SELECT value FROM web_settings WHERE key = 'service'").get()
+    return row ? { ...defaultSettings, ...JSON.parse(String(row.value)) } : { ...defaultSettings }
+  }
+
+  saveServiceSettings(settings: ServiceSettings) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db.prepare("INSERT INTO web_settings VALUES ('service', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(settings))
+      this.trimReviews('solo', settings.maxSoloCloudReviews)
+      this.trimReviews('multiplayer', settings.maxCloudReviews)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  announcement() {
+    return String(this.db.prepare("SELECT value FROM web_settings WHERE key = 'announcement'").get()?.value ?? '')
+  }
+
+  setAnnouncement(value: string) {
+    this.db.prepare("INSERT INTO web_settings VALUES ('announcement', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(value)
+  }
+
+  recordRanking(account: string, score: number, flowers: number) {
+    this.db.prepare(`
+      INSERT INTO rankings(account, score, flowers)
+      SELECT id, ?, ? FROM accounts WHERE id = ? AND role <> 'guest' AND banned = 0
+      ON CONFLICT(account) DO UPDATE SET score = score + excluded.score, flowers = flowers + excluded.flowers
+    `).run(score, flowers, account)
+  }
+
+  leaderboard() {
+    const entries = (column: 'score' | 'flowers') => this.db.prepare(`
+      SELECT name, score, flowers FROM rankings JOIN accounts ON accounts.id = rankings.account
+      WHERE banned = 0 AND ${column} > 0 ORDER BY ${column} DESC, account ASC LIMIT 20
+    `).all()
+    return { score: entries('score'), flowers: entries('flowers') }
+  }
+
+  suggestWord(answer: string, alias: string, hint: string) {
+    this.db.prepare('INSERT INTO word_suggestions(answer, alias, hint, createdAt) VALUES (?, ?, ?, ?)').run(answer, alias, hint, Date.now())
+    this.db.exec('DELETE FROM word_suggestions WHERE id IN (SELECT id FROM word_suggestions ORDER BY id DESC LIMIT -1 OFFSET 500)')
+  }
+
+  suggestions(before: number) {
+    return this.db.prepare('SELECT id, answer, alias, hint, createdAt FROM word_suggestions WHERE id < ? ORDER BY id DESC LIMIT 50').all(before)
+  }
+
+  deleteSuggestion(id: number) {
+    return this.db.prepare('DELETE FROM word_suggestions WHERE id = ?').run(id).changes > 0
+  }
+
+  reviewStats() {
+    const row = this.db.prepare(`
+      SELECT
+        count(CASE WHEN mode = 'solo' THEN 1 END) AS solo,
+        count(CASE WHEN mode = 'multiplayer' THEN 1 END) AS multiplayer,
+        count(CASE WHEN featured = 1 THEN 1 END) AS featured
+      FROM web_reviews
+    `).get()!
+    return { solo: Number(row.solo), multiplayer: Number(row.multiplayer), featured: Number(row.featured) }
+  }
+
+  dataStats() {
+    const tables = ['accounts', 'web_sessions', 'web_reviews', 'custom_words', 'word_suggestions', 'match_logs', 'room_presets', 'admin_audit'] as const
+    const bytes = [this.path, this.path + '-wal'].reduce((total, file) => total + (statSync(file, { throwIfNoEntry: false })?.size ?? 0), 0)
+    const counts: Record<string, number> = Object.fromEntries(tables.map(table => [table,
+      Number(this.db.prepare('SELECT count(*) AS count FROM ' + table).get()?.count ?? 0),
+    ]))
+    const reviews = this.reviewStats()
+    counts.solo_reviews = reviews.solo
+    counts.multi_reviews = reviews.multiplayer
+    counts.featured_reviews = reviews.featured
+    return { bytes, counts }
+  }
+
+  cleanupReviews(includeFeatured: boolean) {
+    return this.db.prepare('DELETE FROM web_reviews WHERE featured = 0 OR ? = 1').run(Number(includeFeatured)).changes
+  }
+
+  deleteReview(id: number) {
+    return this.db.prepare('DELETE FROM web_reviews WHERE id = ?').run(id).changes
+  }
+
+  dataSnapshot() {
+    return {
+      createdAt: Date.now(), announcement: this.announcement(), settings: this.serviceSettings(), leaderboard: this.leaderboard(),
+      words: this.words('全部'), featured: this.reviews(undefined, Number.MAX_SAFE_INTEGER, true),
+      matchLogs: this.db.prepare('SELECT id, title, players, completedRounds, createdAt, winner, roomCode FROM match_logs ORDER BY id DESC LIMIT 200').all(),
+      reviews: this.db.prepare('SELECT id, title, mode, featured, createdAt, author, roomCode FROM web_reviews ORDER BY id DESC LIMIT 200').all(),
+    }
+  }
+
+  adminOverview() {
+    return {
+      users: this.db.prepare('SELECT id, name, username, role, banned, email, verified FROM accounts LEFT JOIN account_emails ON id = account ORDER BY accounts.rowid DESC LIMIT 100').all(),
+      reviews: this.db.prepare('SELECT id, title, answer, createdAt, featured, mode, author, roomCode FROM web_reviews ORDER BY id DESC LIMIT 100').all(),
+      words: this.words('全部'),
+    }
+  }
+
+  audit(actor: string, action: string, target: string | null) {
+    this.db.prepare('INSERT INTO admin_audit(actor, action, target, createdAt) VALUES (?, ?, ?, ?)')
+      .run(actor, action, target, Date.now())
+  }
+
+  setBan(id: string, banned: boolean) {
+    this.db.prepare("UPDATE accounts SET banned = ? WHERE id = ? AND role <> 'admin'").run(Number(banned), id)
+    if (banned) this.db.prepare('DELETE FROM web_sessions WHERE user IN (SELECT id FROM accounts WHERE id = ? AND banned = 1)').run(id)
+  }
+
+  featureReview(id: number, featured: boolean) {
+    this.db.prepare('UPDATE web_reviews SET featured = ? WHERE id = ?').run(Number(featured), id)
+  }
+
+  addWord(word: string, category: string, aliases: string[]) {
+    return this.db.prepare(`
+      INSERT INTO custom_words(word, category, aliases) SELECT ?, ?, ?
+      WHERE EXISTS (SELECT 1 FROM custom_words WHERE word = ?) OR (SELECT count(*) FROM custom_words) < ?
+      ON CONFLICT(word) DO UPDATE SET category=excluded.category, aliases=excluded.aliases
+    `).run(word, category, JSON.stringify(aliases), word, maxDefaultWords).changes > 0
+  }
+
+  updateWord(id: number, word: string, category: string, aliases: string[]) {
+    return this.db.prepare('UPDATE custom_words SET word = ?, category = ?, aliases = ? WHERE id = ?')
+      .run(word, category, JSON.stringify(aliases), id).changes > 0
+  }
+
+  removeWord(id: number) { this.db.prepare('DELETE FROM custom_words WHERE id = ?').run(id) }
+  close() { this.db.close() }
+}
