@@ -754,6 +754,7 @@ class _HomePageState extends State<HomePage> {
     var reduceMotion = _settings.reduceMotion;
     var soundEnabled = _settings.soundEnabled;
     var stylusOnly = _settings.stylusOnly;
+    var darkMode = _settings.darkMode;
 
     await showDialog<void>(
       context: context,
@@ -790,6 +791,11 @@ class _HomePageState extends State<HomePage> {
                   value: reduceMotion,
                   onChanged: (v) => setDialogState(() => reduceMotion = v),
                 ),
+                SwitchListTile(
+                  title: const Text('深色模式'),
+                  value: darkMode,
+                  onChanged: (v) => setDialogState(() => darkMode = v),
+                ),
               ],
             ),
           ),
@@ -808,8 +814,10 @@ class _HomePageState extends State<HomePage> {
                   soundEnabled: soundEnabled,
                   stylusOnly: stylusOnly,
                   reduceMotion: reduceMotion,
+                  darkMode: darkMode,
                 );
                 await widget.settingsRepo.save(next);
+                AppTheme.darkModeNotifier.value = darkMode;
                 if (!mounted) return;
                 setState(() => _settings = next);
                 if (ctx.mounted) Navigator.of(ctx).pop();
@@ -998,6 +1006,27 @@ class _HomePageState extends State<HomePage> {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
+                IconButton(
+                  tooltip: '切换明暗界面',
+                  style: IconButton.styleFrom(
+                    backgroundColor:
+                        colorScheme.surfaceContainerHigh.withValues(alpha: 0.78),
+                  ),
+                  icon: Icon(
+                    AppTheme.isDark(context)
+                        ? Icons.light_mode_rounded
+                        : Icons.dark_mode_rounded,
+                    size: 18,
+                  ),
+                  onPressed: () async {
+                    final nextDark = !AppTheme.isDark(context);
+                    final next = _settings.copyWith(darkMode: nextDark);
+                    AppTheme.darkModeNotifier.value = nextDark;
+                    await widget.settingsRepo.save(next);
+                    if (mounted) setState(() => _settings = next);
+                  },
+                ),
+                const SizedBox(width: 8),
                 if (widget.cloudService.currentUser?.isAdmin == true) ...[
                   ActionChip(
                     avatar: Icon(

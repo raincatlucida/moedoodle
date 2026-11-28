@@ -12,18 +12,21 @@ class ImageExporter {
 
   static Future<String> exportPng(
     List<StrokeMark> marks, {
+    bool whiteBackground = true,
     String filenamePrefix = 'moewdoodle',
   }) async {
     const size = Size(1600, 1200);
+    final bg = whiteBackground ? Colors.white : AppTheme.background;
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder, Offset.zero & size);
-    canvas.drawRect(Offset.zero & size, Paint()..color = AppTheme.background);
+    canvas.drawRect(Offset.zero & size, Paint()..color = bg);
     for (var i = 0; i < marks.length; i++) {
       SketchCanvasPainterHelper.drawMark(
         canvas,
         size,
         marks[i],
         priorMarks: marks.sublist(0, i),
+        backgroundColor: bg,
       );
     }
     final picture = recorder.endRecording();
@@ -35,6 +38,6 @@ class ImageExporter {
     final path =
         '${Directory.systemTemp.path}${Platform.pathSeparator}${filenamePrefix}_${DateTime.now().millisecondsSinceEpoch}.png';
     await File(path).writeAsBytes(bytes.buffer.asUint8List());
-    return '已导出：$path';
+    return '已导出${whiteBackground ? '白底' : '暗色底'}高清 PNG：$path';
   }
 }

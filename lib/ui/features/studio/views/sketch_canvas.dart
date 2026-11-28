@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../../../domain/models/stroke.dart';
 import '../../../core/app_theme.dart';
@@ -24,6 +25,7 @@ class SketchCanvas extends StatefulWidget {
     this.smoothing = 0.65,
     this.zoom = 1.0,
     this.panOffset = Offset.zero,
+    this.panMode = false,
     this.stylusOnly = false,
     this.interactive = true,
     this.onStrokeStart,
@@ -42,6 +44,7 @@ class SketchCanvas extends StatefulWidget {
   final double smoothing;
   final double zoom;
   final Offset panOffset;
+  final bool panMode;
   final bool stylusOnly;
   final bool interactive;
   final StrokePointCallback? onStrokeStart;
@@ -55,8 +58,11 @@ class SketchCanvas extends StatefulWidget {
 }
 
 class _SketchCanvasState extends State<SketchCanvas> {
+  final FocusNode _focusNode = FocusNode(debugLabel: 'SketchCanvasFocus');
   Offset? _hoverPos;
   int? _panPointer;
+  bool _spacePressed = false;
+  double _panZoomBaseScale = 1.0;
   final Map<int, Offset> _touchPointers = {};
   bool _wasMultiTouch = false;
   ui.Picture? _cachedPicture;
@@ -65,16 +71,18 @@ class _SketchCanvasState extends State<SketchCanvas> {
 
   @override
   void dispose() {
+    _focusNode.dispose();
     _cachedPicture?.dispose();
     super.dispose();
   }
 
-  ui.Picture _ensureCachedPicture(Size size) {
+  ui.Picture _ensureCachedPicture(Size size, Color backgroundColor) {
     final key = Object.hash(
       widget.marks.length,
       widget.marks.isEmpty ? 0 : widget.marks.last.hashCode,
       size.width.round(),
       size.height.round(),
+      backgroundColor.toARGB32(),
     );
     if (_cachedPicture != null && _cachedKey == key && _cachedSize == size) {
       return _cachedPicture!;
@@ -84,7 +92,7 @@ class _SketchCanvasState extends State<SketchCanvas> {
     final canvas = Canvas(recorder, Offset.zero & size);
     canvas.drawRect(
       Offset.zero & size,
-      Paint()..color = AppTheme.background,
+      Paint()..color = backgroundColor,
     );
     for (var i = 0; i < widget.marks.length; i++) {
       _VectorSketchPainter.drawMark(
@@ -92,6 +100,7 @@ class _SketchCanvasState extends State<SketchCanvas> {
         size,
         widget.marks[i],
         priorMarks: widget.marks.sublist(0, i),
+        backgroundColor: backgroundColor,
       );
     }
     _cachedPicture = recorder.endRecording();
@@ -118,14 +127,16 @@ class _SketchCanvasState extends State<SketchCanvas> {
 
   @override
   Widget build(BuildContext context) {
+    final canvasBg = AppTheme.canvasBgOf(context);
+    final isGrabActive = widget.panMode || _spacePressed;
     return AspectRatio(
       aspectRatio: 4 / 3,
       child: DecoratedBox(
         decoration: BoxDecoration(
-          color: AppTheme.background,
+          color: canvasBg,
           borderRadius: BorderRadius.circular(14),
           border: Border.all(
-            color: Colors.black.withValues(alpha: 0.10),
+            color: AppTheme.borderOf(context),
             width: 1.5,
           ),
           boxShadow: [
@@ -138,66 +149,122 @@ class _SketchCanvasState extends State<SketchCanvas> {
         ),
         child: ClipRRect(
           borderRadius: BorderRadius.circular(13),
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final size = constraints.biggest;
-              final cached = _ensureCachedPicture(size);
-              Offset normalize(Offset local) {
-                if (size.width <= 0 || size.height <= 0) return Offset.zero;
-                final center = Offset(size.width / 2, size.height / 2);
-                final adjusted =
-                    (local - center - widget.panOffset) / widget.zoom + center;
-                return Offset(
-                  (adjusted.dx / size.width).clamp(0.0, 1.0),
-                  (adjusted.dy / size.height).clamp(0.0, 1.0),
-                );
+          child: Focus(
+            focusNode: _focusNode,
+            onKeyEvent: (_, event) {
+              if (!widget.interactive || widget.onViewportChanged == null) {
+                return KeyEventResult.ignored;
               }
+              if (event.logicalKey == LogicalKeyboardKey.space) {
+                final pressed = event is KeyDownEvent || event is KeyRepeatEvent;
+                if (pressed != _spacePressed) {
+                  setState(() => _spacePressed = pressed);
+                }
+                return KeyEventResult.handled;
+              }
+              if (event is KeyDownEvent || event is KeyRepeatEvent) {
+                const step = 32.0;
+                Offset? delta;
+                if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+                  delta = const Offset(0, step);
+                } else if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+                  delta = const Offset(0, -step);
+                } else if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+                  delta = const Offset(step, 0);
+                } else if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
+                  delta = const Offset(-step, 0);
+                }
+                if (delta != null) {
+                  widget.onViewportChanged!(widget.zoom, widget.panOffset + delta);
+                  return KeyEventResult.handled;
+                }
+              }
+              return KeyEventResult.ignored;
+            },
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final size = constraints.biggest;
+                final cached = _ensureCachedPicture(size, canvasBg);
+                Offset normalize(Offset local) {
+                  if (size.width <= 0 || size.height <= 0) return Offset.zero;
+                  final center = Offset(size.width / 2, size.height / 2);
+                  final adjusted =
+                      (local - center - widget.panOffset) / widget.zoom + center;
+                  return Offset(
+                    (adjusted.dx / size.width).clamp(0.0, 1.0),
+                    (adjusted.dy / size.height).clamp(0.0, 1.0),
+                  );
+                }
 
-              return MouseRegion(
-                onHover: widget.interactive
-                    ? (e) => setState(() => _hoverPos = e.localPosition)
-                    : null,
-                onExit: (_) => setState(() => _hoverPos = null),
-                child: Listener(
-                  behavior: HitTestBehavior.opaque,
-                  onPointerSignal: (signal) {
-                    if (!widget.interactive ||
-                        signal is! PointerScrollEvent ||
-                        widget.onViewportChanged == null) {
-                      return;
-                    }
-                    final factor = signal.scrollDelta.dy < 0 ? 1.10 : 0.91;
-                    final nextZoom = (widget.zoom * factor).clamp(1.0, 4.0);
-                    if (nextZoom == widget.zoom) return;
-                    final center = Offset(size.width / 2, size.height / 2);
-                    final anchor =
-                        (signal.localPosition - center - widget.panOffset) /
-                            widget.zoom;
-                    final nextPan =
-                        signal.localPosition - center - anchor * nextZoom;
-                    widget.onViewportChanged!(nextZoom, nextPan);
-                  },
-                  onPointerDown: (event) {
-                    if (!widget.interactive) return;
-                    final isSecondaryOrMiddle =
-                        (event.buttons & kSecondaryMouseButton) != 0 ||
-                            (event.buttons & kMiddleMouseButton) != 0;
-                    if (isSecondaryOrMiddle && _panPointer == null) {
-                      _panPointer = event.pointer;
-                      return;
-                    }
-                    if (!_acceptsPointer(event)) return;
-                    _touchPointers[event.pointer] = event.localPosition;
-                    if (_touchPointers.length == 1 && !_wasMultiTouch) {
-                      widget.onStrokeStart?.call(
-                        normalize(event.localPosition),
-                        _extractPressure(event),
+                return MouseRegion(
+                  cursor: _panPointer != null
+                      ? SystemMouseCursors.grabbing
+                      : (isGrabActive
+                          ? SystemMouseCursors.grab
+                          : MouseCursor.defer),
+                  onHover: widget.interactive
+                      ? (e) => setState(() => _hoverPos = e.localPosition)
+                      : null,
+                  onExit: (_) => setState(() => _hoverPos = null),
+                  child: Listener(
+                    behavior: HitTestBehavior.opaque,
+                    onPointerPanZoomStart: (event) {
+                      _panZoomBaseScale = widget.zoom;
+                    },
+                    onPointerPanZoomUpdate: (event) {
+                      if (!widget.interactive ||
+                          widget.onViewportChanged == null) {
+                        return;
+                      }
+                      final nextZoom =
+                          (_panZoomBaseScale * event.scale).clamp(1.0, 4.0);
+                      widget.onViewportChanged!(
+                        nextZoom,
+                        widget.panOffset + event.panDelta,
                       );
-                    } else if (_touchPointers.length >= 2) {
-                      _wasMultiTouch = true;
-                      widget.onStrokeCancel?.call();
-                    }
-                  },
+                    },
+                    onPointerSignal: (signal) {
+                      if (!widget.interactive ||
+                          signal is! PointerScrollEvent ||
+                          widget.onViewportChanged == null) {
+                        return;
+                      }
+                      final factor = signal.scrollDelta.dy < 0 ? 1.10 : 0.91;
+                      final nextZoom = (widget.zoom * factor).clamp(1.0, 4.0);
+                      if (nextZoom == widget.zoom) return;
+                      final center = Offset(size.width / 2, size.height / 2);
+                      final anchor =
+                          (signal.localPosition - center - widget.panOffset) /
+                              widget.zoom;
+                      final nextPan =
+                          signal.localPosition - center - anchor * nextZoom;
+                      widget.onViewportChanged!(nextZoom, nextPan);
+                    },
+                    onPointerDown: (event) {
+                      if (!widget.interactive) return;
+                      if (!_focusNode.hasFocus) {
+                        _focusNode.requestFocus();
+                      }
+                      final isSecondaryOrMiddle =
+                          (event.buttons & kSecondaryMouseButton) != 0 ||
+                              (event.buttons & kMiddleMouseButton) != 0;
+                      if ((isSecondaryOrMiddle || isGrabActive) &&
+                          _panPointer == null) {
+                        setState(() => _panPointer = event.pointer);
+                        return;
+                      }
+                      if (!_acceptsPointer(event)) return;
+                      _touchPointers[event.pointer] = event.localPosition;
+                      if (_touchPointers.length == 1 && !_wasMultiTouch) {
+                        widget.onStrokeStart?.call(
+                          normalize(event.localPosition),
+                          _extractPressure(event),
+                        );
+                      } else if (_touchPointers.length >= 2) {
+                        _wasMultiTouch = true;
+                        widget.onStrokeCancel?.call();
+                      }
+                    },
                   onPointerMove: (event) {
                     if (widget.interactive) {
                       setState(() => _hoverPos = event.localPosition);
@@ -244,7 +311,7 @@ class _SketchCanvasState extends State<SketchCanvas> {
                   },
                   onPointerUp: (event) {
                     if (event.pointer == _panPointer) {
-                      _panPointer = null;
+                      setState(() => _panPointer = null);
                       return;
                     }
                     if (_touchPointers.remove(event.pointer) != null) {
@@ -258,7 +325,7 @@ class _SketchCanvasState extends State<SketchCanvas> {
                   },
                   onPointerCancel: (event) {
                     if (event.pointer == _panPointer) {
-                      _panPointer = null;
+                      setState(() => _panPointer = null);
                       return;
                     }
                     if (_touchPointers.remove(event.pointer) != null) {
@@ -284,6 +351,7 @@ class _SketchCanvasState extends State<SketchCanvas> {
                       zoom: widget.zoom,
                       panOffset: widget.panOffset,
                       hoverPos: _hoverPos,
+                      backgroundColor: canvasBg,
                     ),
                   ),
                 ),
@@ -292,6 +360,7 @@ class _SketchCanvasState extends State<SketchCanvas> {
           ),
         ),
       ),
+    ),
     );
   }
 }
@@ -304,8 +373,15 @@ class SketchCanvasPainterHelper {
     Size size,
     StrokeMark mark, {
     required List<StrokeMark> priorMarks,
+    Color backgroundColor = AppTheme.background,
   }) =>
-      _VectorSketchPainter.drawMark(canvas, size, mark, priorMarks: priorMarks);
+      _VectorSketchPainter.drawMark(
+        canvas,
+        size,
+        mark,
+        priorMarks: priorMarks,
+        backgroundColor: backgroundColor,
+      );
 }
 
 class _VectorSketchPainter extends CustomPainter {
@@ -321,6 +397,7 @@ class _VectorSketchPainter extends CustomPainter {
     required this.zoom,
     required this.panOffset,
     required this.hoverPos,
+    required this.backgroundColor,
   });
 
   final ui.Picture cachedPicture;
@@ -334,6 +411,7 @@ class _VectorSketchPainter extends CustomPainter {
   final double zoom;
   final Offset panOffset;
   final Offset? hoverPos;
+  final Color backgroundColor;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -358,6 +436,7 @@ class _VectorSketchPainter extends CustomPainter {
           smoothing: smoothing,
         ),
         priorMarks: marks,
+        backgroundColor: backgroundColor,
       );
     }
     canvas.restore();
@@ -385,7 +464,16 @@ class _VectorSketchPainter extends CustomPainter {
     Size size,
     StrokeMark mark, {
     required List<StrokeMark> priorMarks,
+    Color backgroundColor = AppTheme.background,
   }) {
+    final isLightBg = backgroundColor.computeLuminance() > 0.5;
+    final effectiveColor = mark.style == BrushStyle.eraser
+        ? backgroundColor
+        : (isLightBg && mark.colorValue == AppTheme.textPrimary.toARGB32()
+            ? AppTheme.lightInkDefault
+            : (!isLightBg && mark.colorValue == AppTheme.lightInkDefault.toARGB32()
+                ? AppTheme.textPrimary
+                : mark.color));
     if (mark.style == BrushStyle.fill) {
       final seed = mark.points.isNotEmpty ? mark.points.first : const Offset(0.5, 0.5);
       final cacheKey = Object.hash(
@@ -394,10 +482,15 @@ class _VectorSketchPainter extends CustomPainter {
         seed.dy,
         priorMarks.length,
         priorMarks.isEmpty ? 0 : priorMarks.last.hashCode,
+        backgroundColor.toARGB32(),
       );
       final unitPath = _fillPathCache.putIfAbsent(
         cacheKey,
-        () => _computeFloodFillUnitPath(seed, priorMarks),
+        () => _computeFloodFillUnitPath(
+          seed,
+          priorMarks,
+          backgroundColor: backgroundColor,
+        ),
       );
       if (_fillPathCache.length > 64) {
         _fillPathCache.remove(_fillPathCache.keys.first);
@@ -407,7 +500,7 @@ class _VectorSketchPainter extends CustomPainter {
       canvas.drawPath(
         unitPath,
         Paint()
-          ..color = mark.color
+          ..color = effectiveColor
           ..style = PaintingStyle.fill
           ..isAntiAlias = true
           ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 0.0022),
@@ -452,24 +545,24 @@ class _VectorSketchPainter extends CustomPainter {
 
     switch (mark.style) {
       case BrushStyle.glow:
-        _drawGlowStroke(canvas, scaled, mark.color, baseWidth);
+        _drawGlowStroke(canvas, scaled, effectiveColor, baseWidth);
       case BrushStyle.pencil:
-        _drawPencilStroke(canvas, scaled, mark.color, baseWidth);
+        _drawPencilStroke(canvas, scaled, effectiveColor, baseWidth);
       case BrushStyle.marker:
-        _drawMarkerStroke(canvas, scaled, mark.color, baseWidth);
+        _drawMarkerStroke(canvas, scaled, effectiveColor, baseWidth);
       case BrushStyle.watercolor:
-        _drawWatercolorStroke(canvas, scaled, mark.color, baseWidth);
+        _drawWatercolorStroke(canvas, scaled, effectiveColor, baseWidth);
       case BrushStyle.spray:
-        _drawSprayStroke(canvas, scaled, mark.color, baseWidth);
+        _drawSprayStroke(canvas, scaled, effectiveColor, baseWidth);
       case BrushStyle.fineliner:
-        _drawFinelinerStroke(canvas, scaled, mark.color, baseWidth);
+        _drawFinelinerStroke(canvas, scaled, effectiveColor, baseWidth);
       case BrushStyle.round:
       case BrushStyle.eraser:
       case BrushStyle.fill:
         _drawVariableWidthStroke(
           canvas,
           scaled,
-          mark.color,
+          effectiveColor,
           baseWidth,
           pressures: mark.pressures,
         );
@@ -686,11 +779,12 @@ class _VectorSketchPainter extends CustomPainter {
 
   static ui.Path _computeFloodFillUnitPath(
     Offset normalizedSeed,
-    List<StrokeMark> priorMarks,
-  ) {
+    List<StrokeMark> priorMarks, {
+    Color backgroundColor = AppTheme.background,
+  }) {
     const w = 400;
     const h = 300;
-    final bg = AppTheme.background.toARGB32();
+    final bg = backgroundColor.toARGB32();
     final grid = Uint32List(w * h)..fillRange(0, w * h, bg);
 
     void paintDisk(int cx, int cy, int r, int colorVal) {
@@ -728,12 +822,14 @@ class _VectorSketchPainter extends CustomPainter {
       // cleanly to the center of the brush path without leaving gaps.
       final radius =
           (m.width * m.style.widthScale * (w / 800.0) * 0.15).round().clamp(1, 2);
+      final strokeColorVal =
+          m.style == BrushStyle.eraser ? bg : m.colorValue;
       for (var i = 0; i < m.points.length; i++) {
         final p0 = m.points[i];
         final x0 = (p0.dx * (w - 1)).round().clamp(0, w - 1);
         final y0 = (p0.dy * (h - 1)).round().clamp(0, h - 1);
         if (i == 0) {
-          paintDisk(x0, y0, radius, m.colorValue);
+          paintDisk(x0, y0, radius, strokeColorVal);
         } else {
           final prev = m.points[i - 1];
           final px = (prev.dx * (w - 1)).round().clamp(0, w - 1);
@@ -743,7 +839,7 @@ class _VectorSketchPainter extends CustomPainter {
             final t = s / steps;
             final ix = (px + (x0 - px) * t).round();
             final iy = (py + (y0 - py) * t).round();
-            paintDisk(ix, iy, radius, m.colorValue);
+            paintDisk(ix, iy, radius, strokeColorVal);
           }
         }
       }

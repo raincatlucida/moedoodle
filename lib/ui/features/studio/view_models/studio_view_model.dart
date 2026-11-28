@@ -83,6 +83,7 @@ class StudioViewModel extends ChangeNotifier {
   bool smoothingExpanded = false;
   double zoom = 1.0;
   Offset panOffset = Offset.zero;
+  bool panMode = false;
 
   // 练习与对局状态
   MatchState matchState = const MatchState();
@@ -162,22 +163,31 @@ class StudioViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  void togglePanMode() {
+    HapticFeedback.selectionClick();
+    panMode = !panMode;
+    notifyListeners();
+  }
+
+  void panBy(Offset delta) {
+    updateViewport(zoom, panOffset + delta);
+  }
+
   void updateViewport(double nextZoom, Offset nextPan) {
     zoom = nextZoom.clamp(1.0, 4.0);
-    panOffset = zoom <= 1.001
-        ? Offset.zero
-        : Offset(
-            nextPan.dx.clamp(-600.0, 600.0),
-            nextPan.dy.clamp(-450.0, 450.0),
-          );
+    panOffset = Offset(
+      nextPan.dx.clamp(-600.0, 600.0),
+      nextPan.dy.clamp(-450.0, 450.0),
+    );
     notifyListeners();
   }
 
   void resetViewport() {
-    if (zoom == 1.0 && panOffset == Offset.zero) return;
+    if (zoom == 1.0 && panOffset == Offset.zero && !panMode) return;
     HapticFeedback.selectionClick();
     zoom = 1.0;
     panOffset = Offset.zero;
+    panMode = false;
     notifyListeners();
   }
 

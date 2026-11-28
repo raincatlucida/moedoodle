@@ -6,7 +6,9 @@ import 'package:moewdoodle/data/repositories/brush_settings_repository.dart';
 import 'package:moewdoodle/data/repositories/review_history_repository.dart';
 import 'package:moewdoodle/data/repositories/word_bank_repository.dart';
 import 'package:moewdoodle/data/services/ipv4_match_service.dart';
+import 'package:moewdoodle/domain/models/stroke.dart';
 import 'package:moewdoodle/ui/core/app_theme.dart';
+import 'package:moewdoodle/ui/core/image_exporter.dart';
 import 'package:moewdoodle/ui/features/studio/view_models/studio_view_model.dart';
 import 'package:moewdoodle/ui/features/studio/views/studio_page.dart';
 
@@ -78,5 +80,45 @@ void main() {
       await tester.pump();
     }
     expect(vm.marks.length, 4);
+
+    // Verify theme toggle & viewport panning at 100% zoom.
+    AppTheme.darkModeNotifier.value = true;
+    await tester.tap(find.byTooltip('切换明暗界面'));
+    await tester.pump();
+    expect(AppTheme.darkModeNotifier.value, isFalse);
+    expect(vm.settings.darkMode, isFalse);
+
+    vm.panBy(const Offset(48, -32));
+    await tester.pump();
+    expect(vm.panOffset, const Offset(48, -32));
+    expect(find.byTooltip('画板上移'), findsOneWidget);
+    expect(find.byTooltip('画板下移'), findsOneWidget);
+    expect(find.byTooltip('画板左移'), findsOneWidget);
+    expect(find.byTooltip('画板右移'), findsOneWidget);
+
+    vm.resetViewport();
+    await tester.pump();
+    expect(vm.panOffset, Offset.zero);
+  });
+
+  test('ImageExporter exports white-background PNG from dark-canvas strokes', () async {
+    final msg = await ImageExporter.exportPng(
+      [
+        StrokeMark(
+          style: BrushStyle.round,
+          colorValue: AppTheme.textPrimary.toARGB32(),
+          width: 6,
+          points: const [Offset(0.2, 0.2), Offset(0.8, 0.8)],
+        ),
+      ],
+      whiteBackground: true,
+      filenamePrefix: 'moewdoodle_test_white',
+    );
+    expect(msg, contains('白底高清 PNG'));
+    final path = msg.split('：').last;
+    final file = File(path);
+    expect(await file.exists(), isTrue);
+    expect(await file.length(), greaterThan(100));
+    await file.delete();
   });
 }

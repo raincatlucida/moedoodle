@@ -13,7 +13,7 @@ void main() {
   runApp(MoewDoodleApp());
 }
 
-class MoewDoodleApp extends StatelessWidget {
+class MoewDoodleApp extends StatefulWidget {
   MoewDoodleApp({
     super.key,
     WordBankRepository? wordBank,
@@ -34,17 +34,37 @@ class MoewDoodleApp extends StatelessWidget {
   final CloudMatchService cloudService;
 
   @override
+  State<MoewDoodleApp> createState() => _MoewDoodleAppState();
+}
+
+class _MoewDoodleAppState extends State<MoewDoodleApp> {
+  @override
+  void initState() {
+    super.initState();
+    widget.settingsRepo.load().then((data) {
+      if (mounted) {
+        AppTheme.darkModeNotifier.value = data.darkMode;
+      }
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: '喵朵朵 MoewDoodle',
-      debugShowCheckedModeBanner: false,
-      theme: AppTheme.buildTheme(),
-      home: HomePage(
-        wordBank: wordBank,
-        settingsRepo: settingsRepo,
-        historyRepo: historyRepo,
-        matchService: matchService,
-        cloudService: cloudService,
+    return ValueListenableBuilder<bool>(
+      valueListenable: AppTheme.darkModeNotifier,
+      builder: (_, isDark, _) => MaterialApp(
+        title: '喵朵朵 MoewDoodle',
+        debugShowCheckedModeBanner: false,
+        theme: AppTheme.buildLightTheme(),
+        darkTheme: AppTheme.buildDarkTheme(),
+        themeMode: isDark ? ThemeMode.dark : ThemeMode.light,
+        home: HomePage(
+          wordBank: widget.wordBank,
+          settingsRepo: widget.settingsRepo,
+          historyRepo: widget.historyRepo,
+          matchService: widget.matchService,
+          cloudService: widget.cloudService,
+        ),
       ),
     );
   }

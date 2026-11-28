@@ -57,14 +57,14 @@ class _DynamicIslandChatState extends State<DynamicIslandChat> {
               ),
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
               decoration: BoxDecoration(
-                color: AppTheme.surface.withValues(alpha: 0.94),
+                color: AppTheme.surfaceOf(context).withValues(alpha: 0.94),
                 borderRadius: BorderRadius.circular(20),
                 border: Border.all(
-                  color: AppTheme.accent.withValues(alpha: 0.65),
+                  color: AppTheme.accentOf(context).withValues(alpha: 0.65),
                 ),
                 boxShadow: const [
                   BoxShadow(
-                    color: Colors.black45,
+                    color: Colors.black26,
                     blurRadius: 12,
                     offset: Offset(0, 4),
                   ),
@@ -75,8 +75,8 @@ class _DynamicIslandChatState extends State<DynamicIslandChat> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,
-                style: const TextStyle(
-                  color: AppTheme.textPrimary,
+                style: TextStyle(
+                  color: AppTheme.textPrimaryOf(context),
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
                 ),
@@ -97,12 +97,14 @@ class _DynamicIslandChatState extends State<DynamicIslandChat> {
           height: 310,
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
-            color: AppTheme.surface.withValues(alpha: 0.96),
+            color: AppTheme.surfaceOf(context).withValues(alpha: 0.96),
             borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: AppTheme.accent.withValues(alpha: 0.55)),
+            border: Border.all(
+              color: AppTheme.accentOf(context).withValues(alpha: 0.55),
+            ),
             boxShadow: const [
               BoxShadow(
-                color: Colors.black54,
+                color: Colors.black26,
                 blurRadius: 18,
                 offset: Offset(0, 8),
               ),
@@ -112,12 +114,12 @@ class _DynamicIslandChatState extends State<DynamicIslandChat> {
             children: [
               Row(
                 children: [
-                  const Text(
+                  Text(
                     '💬 聊天与动态',
                     style: TextStyle(
                       fontSize: 15,
                       fontWeight: FontWeight.bold,
-                      color: AppTheme.textPrimary,
+                      color: AppTheme.textPrimaryOf(context),
                     ),
                   ),
                   const Spacer(),
@@ -127,13 +129,15 @@ class _DynamicIslandChatState extends State<DynamicIslandChat> {
                   ),
                 ],
               ),
-              const Divider(height: 8, color: AppTheme.border),
+              Divider(height: 8, color: AppTheme.borderOf(context)),
               Expanded(
                 child: vm.chatMessages.isEmpty
-                    ? const Center(
+                    ? Center(
                         child: Text(
                           '还没有消息，发一句话打个招呼吧～',
-                          style: TextStyle(color: AppTheme.textSecondary),
+                          style: TextStyle(
+                            color: AppTheme.textSecondaryOf(context),
+                          ),
                         ),
                       )
                     : ListView.builder(
@@ -149,8 +153,8 @@ class _DynamicIslandChatState extends State<DynamicIslandChat> {
                               style: TextStyle(
                                 fontSize: 13,
                                 color: msg.isSystem
-                                    ? AppTheme.accent
-                                    : AppTheme.textPrimary,
+                                    ? AppTheme.accentOf(context)
+                                    : AppTheme.textPrimaryOf(context),
                               ),
                             ),
                           );
@@ -168,7 +172,7 @@ class _DynamicIslandChatState extends State<DynamicIslandChat> {
                         hintText: '说点什么吧…',
                         isDense: true,
                         filled: true,
-                        fillColor: AppTheme.surfaceElevated,
+                        fillColor: AppTheme.surfaceElevatedOf(context),
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(10),
                           borderSide: BorderSide.none,

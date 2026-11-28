@@ -117,6 +117,7 @@ class BrushSettingsData {
     this.soundEnabled = true,
     this.stylusOnly = false,
     this.authToken = '',
+    this.darkMode = true,
   });
 
   final String displayName;
@@ -128,6 +129,7 @@ class BrushSettingsData {
   final bool soundEnabled;
   final bool stylusOnly;
   final String authToken;
+  final bool darkMode;
 
   BrushSettingsData copyWith({
     String? displayName,
@@ -139,6 +141,7 @@ class BrushSettingsData {
     bool? soundEnabled,
     bool? stylusOnly,
     String? authToken,
+    bool? darkMode,
   }) {
     return BrushSettingsData(
       displayName: displayName ?? this.displayName,
@@ -150,6 +153,7 @@ class BrushSettingsData {
       soundEnabled: soundEnabled ?? this.soundEnabled,
       stylusOnly: stylusOnly ?? this.stylusOnly,
       authToken: authToken ?? this.authToken,
+      darkMode: darkMode ?? this.darkMode,
     );
   }
 
@@ -163,6 +167,7 @@ class BrushSettingsData {
         'sound_enabled': soundEnabled,
         'stylus_only': stylusOnly,
         'auth_token': authToken,
+        'dark_mode': darkMode,
       };
 
   factory BrushSettingsData.fromJson(Map<String, dynamic> json) {
@@ -199,6 +204,9 @@ class BrushSettingsData {
       stylusOnly:
           json['stylus_only'] is bool ? json['stylus_only'] as bool : false,
       authToken: json['auth_token'] is String ? json['auth_token'] as String : '',
+      darkMode: json['dark_mode'] is bool
+          ? json['dark_mode'] as bool
+          : (json['darkMode'] is bool ? json['darkMode'] as bool : true),
     );
   }
 }

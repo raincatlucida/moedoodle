@@ -221,21 +221,37 @@ class _ReviewReplayDialogState extends State<ReviewReplayDialog> {
                         _restartTimer();
                       },
                     ),
-                  OutlinedButton.icon(
-                    onPressed: widget.marks.isEmpty
-                        ? null
-                        : () async {
-                            final msg = await ImageExporter.exportPng(
-                              widget.marks,
-                              filenamePrefix: 'moewdoodle_${widget.title}',
-                            );
-                            if (!context.mounted) return;
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(content: Text(msg)),
-                            );
-                          },
-                    icon: const Icon(Icons.download_rounded, size: 16),
-                    label: const Text('导出 PNG'),
+                  PopupMenuButton<bool>(
+                    enabled: widget.marks.isNotEmpty,
+                    tooltip: '导出高清 PNG',
+                    onSelected: (whiteBg) async {
+                      final msg = await ImageExporter.exportPng(
+                        widget.marks,
+                        whiteBackground: whiteBg,
+                        filenamePrefix: 'moewdoodle_${widget.title}',
+                      );
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text(msg)),
+                      );
+                    },
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(
+                        value: true,
+                        child: Text('导出白底 PNG (1600×1200)'),
+                      ),
+                      PopupMenuItem(
+                        value: false,
+                        child: Text('导出暗色底 PNG (1600×1200)'),
+                      ),
+                    ],
+                    child: IgnorePointer(
+                      child: OutlinedButton.icon(
+                        onPressed: widget.marks.isEmpty ? null : () {},
+                        icon: const Icon(Icons.download_rounded, size: 16),
+                        label: const Text('导出 PNG'),
+                      ),
+                    ),
                   ),
                 ],
               ),

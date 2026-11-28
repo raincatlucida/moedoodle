@@ -8,13 +8,46 @@ class ArtworkItem {
 }
 
 class AppTheme {
+  static final ValueNotifier<bool> darkModeNotifier = ValueNotifier<bool>(true);
+
   static const Color background = Color(0xFF0C111C);
+  static const Color lightBackground = Color(0xFFF4F7FB);
+  static const Color lightCanvasBackground = Color(0xFFFFFFFF);
+  static const Color lightInkDefault = Color(0xFF162032);
   static const Color surface = Color(0xFF141B29);
   static const Color surfaceElevated = Color(0xFF1C2638);
   static const Color border = Color(0xFF2B3952);
   static const Color accent = Color(0xFF59D6C1);
+  static const Color lightAccent = Color(0xFF168A79);
   static const Color textPrimary = Color(0xFFE9EFFC);
   static const Color textSecondary = Color(0xFF9FB0CC);
+
+  static bool isDark(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark;
+
+  static Color backgroundOf(BuildContext context) =>
+      isDark(context) ? background : lightBackground;
+
+  static Color canvasBgOf(BuildContext context) =>
+      isDark(context) ? background : lightCanvasBackground;
+
+  static Color surfaceOf(BuildContext context) =>
+      isDark(context) ? surface : const Color(0xFFFFFFFF);
+
+  static Color surfaceElevatedOf(BuildContext context) =>
+      isDark(context) ? surfaceElevated : const Color(0xFFEEF2F8);
+
+  static Color borderOf(BuildContext context) =>
+      isDark(context) ? border : const Color(0xFFD5DFEC);
+
+  static Color accentOf(BuildContext context) =>
+      isDark(context) ? accent : lightAccent;
+
+  static Color textPrimaryOf(BuildContext context) =>
+      isDark(context) ? textPrimary : lightInkDefault;
+
+  static Color textSecondaryOf(BuildContext context) =>
+      isDark(context) ? textSecondary : const Color(0xFF5A6B84);
 
   static const List<Color> palette = [
     Color(0xFFE9EFFC),
@@ -26,6 +59,14 @@ class AppTheme {
     Color(0xFF70D8EC),
     Color(0xFFF49AC0),
   ];
+
+  static List<Color> paletteFor(Brightness brightness) =>
+      brightness == Brightness.dark
+          ? palette
+          : [
+              lightInkDefault,
+              ...palette.skip(1),
+            ];
 
   static const List<ArtworkItem> artworks = [
     ArtworkItem('assets/monet-water-lilies-1906.jpg', '克劳德·莫奈 / 《睡莲》 / 1906'),
@@ -42,7 +83,9 @@ class AppTheme {
     ArtworkItem('assets/cezanne-apples-primroses.jpg', '保罗·塞尚 / 《苹果与报春花静物》 / 约 1890'),
   ];
 
-  static ThemeData buildTheme() {
+  static ThemeData buildTheme() => buildDarkTheme();
+
+  static ThemeData buildDarkTheme() {
     final colorScheme = ColorScheme.fromSeed(
       seedColor: const Color(0xFF3482FF), // HyperOS Blue
       brightness: Brightness.dark,
@@ -83,6 +126,59 @@ class AppTheme {
         style: OutlinedButton.styleFrom(
           minimumSize: const Size(0, 48),
           side: BorderSide(color: Colors.white.withValues(alpha: 0.14)),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        ),
+      ),
+      elevatedButtonTheme: ElevatedButtonThemeData(
+        style: ElevatedButton.styleFrom(
+          minimumSize: const Size(0, 48),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        ),
+      ),
+    );
+  }
+
+  static ThemeData buildLightTheme() {
+    final colorScheme = ColorScheme.fromSeed(
+      seedColor: const Color(0xFF3482FF),
+      brightness: Brightness.light,
+      surface: const Color(0xFFFFFFFF),
+    );
+    return ThemeData(
+      useMaterial3: true,
+      brightness: Brightness.light,
+      colorScheme: colorScheme,
+      scaffoldBackgroundColor: lightBackground,
+      cardTheme: CardThemeData(
+        color: const Color(0xEBFFFFFF),
+        elevation: 0,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(28),
+          side: const BorderSide(color: Color(0xFFD5DFEC)),
+        ),
+      ),
+      dialogTheme: DialogThemeData(
+        backgroundColor: const Color(0xFFFFFFFF),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: Colors.black.withValues(alpha: 0.05),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(18),
+          borderSide: BorderSide.none,
+        ),
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          minimumSize: const Size(0, 50),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          minimumSize: const Size(0, 48),
+          side: const BorderSide(color: Color(0xFFD0DCEB)),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
         ),
       ),

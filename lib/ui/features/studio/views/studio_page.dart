@@ -75,6 +75,7 @@ class StudioPage extends StatelessWidget {
                                           smoothing: viewModel.smoothing,
                                           zoom: viewModel.zoom,
                                           panOffset: viewModel.panOffset,
+                                          panMode: viewModel.panMode,
                                           stylusOnly:
                                               viewModel.settings.stylusOnly,
                                           onStrokeStart: (pt, p) => viewModel
@@ -89,20 +90,97 @@ class StudioPage extends StatelessWidget {
                                               viewModel.updateViewport,
                                         ),
                                         if (viewModel.zoom != 1.0 ||
-                                            viewModel.panOffset != Offset.zero)
+                                            viewModel.panOffset != Offset.zero ||
+                                            viewModel.panMode)
                                           Positioned(
                                             right: 12,
                                             bottom: 12,
-                                            child: ActionChip(
-                                              avatar: const Icon(
-                                                Icons.center_focus_strong_rounded,
-                                                size: 16,
+                                            child: Material(
+                                              color: AppTheme.surfaceOf(context)
+                                                  .withValues(alpha: 0.92),
+                                              borderRadius:
+                                                  BorderRadius.circular(20),
+                                              child: Padding(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                  horizontal: 8,
+                                                  vertical: 4,
+                                                ),
+                                                child: Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    IconButton(
+                                                      tooltip: '画板左移',
+                                                      visualDensity:
+                                                          VisualDensity.compact,
+                                                      icon: const Icon(
+                                                        Icons
+                                                            .keyboard_arrow_left_rounded,
+                                                        size: 18,
+                                                      ),
+                                                      onPressed: () =>
+                                                          viewModel.panBy(
+                                                        const Offset(48, 0),
+                                                      ),
+                                                    ),
+                                                    IconButton(
+                                                      tooltip: '画板上移',
+                                                      visualDensity:
+                                                          VisualDensity.compact,
+                                                      icon: const Icon(
+                                                        Icons
+                                                            .keyboard_arrow_up_rounded,
+                                                        size: 18,
+                                                      ),
+                                                      onPressed: () =>
+                                                          viewModel.panBy(
+                                                        const Offset(0, 48),
+                                                      ),
+                                                    ),
+                                                    IconButton(
+                                                      tooltip: '画板下移',
+                                                      visualDensity:
+                                                          VisualDensity.compact,
+                                                      icon: const Icon(
+                                                        Icons
+                                                            .keyboard_arrow_down_rounded,
+                                                        size: 18,
+                                                      ),
+                                                      onPressed: () =>
+                                                          viewModel.panBy(
+                                                        const Offset(0, -48),
+                                                      ),
+                                                    ),
+                                                    IconButton(
+                                                      tooltip: '画板右移',
+                                                      visualDensity:
+                                                          VisualDensity.compact,
+                                                      icon: const Icon(
+                                                        Icons
+                                                            .keyboard_arrow_right_rounded,
+                                                        size: 18,
+                                                      ),
+                                                      onPressed: () =>
+                                                          viewModel.panBy(
+                                                        const Offset(-48, 0),
+                                                      ),
+                                                    ),
+                                                    TextButton.icon(
+                                                      onPressed: viewModel
+                                                          .resetViewport,
+                                                      icon: const Icon(
+                                                        Icons
+                                                            .center_focus_strong_rounded,
+                                                        size: 16,
+                                                      ),
+                                                      label: Text(
+                                                        '${(viewModel.zoom * 100).round()}% · 复原',
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
                                               ),
-                                              label: Text(
-                                                '${(viewModel.zoom * 100).round()}% · 复原',
-                                              ),
-                                              onPressed:
-                                                  viewModel.resetViewport,
                                             ),
                                           ),
                                       ],
@@ -196,13 +274,36 @@ class StudioPage extends StatelessWidget {
         Expanded(
           child: Text(
             title,
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 16,
               fontWeight: FontWeight.bold,
-              color: AppTheme.textPrimary,
+              color: AppTheme.textPrimaryOf(context),
             ),
             overflow: TextOverflow.ellipsis,
           ),
+        ),
+        IconButton(
+          tooltip: '切换明暗界面',
+          icon: Icon(
+            AppTheme.isDark(context)
+                ? Icons.light_mode_rounded
+                : Icons.dark_mode_rounded,
+            size: 20,
+          ),
+          onPressed: () {
+            final nextDark = !AppTheme.isDark(context);
+            AppTheme.darkModeNotifier.value = nextDark;
+            viewModel.updateSettings(
+              viewModel.settings.copyWith(darkMode: nextDark),
+            );
+            if (nextDark &&
+                viewModel.brushColor == AppTheme.lightInkDefault) {
+              viewModel.selectColor(AppTheme.textPrimary);
+            } else if (!nextDark &&
+                viewModel.brushColor == AppTheme.textPrimary) {
+              viewModel.selectColor(AppTheme.lightInkDefault);
+            }
+          },
         ),
         if (viewModel.mode == StudioMode.multiplayer &&
             !viewModel.isTeaMode &&
@@ -218,18 +319,30 @@ class StudioPage extends StatelessWidget {
             onPressed: viewModel.voteSkipTurn,
           ),
         ],
-        IconButton(
+        PopupMenuButton<bool>(
+          enabled: viewModel.marks.isNotEmpty,
           tooltip: '导出高清 PNG',
           icon: const Icon(Icons.download_rounded, size: 20),
-          onPressed: viewModel.marks.isEmpty
-              ? null
-              : () async {
-                  final msg = await ImageExporter.exportPng(viewModel.marks);
-                  if (!context.mounted) return;
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text(msg)),
-                  );
-                },
+          onSelected: (whiteBg) async {
+            final msg = await ImageExporter.exportPng(
+              viewModel.marks,
+              whiteBackground: whiteBg,
+            );
+            if (!context.mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text(msg)),
+            );
+          },
+          itemBuilder: (_) => const [
+            PopupMenuItem(
+              value: true,
+              child: Text('导出白底高清 PNG (1600×1200)'),
+            ),
+            PopupMenuItem(
+              value: false,
+              child: Text('导出暗色底高清 PNG (1600×1200)'),
+            ),
+          ],
         ),
         if (showCountdown) ...[
           SizedBox(
@@ -273,13 +386,15 @@ class StudioPage extends StatelessWidget {
   }
 
   Widget _buildSidebar(BuildContext context) {
+    final palette = AppTheme.paletteFor(Theme.of(context).brightness);
+    final accent = AppTheme.accentOf(context);
     return Container(
       margin: const EdgeInsets.fromLTRB(4, 12, 12, 12),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: AppTheme.surface,
+        color: AppTheme.surfaceOf(context),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: AppTheme.border),
+        border: Border.all(color: AppTheme.borderOf(context)),
       ),
       child: ListView(
         children: [
@@ -317,7 +432,7 @@ class StudioPage extends StatelessWidget {
             spacing: 8,
             runSpacing: 8,
             children: [
-              for (final color in AppTheme.palette)
+              for (final color in palette)
                 GestureDetector(
                   onTap: () => viewModel.selectColor(color),
                   child: Container(
@@ -328,9 +443,9 @@ class StudioPage extends StatelessWidget {
                       shape: BoxShape.circle,
                       border: Border.all(
                         color: viewModel.brushColor == color
-                            ? AppTheme.accent
-                            : Colors.transparent,
-                        width: 2.5,
+                            ? accent
+                            : AppTheme.borderOf(context),
+                        width: viewModel.brushColor == color ? 2.5 : 1,
                       ),
                     ),
                   ),
@@ -356,9 +471,9 @@ class StudioPage extends StatelessWidget {
                         ],
                       ),
                       border: Border.all(
-                        color: !AppTheme.palette.contains(viewModel.brushColor)
-                            ? AppTheme.accent
-                            : Colors.white24,
+                        color: !palette.contains(viewModel.brushColor)
+                            ? accent
+                            : AppTheme.borderOf(context),
                         width: 2,
                       ),
                     ),
@@ -394,6 +509,12 @@ class StudioPage extends StatelessWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
+              _ToolIconButton(
+                tooltip: '移动画板（空格/右键拖拽/方向键）',
+                icon: Icons.pan_tool_alt_rounded,
+                selected: viewModel.panMode,
+                onTap: viewModel.togglePanMode,
+              ),
               _ToolIconButton(
                 tooltip: '撤销',
                 icon: Icons.undo_rounded,
@@ -1283,20 +1404,20 @@ class _CompactIconPopoverButton extends StatelessWidget {
           height: 44,
           padding: const EdgeInsets.symmetric(horizontal: 10),
           decoration: BoxDecoration(
-            color: Colors.white.withValues(alpha: 0.06),
+            color: AppTheme.surfaceElevatedOf(context),
             borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+            border: Border.all(color: AppTheme.borderOf(context)),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, size: 18, color: AppTheme.textPrimary),
+              Icon(icon, size: 18, color: AppTheme.textPrimaryOf(context)),
               const SizedBox(width: 4),
               Text(
                 label,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 11,
-                  color: AppTheme.textSecondary,
+                  color: AppTheme.textSecondaryOf(context),
                 ),
               ),
             ],
