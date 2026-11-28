@@ -399,6 +399,20 @@ export function createHost(options: HostOptions) {
     })
     response.status(201).json({ review })
   })
+  app.post('/api/reviews/submit', (request, response) => {
+    const account = user(request)
+    if (!account) { response.status(401).json({ error: '请先登录再投稿' }); return }
+    const { title, reason, answer, marks } = z.object({
+      title: z.string().trim().min(1).max(40),
+      reason: z.string().trim().min(1).max(200),
+      answer: z.string().trim().min(1).max(30).nullable().default(null),
+      marks: completedMarks.refine(items => new Set(items.map(item => item.id)).size === items.length),
+    }).parse(request.body)
+    const review = store.saveReview(title, answer, marks.map(mark => ({ ...mark, owner: account.id })), [account.id], {
+      mode: 'solo', author: account.name, submissionReason: reason, submitted: 1,
+    })
+    response.status(201).json({ review })
+  })
   app.get('/api/reviews/:id', (request, response) => {
     const review = store.review(numericId.parse(request.params.id), user(request))
     if (!review) { response.status(404).json({ error: '复盘不存在' }); return }

@@ -299,6 +299,12 @@ export class Store {
       if (!reviewColumns.some(column => column.name === 'roomCode')) {
         this.db.exec('ALTER TABLE web_reviews ADD COLUMN roomCode TEXT')
       }
+      if (!reviewColumns.some(column => column.name === 'submissionReason')) {
+        this.db.exec('ALTER TABLE web_reviews ADD COLUMN submissionReason TEXT')
+      }
+      if (!reviewColumns.some(column => column.name === 'submitted')) {
+        this.db.exec('ALTER TABLE web_reviews ADD COLUMN submitted INTEGER NOT NULL DEFAULT 0')
+      }
       const logColumns = this.db.prepare('PRAGMA table_info(match_logs)').all()
       if (!logColumns.some(column => column.name === 'winner')) {
         this.db.exec('ALTER TABLE match_logs ADD COLUMN winner TEXT')
@@ -369,14 +375,16 @@ export class Store {
   }
 
   saveReview(title: string, answer: string | null, marks: Mark[], users: Iterable<string>,
-    { mode = 'multiplayer', author = null, roomCode = null }: { mode?: ReviewMode; author?: string | null; roomCode?: string | null } = {},
+    { mode = 'multiplayer', author = null, roomCode = null, submissionReason = null, submitted = 0 }:
+      { mode?: ReviewMode; author?: string | null; roomCode?: string | null; submissionReason?: string | null; submitted?: number } = {},
   ) {
     if (!marks.length) return
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const createdAt = Date.now()
-      const result = this.db.prepare('INSERT INTO web_reviews(title, answer, marks, createdAt, mode, author, roomCode) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .run(title, answer, JSON.stringify(marks), createdAt, mode, author, roomCode)
+      const result = this.db.prepare(
+        'INSERT INTO web_reviews(title, answer, marks, createdAt, mode, author, roomCode, submissionReason, submitted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(title, answer, JSON.stringify(marks), createdAt, mode, author, roomCode, submissionReason, submitted)
       const addAccess = this.db.prepare('INSERT INTO review_access VALUES (?, ?)')
       for (const user of new Set(users)) addAccess.run(result.lastInsertRowid, user)
       const settings = this.serviceSettings()
@@ -549,7 +557,7 @@ export class Store {
         LEFT JOIN rankings ON accounts.id = rankings.account
         ORDER BY accounts.rowid DESC LIMIT 500
       `).all(),
-      reviews: this.db.prepare('SELECT id, title, answer, createdAt, featured, mode, author, roomCode FROM web_reviews ORDER BY id DESC LIMIT 200').all(),
+      reviews: this.db.prepare('SELECT id, title, answer, createdAt, featured, mode, author, roomCode, submissionReason, submitted FROM web_reviews ORDER BY submitted DESC, id DESC LIMIT 200').all(),
       words: this.words('全部'),
     }
   }

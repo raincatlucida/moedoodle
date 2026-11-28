@@ -1,5 +1,6 @@
 import type { Mark, Review } from '../shared/protocol.js'
 import { api, bind, button, el, input, makeButton, select, showError } from './api.js'
+import { drawStroke } from './brushes.js'
 import type { DrawingCanvas } from './canvas.js'
 import type { LocalReview } from './local-boards.js'
 import { exportReviewPdf } from './pdf-export.js'
@@ -19,6 +20,7 @@ interface ReplayHost {
   setInvite: (room?: string) => void
   showProgress: (seconds: number, total?: number) => void
   restoreOnlineState: () => void
+  openSubmitDialog: (payload: { answer: string | null; marks: Mark[]; title?: string }) => void
 }
 
 export function createReplayController(host: ReplayHost) {
@@ -64,9 +66,39 @@ export function createReplayController(host: ReplayHost) {
     el('round-status').textContent = (replayRecords.length > 1 ? '第 ' + (index + 1) + ' 题 · ' : '') +
       title + (record.painter ? ' · ' + record.painter : '')
     select('replay-round').value = String(index)
+    for (const [idx, card] of [...el('replay-grid').children].entries()) {
+      card.setAttribute('aria-current', String(idx === index))
+    }
     replayMarks = record.marks
     input('replay-progress').max = String(replayMarks.length)
     reset()
+  }
+
+  function renderReplayGrid() {
+    const grid = el('replay-grid')
+    grid.hidden = replayRecords.length < 2
+    if (grid.hidden) { grid.replaceChildren(); return }
+    grid.replaceChildren(...replayRecords.map((record, index) => {
+      const card = document.createElement('button')
+      card.type = 'button'
+      card.className = 'replay-round-card'
+      const thumb = document.createElement('canvas')
+      thumb.width = 240
+      thumb.height = 180
+      const tctx = thumb.getContext('2d')
+      if (tctx) {
+        tctx.fillStyle = '#ffffff'
+        tctx.fillRect(0, 0, 240, 180)
+        for (const m of record.marks) {
+          if (m.points.length && m.pen.brush !== 'fill') drawStroke(tctx, m, 800)
+        }
+      }
+      const label = document.createElement('strong')
+      label.textContent = `第 ${index + 1} 题 · ${record.answer ?? '共画'}`
+      card.append(thumb, label)
+      card.addEventListener('click', () => showRecord(index))
+      return card
+    }))
   }
 
   function step(now: number) {
@@ -117,9 +149,15 @@ export function createReplayController(host: ReplayHost) {
       host.setInvite()
     }
     replayRecords = review.records?.length ? review.records : [review]
+    if (review.createdAt) {
+      el('room-mode').textContent = '画室复盘 · ' + new Date(review.createdAt).toLocaleString('zh-CN', {
+        year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+      })
+    }
     el('replay-round-field').hidden = replayRecords.length < 2
     select('replay-round').replaceChildren(...replayRecords.map((record, index) =>
       new Option('第 ' + (index + 1) + ' 题' + (record.answer ? ' · ' + record.answer : ''), String(index))))
+    renderReplayGrid()
     showRecord(0)
   }
 
@@ -218,6 +256,16 @@ export function createReplayController(host: ReplayHost) {
     else setPlaying(!replayPlaying)
   })
   bind('replay-reset', reset)
+  bind('replay-submit', () => {
+    const idx = Number(select('replay-round').value) || 0
+    const record = replayRecords[idx]
+    if (!record || !record.marks.length) return
+    host.openSubmitDialog({
+      answer: record.answer,
+      marks: record.marks,
+      title: record.answer ? `${record.answer}` : currentReview?.title,
+    })
+  })
   bind('replay-pdf', () => {
     if (currentReview) exportReviewPdf(currentReview)
   })

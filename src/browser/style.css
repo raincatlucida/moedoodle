@@ -235,9 +235,12 @@ nav button { white-space: nowrap; padding-inline: 12px; min-height: 36px; }
 
 .hero-grid-actions {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
   margin-top: 6px;
+}
+@media (max-width: 680px) {
+  .hero-grid-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .entry-card {
   display: flex;
@@ -491,6 +494,45 @@ body.studio-open #connection { margin: 0; padding-block: 4px; grid-row: 2; }
   font-size: .76rem;
 }
 #replay-pdf { margin-inline-start: auto; }
+.replay-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+  padding: 8px 12px;
+  max-height: 155px;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+  background: var(--surface-low);
+}
+.replay-round-card {
+  display: grid;
+  gap: 4px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  text-align: left;
+}
+.replay-round-card[aria-current="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.replay-round-card strong { font-size: .74rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.replay-round-card canvas { width: 100%; aspect-ratio: 4 / 3; border-radius: 8px; background: #ffffff; display: block; }
+.gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
+  gap: 14px;
+}
+.gallery-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 18px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  box-shadow: var(--panel-shadow);
+}
+.gallery-card h3 { margin: 0; font-size: .96rem; }
+.gallery-card small { color: var(--muted); font-size: .76rem; }
+.gallery-card .actions { justify-content: flex-start; }
 .board-heading { padding: 4px 12px; min-height: 34px; font-size: .8rem; background: var(--surface-low); border-bottom: 1px solid var(--line); }
 #round-progress { width: clamp(46px, 10vw, 110px); height: 8px; margin-inline-start: auto; accent-color: var(--accent); }
 #round-progress.urgent { accent-color: #e05b72; }

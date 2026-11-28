@@ -48,6 +48,7 @@ function formatTime(ms?: number | null) {
 export function setupAdmin(host: AdminHost) {
   let adminTab = 'rooms'
   let managedWords: AdminOverview['words'] = []
+  let selectedWordCategory: string | null = null
   let managedUsers: AdminUser[] = []
   let userSearch = ''
   let userRoleFilter = 'all'
@@ -98,13 +99,88 @@ export function setupAdmin(host: AdminHost) {
     dialog('member-detail-dialog').showModal()
   }
 
+  function downloadCsv(filename: string, rows: string[][]) {
+    const content = '\uFEFF' + rows.map(row => row.map(v => `"${v.replace(/"/g, '""')}"`).join(',')).join('\n')
+    const blob = new Blob([content], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
   function renderManagedWords() {
     const area = document.getElementById('managed-words')
     if (!area) return
     const query = input('word-filter').value.trim().toLocaleLowerCase()
-    const words = managedWords.filter(word => !query ||
-      [word.category, word.word, ...(word.aliases ?? [])].some(value => value.toLocaleLowerCase().includes(query)),
-    )
+    if (!query && !selectedWordCategory) {
+      const byCategory = new Map<string, AdminOverview['words']>()
+      for (const word of managedWords) {
+        const list = byCategory.get(word.category) ?? []
+        list.push(word)
+        byCategory.set(word.category, list)
+      }
+      const toolbar = document.createElement('div')
+      toolbar.className = 'admin-toolbar'
+      const templateBtn = makeButton('下载示例 CSV（空表头）', () => {
+        downloadCsv('词库示例.csv', [['分类', '题目', '同义词']])
+      })
+      const batchImportToggle = makeButton('批量导入', () => { batchBox.hidden = !batchBox.hidden })
+      toolbar.append(document.createTextNode(`共 ${byCategory.size} 个分类文件 · ${managedWords.length} 条词库`), templateBtn, batchImportToggle)
+
+      const batchBox = document.createElement('div')
+      batchBox.className = 'admin-batch-box'
+      batchBox.hidden = true
+      const batchTip = document.createElement('small')
+      batchTip.textContent = '每行一条，格式：分类 | 题目 | 同义词1,同义词2'
+      const batchText = document.createElement('textarea')
+      batchText.rows = 5
+      batchText.placeholder = '动物 | 小猫 | 猫咪,喵星人'
+      const batchSubmit = makeButton('确认导入', () => {
+        const entries = batchText.value.split(/\r?\n/).map(l => l.trim()).filter(Boolean).map(line => {
+          const [category = '', word = '', aliasesStr = ''] = line.split('|').map(s => s.trim())
+          const aliases = aliasesStr ? aliasesStr.split(/[,，]/).map(s => s.trim()).filter(Boolean) : []
+          return { category, word, aliases }
+        }).filter(entry => entry.category && entry.word)
+        if (!entries.length) { feedback('未解析到有效词条'); return }
+        void manage({ type: 'word-batch-add', entries }).catch(showError)
+      })
+      batchSubmit.className = 'primary'
+      batchBox.append(batchTip, batchText, batchSubmit)
+
+      const fileList = document.createElement('ul')
+      fileList.className = 'room-list'
+      for (const [cat, items] of [...byCategory.entries()].sort((a, b) => a[0].localeCompare(b[0], 'zh-CN'))) {
+        const li = document.createElement('li')
+        const info = document.createElement('div')
+        const title = document.createElement('strong')
+        title.textContent = `默认_${cat}.csv`
+        const sub = document.createElement('small')
+        sub.textContent = `${items.length} 条词目 · 点击打开可预览、编辑与批量管理`
+        info.append(title, sub)
+        const acts = document.createElement('div')
+        acts.className = 'actions'
+        acts.append(
+          makeButton('打开编辑', () => { selectedWordCategory = cat; renderManagedWords() }),
+          makeButton('下载 CSV', () => {
+            downloadCsv(`默认_${cat}.csv`, [['分类', '题目', '同义词'], ...items.map(w => [w.category, w.word, (w.aliases ?? []).join('|')])])
+          }),
+        )
+        li.append(info, acts)
+        fileList.append(li)
+      }
+      const heading = document.createElement('h2')
+      heading.textContent = '全站词库文件（按分类分层）'
+      area.replaceChildren(heading, toolbar, batchBox, fileList)
+      return
+    }
+
+    const words = managedWords.filter(word => {
+      if (selectedWordCategory && word.category !== selectedWordCategory) return false
+      if (!query) return true
+      return [word.category, word.word, ...(word.aliases ?? [])].some(value => value.toLocaleLowerCase().includes(query))
+    })
 
     const selectedIds = new Set<number>()
     const toolbar = document.createElement('div')
@@ -114,8 +190,11 @@ export function setupAdmin(host: AdminHost) {
     const rightGroup = document.createElement('div')
     rightGroup.className = 'admin-toolbar-group'
 
+    if (selectedWordCategory) {
+      leftGroup.append(makeButton('‹ 返回文件列表', () => { selectedWordCategory = null; renderManagedWords() }))
+    }
     const countBadge = document.createElement('span')
-    countBadge.textContent = `共 ${words.length} 条（总计 ${managedWords.length}）`
+    countBadge.textContent = `${selectedWordCategory ? `默认_${selectedWordCategory}.csv · ` : ''}共 ${words.length} 条`
     const batchDeleteBtn = makeButton('批量删除所选', () => {
       if (!selectedIds.size) return
       if (!window.confirm(`确认删除选中的 ${selectedIds.size} 条题目？`)) return
@@ -127,16 +206,10 @@ export function setupAdmin(host: AdminHost) {
       batchBox.hidden = !batchBox.hidden
     })
     const exportCsvBtn = makeButton('导出表格 (CSV)', () => {
-      const lines = ['分类,题目,同义词', ...words.map(w =>
-        [w.category, w.word, (w.aliases ?? []).join('|')].map(v => `"${v.replace(/"/g, '""')}"`).join(','),
-      )]
-      const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8' })
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = 'moewdoodle-words.csv'
-      link.click()
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      downloadCsv(selectedWordCategory ? `默认_${selectedWordCategory}.csv` : 'moewdoodle-words.csv', [
+        ['分类', '题目', '同义词'],
+        ...words.map(w => [w.category, w.word, (w.aliases ?? []).join('|')]),
+      ])
     })
 
     leftGroup.append(countBadge)
@@ -531,9 +604,12 @@ export function setupAdmin(host: AdminHost) {
         tdCheck.append(cb)
 
         const tdTitle = document.createElement('td')
-        tdTitle.textContent = review.title + (review.featured ? ' ★' : '')
+        const submitted = 'submitted' in review && Number(review.submitted) === 1
+        const reason = 'submissionReason' in review ? String(review.submissionReason ?? '') : ''
+        tdTitle.textContent = review.title + (review.featured ? ' ★' : '') + (submitted ? ' [投稿]' : '')
+        if (reason) tdTitle.title = '投稿原因：' + reason
         const tdAns = document.createElement('td')
-        tdAns.textContent = review.answer ?? '共画'
+        tdAns.textContent = (review.answer ?? '共画') + (reason ? `（原因：${reason}）` : '')
         const tdMode = document.createElement('td')
         tdMode.textContent = review.mode === 'solo' ? '单人' : '多人'
         const tdAuthor = document.createElement('td')

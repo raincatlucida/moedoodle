@@ -15,6 +15,7 @@
     <nav aria-label="主导航">
       <div class="nav-pages">
         <button id="lobby-link" class="quiet">画室大厅</button>
+        <button id="gallery-link" class="quiet">画廊</button>
         <button id="review-link" class="quiet">历史</button>
         <button id="leaderboard-link" class="quiet">积分榜</button>
         <button id="admin-link" class="quiet" hidden>管理后台</button>
@@ -52,6 +53,14 @@
             <button id="join-link" class="entry-card">
               <strong>加入好友</strong>
               <span>输入 6 位画室号直达房间</span>
+            </button>
+            <button id="home-gallery" class="entry-card">
+              <strong>画廊</strong>
+              <span>欣赏管理员精选的优秀画作</span>
+            </button>
+            <button id="home-history" class="entry-card">
+              <strong>历史</strong>
+              <span>回放本机与云端对局复盘</span>
             </button>
           </div>
         </div>
@@ -152,6 +161,7 @@
             </div>
             <div class="dock-group">
               <button id="save-review" class="quiet" hidden>保存复盘</button>
+              <button id="submit-gallery" class="quiet" hidden>投稿</button>
               <button id="export" class="quiet" hidden>导出 PNG</button>
             </div>
           </div>
@@ -161,8 +171,10 @@
             <label id="replay-round-field" hidden>题目<select id="replay-round"></select></label>
             <label>进度<input id="replay-progress" type="range" min="0" max="0" value="0"></label>
             <label>速度<select id="replay-speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+            <button id="replay-submit" class="quiet">投稿</button>
             <button id="replay-pdf" class="primary compact-btn">导出 PDF</button>
           </div>
+          <div id="replay-grid" class="replay-grid" hidden></div>
         </div>
         <div class="studio-sidebar">
           <section class="pen-panel panel" aria-label="画笔设置">
@@ -205,6 +217,14 @@
           </aside>
         </div>
       </div>
+    </section>
+
+    <section id="gallery" class="page miuix-page" hidden>
+      <div class="miuix-header">
+        <button id="gallery-back" class="miuix-back" type="button">‹ 返回</button>
+        <h1>精选画廊</h1>
+      </div>
+      <div id="gallery-list" class="gallery-grid"></div>
     </section>
 
     <section id="reviews" class="page" hidden>
@@ -365,6 +385,16 @@
       <label>别名<input name="alias" maxlength="30"></label>
       <label>线索<input name="hint" maxlength="100"></label>
       <button type="submit" class="primary">提交建议</button>
+    </form>
+  </dialog>
+  <dialog id="submit-dialog" class="miuix-dialog">
+    <div class="section-head"><h2>投稿到画廊</h2><button data-close="submit-dialog" class="quiet" aria-label="关闭">✕</button></div>
+    <form id="submit-form" class="dialog-form">
+      <div class="miuix-card">
+        <label class="miuix-row"><span><strong>作品标题</strong><small>将公开展示在画廊中</small></span><input name="title" maxlength="40" required placeholder="给作品起个名字"></label>
+        <label class="miuix-row"><span><strong>投稿原因</strong><small>仅管理员审核可见，不会公开</small></span><input name="reason" maxlength="200" required placeholder="简要说明投稿理由"></label>
+      </div>
+      <button type="submit" class="primary miuix-submit">提交投稿</button>
     </form>
   </dialog>
   <dialog id="member-detail-dialog">

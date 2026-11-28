@@ -200,11 +200,13 @@ function paintTexture(
   base: number,
   opacity: number,
   scale: number,
+  complete: boolean,
 ) {
   const length = samples.at(-1)!.distance
-  const spacingFactor = brush === 'spray' ? 0.36 : brush === 'marker' ? 0.065 : 0.095
-  const maxSteps = brush === 'spray' ? 900 : 1800
-  const spacing = Math.max(length / (maxSteps - 1), 1.2 * scale, base * spacingFactor)
+  const spacingFactor = brush === 'spray' ? 0.38 : brush === 'marker' ? 0.065 : 0.095
+  // 固定步长保证喷枪/水彩/马克笔在持续绘制时不发生整体颗粒跳动。
+  const spacing = Math.max(1.4 * scale, base * spacingFactor)
+  const maxSteps = brush === 'spray' ? 1200 : 2000
   const steps = Math.min(maxSteps, Math.max(1, Math.ceil(length / spacing) + 1))
   const particles = new Path2D()
   const pigment = new Path2D()
@@ -244,8 +246,10 @@ function paintTexture(
     }
   }
   if (brush === 'watercolor') {
-    ctx.shadowBlur = Math.min(14 * scale, base * 0.26)
-    ctx.shadowColor = ctx.fillStyle as string
+    if (complete) {
+      ctx.shadowBlur = Math.min(14 * scale, base * 0.26)
+      ctx.shadowColor = ctx.fillStyle as string
+    }
     ctx.globalAlpha = opacity * 0.28
     ctx.fill(particles)
     ctx.shadowBlur = 0
@@ -294,7 +298,7 @@ export function drawStroke(ctx: CanvasRenderingContext2D, mark: Mark, logicalWid
   ctx.globalCompositeOperation = brush === 'eraser' ? 'destination-out' : 'source-over'
   ctx.fillStyle = color
   if (brush === 'marker' || brush === 'watercolor' || brush === 'spray') {
-    paintTexture(ctx, brush, samples, base, opacity, scale)
+    paintTexture(ctx, brush, samples, base, opacity, scale, mark.complete)
     ctx.restore()
     return
   }
@@ -311,8 +315,10 @@ export function drawStroke(ctx: CanvasRenderingContext2D, mark: Mark, logicalWid
     }
   } else if (brush === 'glow') {
     ctx.globalAlpha = opacity * 0.28
-    ctx.shadowColor = color
-    ctx.shadowBlur = Math.min(45 * scale, Math.max(5 * scale, base * 1.25))
+    if (mark.complete) {
+      ctx.shadowColor = color
+      ctx.shadowBlur = Math.min(45 * scale, Math.max(5 * scale, base * 1.25))
+    }
     ctx.fill(body)
     ctx.shadowBlur = 0
     ctx.globalAlpha = opacity * 0.82

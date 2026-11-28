@@ -7,10 +7,10 @@ import { DrawingCanvas } from './canvas.js'
 import { setupDrawingTools } from './drawing-tools.js'
 import type { LocalReview } from './local-boards.js'
 import { createReplayController, type ExerciseRecord } from './replay.js'
-import { modeLabels, type ChatLine, type Command, type Review, type RoomConfig, type RoomEditableConfig, type RoomEvent, type RoomPreset, type RoomState, type RoomSummary, type User } from '../shared/protocol.js'
+import { modeLabels, type ChatLine, type Command, type Mark, type Review, type RoomConfig, type RoomEditableConfig, type RoomEvent, type RoomPreset, type RoomState, type RoomSummary, type User } from '../shared/protocol.js'
 
 const canvas = el<HTMLCanvasElement>('drawing')
-const mainViews = ['lobby', 'studio', 'reviews', 'leaderboard', 'admin', 'settings'] as const
+const mainViews = ['lobby', 'studio', 'gallery', 'reviews', 'leaderboard', 'admin', 'settings'] as const
 const lastRoomKey = 'moew-active-room'
 
 let user: User | null = null
@@ -69,6 +69,7 @@ const replay = createReplayController({
   setInvite,
   showProgress,
   restoreOnlineState: () => { if (state) updateState(state) },
+  openSubmitDialog,
 })
 
 const admin = setupAdmin({
@@ -414,6 +415,8 @@ function setupStudio(mode: typeof studioMode, title: string) {
   el('island-danmaku').replaceChildren()
   el('chat-island').hidden = mode === 'replay'
   el('board-dock').hidden = mode === 'replay'
+  el('replay-grid').hidden = true
+  el('replay-grid').replaceChildren()
   el('messages').replaceChildren()
   el('players').replaceChildren()
   el('clock').textContent = ''
@@ -434,6 +437,7 @@ function setupStudio(mode: typeof studioMode, title: string) {
   el('replay-controls').hidden = mode !== 'replay'
   const local = mode === 'practice' || mode === 'solo'
   button('solo-next').hidden = mode !== 'solo'
+  button('submit-gallery').hidden = !local
   button('export').hidden = true
   painter.setLocal(local)
   painter.resetView()
@@ -631,6 +635,7 @@ function updateState(next: RoomState) {
   painter.setEnabled(next.canDraw)
   updateTools(next.canDraw, next.canDraw && (next.host === user?.id || next.artist === user?.id))
   button('export').hidden = next.room.mode !== 'guess' || !['reveal', 'finished'].includes(next.phase)
+  button('submit-gallery').hidden = !next.canDraw
   button('save-review').hidden = next.room.mode === 'guess' || !next.canDraw
   button('toggle-host-draw').hidden = next.room.mode === 'guess' || next.host !== user?.id
   button('toggle-host-draw').textContent = next.room.mode === 'host' ? '开放共画' : '仅房主画'
@@ -786,7 +791,44 @@ bind('logout', async () => {
 })
 bind('lobby-link', lobby)
 el('home-link').addEventListener('click', event => { event.preventDefault(); lobby() })
-bind('review-link', async () => { show('reviews'); setInvite(); await replay.loadReviews(true) })
+async function showGallery() {
+  show('gallery')
+  setInvite()
+  const list = el('gallery-list')
+  list.textContent = '正在加载精选画作…'
+  const { reviews } = await api<{ reviews: Review[] }>('reviews?featured=1')
+  if (!reviews.length) {
+    list.textContent = '暂无精选画作'
+    return
+  }
+  list.replaceChildren(...reviews.map(item => {
+    const card = document.createElement('article')
+    card.className = 'gallery-card'
+    const title = document.createElement('h3')
+    title.textContent = item.title
+    const meta = document.createElement('small')
+    meta.textContent = `${item.author ?? '画师'} · ${new Date(item.createdAt).toLocaleDateString('zh-CN')}`
+    const actions = document.createElement('div')
+    actions.className = 'actions'
+    actions.append(
+      makeButton('播放', () => { void replay.openCloud(item.id).catch(showError) }),
+      makeButton('PDF', () => {
+        void api<{ review: Review & { marks: Mark[] } }>('reviews/' + item.id).then(async ({ review }) => {
+          const { exportReviewPdf } = await import('./pdf-export.js')
+          exportReviewPdf({ title: review.title, answer: review.answer, marks: review.marks, createdAt: review.createdAt })
+        }).catch(showError)
+      }),
+    )
+    card.append(title, meta, actions)
+    return card
+  }))
+}
+bind('gallery-link', showGallery)
+bind('home-gallery', showGallery)
+bind('gallery-back', lobby)
+async function showHistory() { show('reviews'); setInvite(); await replay.loadReviews(true) }
+bind('review-link', showHistory)
+bind('home-history', showHistory)
 
 async function showAdmin() {
   if (user?.role !== 'admin') { feedback('此账号没有管理员权限'); return }
@@ -1046,6 +1088,38 @@ bind('undo', () => painter.undo())
 bind('redo', () => painter.redo())
 bind('clear', () => painter.clear())
 bind('export', () => painter.exportPng(select('export-background').value === 'dark' ? 'dark' : 'white'))
+let pendingSubmission: { answer: string | null; marks: Mark[]; title?: string } | undefined
+function openSubmitDialog(payload: { answer: string | null; marks: Mark[]; title?: string }) {
+  requireUser(() => {
+    pendingSubmission = payload
+    const f = form('submit-form')
+    f.reset()
+    ;(f.elements.namedItem('title') as HTMLInputElement).value = payload.title ?? ''
+    dialog('submit-dialog').showModal()
+  })
+}
+bind('submit-gallery', () => {
+  const marks = painter.snapshot()
+  if (!marks.length) { feedback('请先画一点内容再投稿'); return }
+  openSubmitDialog({
+    answer: exercise ? exercise.words[exercise.index] : state?.prompt ?? null,
+    marks,
+    title: exercise ? exercise.words[exercise.index] : undefined,
+  })
+})
+submit('submit-form', async fields => {
+  if (!pendingSubmission) return
+  await api('reviews/submit', 'POST', {
+    title: fields.get('title'),
+    reason: fields.get('reason'),
+    answer: pendingSubmission.answer,
+    marks: pendingSubmission.marks,
+  })
+  pendingSubmission = undefined
+  dialog('submit-dialog').close()
+  feedback('投稿成功，等待管理员设为精选')
+})
+
 bind('save-review', async () => {
   if (studioMode === 'online') { send({ type: 'save' }); return }
   const { saveLocalReview } = await import('./local-boards.js')
