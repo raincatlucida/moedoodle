@@ -38,6 +38,23 @@ import {
   serializeAuthorHash,
   serializeHashRoute,
 } from '../src/browser/main.js'
+import {
+  areAllSidebarCardsFloating,
+  avoidCardOverlap,
+  clampCardPosition,
+  computeChatPanelMaxHeight,
+  computeChatPanelShiftX,
+  computeNarrowChatCap,
+  defaultStudioLayout,
+  isLayoutDefault,
+  isNarrowStudioViewport,
+  parseStudioLayout,
+  serializeStudioLayout,
+  shouldChatExpandUpward,
+  shouldSnapToSidebar,
+  stepCardPosition,
+  swapSidebarOrder,
+} from '../src/browser/studio-layout.js'
 import type { RoomPlayer, RoomState, RoomSummary } from '../src/shared/protocol.js'
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -224,11 +241,12 @@ test('admin pure helpers filter users, build queries, format audit actions, and 
   assert.equal(clampPageOffset(100, 0, 50), 0)
 })
 
-test('index.html, main.ts, admin.ts, and style.css satisfy all DOM, layout, voice, chat, and CSS contracts', async () => {
-  const [html, mainSrc, adminSrc, cssSrc] = await Promise.all([
+test('index.html, main.ts, admin.ts, studio-layout.ts, and style.css satisfy all DOM, layout, voice, chat, and CSS contracts', async () => {
+  const [html, mainSrc, adminSrc, layoutSrc, cssSrc] = await Promise.all([
     readFile(resolve(rootDir, 'index.html'), 'utf8'),
     readFile(resolve(rootDir, 'src/browser/main.ts'), 'utf8'),
     readFile(resolve(rootDir, 'src/browser/admin.ts'), 'utf8'),
+    readFile(resolve(rootDir, 'src/browser/studio-layout.ts'), 'utf8'),
     readFile(resolve(rootDir, 'src/browser/style.css'), 'utf8'),
   ])
 
@@ -238,9 +256,16 @@ test('index.html, main.ts, admin.ts, and style.css satisfy all DOM, layout, voic
     // #board-dock & #replay-controls
     'hand-tool', 'zoom-out', 'zoom-reset', 'zoom-in', 'import-board-file', 'import-board', 'export-board', 'export', 'undo', 'redo',
     'replay-author', 'replay-tags', 'replay-like', 'replay-submit', 'replay-remix', 'replay-png', 'replay-pdf',
-    // Inline chat + voice (#20, #28), invite & voting (#31)
-    'room-sidebar', 'chat-panel', 'voice-bar', 'voice-join', 'voice-mute', 'voice-leave', 'voice-members', 'voice-status',
+    // Chat island + voice, draggable cards, narrow sidebar drawer, invite & voting
+    'chat-island', 'chat-panel', 'chat-pin', 'chat-collapse', 'chat-voice-pill', 'chat-drag-handle', 'chat-dock-reset',
+    'voice-bar', 'voice-join', 'voice-mute', 'voice-leave', 'voice-members', 'voice-status',
     'messages', 'chat-form', 'chat-input', 'chat-send', 'copy-invite', 'chat-toggle', 'island-danmaku',
+    'studio-layout-btn', 'studio-layout-menu', 'layout-side-left', 'layout-side-right', 'layout-swap-cards', 'layout-reset-all',
+    'layout-announcer', 'studio-dock-hint', 'studio-sidebar', 'sidebar-backdrop', 'sidebar-drawer-toggle', 'sidebar-drawer-tab',
+    'sidebar-drawer-close', 'drawer-side-toggle', 'mobile-undo', 'mobile-redo', 'mobile-color-dot', 'mobile-solo-next',
+    'pen-panel', 'pen-drag-handle', 'pen-swap-btn', 'pen-reset-btn',
+    'room-sidebar', 'scoreboard-panel', 'scoreboard-drag-handle', 'scoreboard-swap-btn', 'scoreboard-reset-btn',
+    'dock-drag-handle', 'dock-reset-btn',
     'vote-banner', 'vote-banner-text', 'vote-banner-progress', 'vote-follow', 'vote-reroll', 'vote-end',
     // Lobby (#21, #22, #23)
     'featured-cards', 'rooms-search', 'rooms-pagination', 'rooms-prev', 'rooms-page-info', 'rooms-next',
@@ -274,16 +299,29 @@ test('index.html, main.ts, admin.ts, and style.css satisfy all DOM, layout, voic
     }
   }
 
-  // Verify inline chat placement & no dead auth-dialog/chat-close references
-  const roomSidebarSlice = html.slice(html.indexOf('<aside id="room-sidebar">'), html.indexOf('</aside>'))
-  assert.ok(roomSidebarSlice.includes('id="chat-panel"'), '#chat-panel must be docked inside #room-sidebar')
-  assert.ok(roomSidebarSlice.includes('id="voice-bar"'), '#voice-bar must be inside #chat-panel in #room-sidebar')
-  assert.ok(roomSidebarSlice.includes('id="messages"'), '#messages must be inside #chat-panel')
-  assert.ok(roomSidebarSlice.includes('id="chat-input"'), '#chat-input must be inside #chat-panel')
-  assert.ok(roomSidebarSlice.includes('id="chat-send"'), '#chat-send must be inside #chat-panel')
+  // Verify static ID lookups in studio-layout.ts exist in index.html
+  for (const match of layoutSrc.matchAll(/getElementById\(\s*['"]([a-z0-9-]+)['"]\s*\)/g)) {
+    const id = match[1]
+    assert.ok(htmlIds.has(id), `studio-layout.ts references missing HTML id="${id}"`)
+  }
+
+  // Verify chat + voice placement on #chat-island & scoreboard controls inside #room-sidebar
+  const chatIslandStart = html.indexOf('<div id="chat-island"')
+  const studioHeadingStart = html.indexOf('<div class="studio-heading">')
+  const chatIslandSlice = html.slice(chatIslandStart, studioHeadingStart)
+  assert.ok(chatIslandSlice.includes('id="chat-panel"'), '#chat-panel must live inside #chat-island')
+  assert.ok(chatIslandSlice.includes('id="voice-bar"'), '#voice-bar must live inside #chat-panel on #chat-island')
+  assert.ok(chatIslandSlice.includes('id="messages"'), '#messages must live inside #chat-panel on #chat-island')
+  assert.ok(chatIslandSlice.includes('id="chat-input"'), '#chat-input must live inside #chat-panel on #chat-island')
+  assert.ok(chatIslandSlice.includes('id="chat-send"'), '#chat-send must live inside #chat-panel on #chat-island')
+  assert.ok(chatIslandSlice.includes('id="chat-pin"'), '#chat-pin must live inside #chat-panel on #chat-island')
+  assert.ok(chatIslandSlice.includes('id="chat-collapse"'), '#chat-collapse must live inside #chat-panel on #chat-island')
+
+  const roomSidebarStart = html.indexOf('<aside id="room-sidebar"')
+  const roomSidebarSlice = html.slice(roomSidebarStart, html.indexOf('</aside>', roomSidebarStart))
+  assert.equal(roomSidebarSlice.includes('id="chat-panel"'), false, '#chat-panel must not be nested inside #room-sidebar')
   assert.ok(roomSidebarSlice.includes('id="vote-reroll"'), '#vote-reroll must be inside #room-sidebar')
   assert.ok(roomSidebarSlice.includes('id="vote-end"'), '#vote-end must be inside #room-sidebar')
-  assert.ok(!/<div id="chat-panel"[^>]*\bhidden\b/.test(roomSidebarSlice), '#chat-panel must not carry hidden attribute in HTML')
 
   const workbenchSlice = html.slice(html.indexOf('<div class="workbench">'), html.indexOf('<div class="board-stage">'))
   assert.ok(workbenchSlice.includes('id="vote-banner"'), '#vote-banner must be placed inside .workbench before .board-stage')
@@ -291,6 +329,7 @@ test('index.html, main.ts, admin.ts, and style.css satisfy all DOM, layout, voic
   assert.equal(mainSrc.includes('auth-dialog'), false)
   assert.equal(mainSrc.includes('chat-close'), false)
   assert.equal(html.includes('chat-close'), false)
+  assert.ok(html.includes('viewport-fit=cover'), 'viewport meta must include viewport-fit=cover for mobile safe areas')
 
   // Lobby #featured-cards must not carry .room-list and loadHome must render statically without rAF loop
   assert.ok(!/<ul id="featured-cards"[^>]*room-list/.test(html), '#featured-cards must not have room-list class')
@@ -337,7 +376,11 @@ test('index.html, main.ts, admin.ts, and style.css satisfy all DOM, layout, voic
   assert.ok(cssSrc.includes('#featured-cards {\n  display: grid;'))
   assert.ok(cssSrc.includes('grid-template-columns: minmax(0, 1fr);'))
   assert.ok(cssSrc.includes('.voice-bar {'))
-  assert.ok(cssSrc.includes('.chat-inline-panel {'))
+  assert.ok(cssSrc.includes('.chat-island-panel {'))
+  assert.ok(cssSrc.includes('.card-drag-handle {'))
+  assert.ok(cssSrc.includes('.sidebar-drawer-tab {'))
+  assert.ok(cssSrc.includes('.studio-dock-hint {'))
+  assert.ok(cssSrc.includes('@media (max-width: 900px)'))
   assert.ok(cssSrc.includes('.vote-banner {'))
   assert.ok(cssSrc.includes('.player-muted-badge {'))
   assert.ok(cssSrc.includes('.player-mute-vote-btn {'))
@@ -346,6 +389,13 @@ test('index.html, main.ts, admin.ts, and style.css satisfy all DOM, layout, voic
   assert.ok(scoreboardMatch, 'style.css must define #room-sidebar .scoreboard-panel')
   assert.ok(scoreboardMatch[1].includes('overflow-y: auto'), '#room-sidebar .scoreboard-panel must use overflow-y: auto')
   assert.equal(scoreboardMatch[1].includes('overflow: hidden'), false, '#room-sidebar .scoreboard-panel must not use overflow: hidden')
+  const emptySidebarMatch = cssSrc.match(/\.studio-grid\.sidebar-empty:not\(\.solo\) \.studio-sidebar\s*\{([^}]+)\}/)
+  assert.ok(emptySidebarMatch, 'style.css must define .studio-grid.sidebar-empty:not(.solo) .studio-sidebar')
+  assert.equal(emptySidebarMatch[1].includes('z-index:'), false, '.sidebar-empty .studio-sidebar must not trap floating cards in a lower z-index stacking context')
+  assert.equal(emptySidebarMatch[1].includes('position: fixed'), false, '.sidebar-empty .studio-sidebar must not use position: fixed (which creates a stacking context in Chromium)')
+  assert.ok(cssSrc.includes('--chat-danmaku-shift-x'), 'danmaku must clamp horizontal shift inside viewport')
+  assert.ok(cssSrc.includes('.chat-island-panel.is-compact'), 'compact chat island panel styling must protect #chat-form on short viewports')
+  assert.ok(cssSrc.includes('.is-drag-header'), 'desktop card headers must carry progressive drag affordances')
 
   const setupStudioSlice = mainSrc.slice(mainSrc.indexOf('function setupStudio('), mainSrc.indexOf('function updateTools('))
   assert.ok(setupStudioSlice.includes("button('save-review').disabled = false"))
@@ -639,4 +689,134 @@ test('vote UI helpers compute visibility, vote banner state, per-player mute con
   assert.equal(isSelfMuteSystemNotice('房主已解除 小猫 的禁言。', '猫'), false)
   assert.equal(isSelfMuteSystemNotice('房主已禁言 a b。', 'b'), false)
   assert.equal(isSelfMuteSystemNotice('猫 已被投票禁言。', undefined), false)
+})
+
+test('studio-layout pure helpers validate persistence, clamp positions, snap edges, flip chat island, and detect narrow viewports', () => {
+  // Persistence & sanitization
+  assert.deepEqual(parseStudioLayout(null), defaultStudioLayout())
+  assert.deepEqual(parseStudioLayout('not-json'), defaultStudioLayout())
+  assert.deepEqual(parseStudioLayout('[]'), defaultStudioLayout())
+  assert.deepEqual(
+    parseStudioLayout(JSON.stringify({
+      sidebarSide: 'left',
+      sidebarOrder: ['scoreboard', 'pen'],
+      chatPinned: true,
+      floating: {
+        pen: { x: 40.6, y: 120.2 },
+        chat: { x: Number.NaN, y: 50 },
+        unknown: { x: 10, y: 10 },
+      },
+    })),
+    {
+      sidebarSide: 'left',
+      sidebarOrder: ['scoreboard', 'pen'],
+      chatPinned: true,
+      floating: { pen: { x: 41, y: 120 } },
+    },
+  )
+  // Duplicate order falls back safely
+  assert.deepEqual(
+    parseStudioLayout(JSON.stringify({ sidebarOrder: ['pen', 'pen'], sidebarSide: 'top' })).sidebarOrder,
+    ['pen', 'scoreboard'],
+  )
+  const roundTripped = parseStudioLayout(serializeStudioLayout({
+    sidebarSide: 'left',
+    sidebarOrder: ['scoreboard', 'pen'],
+    floating: { dock: { x: 120, y: 600 } },
+    chatPinned: true,
+  }))
+  assert.deepEqual(roundTripped, {
+    sidebarSide: 'left',
+    sidebarOrder: ['scoreboard', 'pen'],
+    floating: { dock: { x: 120, y: 600 } },
+    chatPinned: true,
+  })
+
+  // Narrow / mobile viewport detection
+  assert.equal(isNarrowStudioViewport(360, 740), true)
+  assert.equal(isNarrowStudioViewport(390, 844), true)
+  assert.equal(isNarrowStudioViewport(900, 700), true)
+  assert.equal(isNarrowStudioViewport(901, 700), false)
+  assert.equal(isNarrowStudioViewport(844, 390), true)
+  assert.equal(isNarrowStudioViewport(1024, 520), true)
+  assert.equal(isNarrowStudioViewport(1025, 520), false)
+  assert.equal(isNarrowStudioViewport(1440, 900), false)
+  assert.equal(isNarrowStudioViewport(0, 700), false)
+  assert.equal(isNarrowStudioViewport(Number.NaN, 700), false)
+
+  // Viewport clamping & oversized card safety
+  assert.deepEqual(
+    clampCardPosition({ x: -100, y: -50 }, { width: 300, height: 240 }, { width: 1280, height: 800 }),
+    { x: 8, y: 8 },
+  )
+  assert.deepEqual(
+    clampCardPosition({ x: 2000, y: 1500 }, { width: 300, height: 240 }, { width: 1280, height: 800 }),
+    { x: 972, y: 552 },
+  )
+  assert.deepEqual(
+    clampCardPosition({ x: 500, y: 500 }, { width: 600, height: 900 }, { width: 400, height: 500 }, { left: 10, top: 20 }),
+    { x: 18, y: 28 },
+  )
+
+  // Keyboard stepping
+  assert.deepEqual(
+    stepCardPosition({ x: 100, y: 100 }, 'ArrowLeft', false, { width: 300, height: 200 }, { width: 1280, height: 800 }),
+    { x: 84, y: 100 },
+  )
+  assert.deepEqual(
+    stepCardPosition({ x: 100, y: 100 }, 'ArrowDown', true, { width: 300, height: 200 }, { width: 1280, height: 800 }),
+    { x: 100, y: 132 },
+  )
+  assert.equal(
+    stepCardPosition({ x: 100, y: 100 }, 'Enter', false, { width: 300, height: 200 }, { width: 1280, height: 800 }),
+    null,
+  )
+
+  // Sidebar edge snap detection
+  assert.equal(shouldSnapToSidebar({ left: 20, right: 320, width: 300 }, 1440), 'left')
+  assert.equal(shouldSnapToSidebar({ left: 1110, right: 1410, width: 300 }, 1440), 'right')
+  assert.equal(shouldSnapToSidebar({ left: 400, right: 700, width: 300 }, 1440), null)
+
+  // Chat island upward flip & horizontal edge clamping
+  assert.equal(shouldChatExpandUpward({ top: 10, bottom: 48 }, 900), false)
+  assert.equal(shouldChatExpandUpward({ top: 820, bottom: 858 }, 900), true)
+  assert.equal(computeChatPanelShiftX({ left: 620, width: 200 }, 430, 1440), 0)
+  // Right edge: pill at [1200..1400], center=1300, idealLeft=1085, maxLeft=1002 => shift=-83
+  assert.equal(computeChatPanelShiftX({ left: 1200, width: 200 }, 430, 1440), -83)
+  // Left edge: pill at [8..208], center=108, idealLeft=-107, clampedLeft=8 => shift=+115
+  assert.equal(computeChatPanelShiftX({ left: 8, width: 200 }, 430, 1440), 115)
+  assert.equal(computeChatPanelMaxHeight({ top: 10, bottom: 48 }, 900, false, 460), 460)
+  assert.equal(computeChatPanelMaxHeight({ top: 10, bottom: 48 }, 360, false, 460), 298)
+  assert.equal(computeChatPanelMaxHeight({ top: 260, bottom: 298 }, 900, true, 460), 246)
+  // Short narrow viewport / mobile soft keyboard uses full available height instead of starving the form
+  assert.equal(computeNarrowChatCap(260), 212)
+  assert.equal(computeNarrowChatCap(390), 342)
+  assert.equal(computeNarrowChatCap(844), 460)
+  // Keyboard-detaching a second card cascades away from an occupied floating coordinate
+  assert.deepEqual(
+    avoidCardOverlap(
+      { x: 1000, y: 100 },
+      [{ x: 1000, y: 100 }],
+      { width: 300, height: 240 },
+      { width: 1440, height: 900 },
+    ),
+    { x: 976, y: 124 },
+  )
+  assert.deepEqual(
+    avoidCardOverlap(
+      { x: 500, y: 100 },
+      [{ x: 1000, y: 100 }],
+      { width: 300, height: 240 },
+      { width: 1440, height: 900 },
+    ),
+    { x: 500, y: 100 },
+  )
+
+  // Order & default helpers
+  assert.deepEqual(swapSidebarOrder(['pen', 'scoreboard']), ['scoreboard', 'pen'])
+  assert.equal(areAllSidebarCardsFloating({ floating: { pen: { x: 10, y: 10 } } }), false)
+  assert.equal(areAllSidebarCardsFloating({ floating: { pen: { x: 10, y: 10 }, scoreboard: { x: 20, y: 20 } } }), true)
+  assert.equal(isLayoutDefault(defaultStudioLayout()), true)
+  assert.equal(isLayoutDefault({ ...defaultStudioLayout(), sidebarSide: 'left' }), false)
+  assert.equal(isLayoutDefault({ ...defaultStudioLayout(), floating: { chat: { x: 20, y: 20 } } }), false)
 })

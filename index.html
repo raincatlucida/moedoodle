@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#101522">
   <meta name="description" content="喵朵朵多人画室，邀请好友一起画画。">
   <link rel="icon" href="/assets/favicon.png" type="image/png">
@@ -99,21 +99,71 @@
     </section>
 
     <section id="studio" hidden>
-      <div id="chat-island" class="chat-island" hidden>
-        <button id="chat-toggle" class="chat-toggle" aria-controls="chat-panel" aria-expanded="true">
-          <span class="island-dot" aria-hidden="true"></span>
-          <span id="chat-summary" aria-live="polite">画室已就绪</span>
-          <span id="chat-unread" hidden></span>
-        </button>
-        <ol id="island-danmaku" class="island-danmaku" aria-live="polite"></ol>
+      <div id="layout-announcer" class="visually-hidden" aria-live="polite"></div>
+      <div id="studio-dock-hint" class="studio-dock-hint" aria-hidden="true" hidden><span>松开停靠侧栏</span></div>
+      <div id="chat-island" class="chat-island" data-studio-card="chat" hidden>
+        <div class="chat-island-shell">
+          <div class="chat-island-bar">
+            <button id="chat-toggle" type="button" class="chat-toggle" aria-controls="chat-panel" aria-expanded="false">
+              <span class="island-dot" aria-hidden="true"></span>
+              <span id="chat-summary" aria-live="polite">画室已就绪</span>
+              <span id="chat-voice-pill" class="chat-voice-pill" hidden></span>
+              <span id="chat-unread" hidden></span>
+              <span class="chat-chevron" aria-hidden="true">▾</span>
+            </button>
+            <button id="chat-drag-handle" type="button" class="card-drag-handle island-drag-handle" data-drag-handle="chat" aria-label="拖动聊天岛位置，聚焦后可用方向键移动，双击恢复居中" title="拖动位置（双击归位）" hidden>⋮⋮</button>
+            <button id="chat-dock-reset" type="button" class="card-reset-btn island-reset-btn" data-card-reset="chat" aria-label="聊天岛恢复居中" title="恢复居中" hidden>↺</button>
+          </div>
+          <ol id="island-danmaku" class="island-danmaku" aria-live="polite"></ol>
+          <div id="chat-panel" class="panel chat-island-panel" hidden>
+            <div class="section-head chat-panel-head">
+              <h2 id="chat-panel-title">聊天与语音</h2>
+              <div class="chat-panel-actions">
+                <button id="chat-pin" type="button" class="quiet compact-btn" aria-pressed="false" title="固定展开聊天岛，作画时不自动收起">固定</button>
+                <button id="chat-collapse" type="button" class="quiet compact-btn" aria-label="收起聊天岛">收起</button>
+              </div>
+            </div>
+            <div id="voice-bar" class="voice-bar" hidden>
+              <div class="voice-bar-head">
+                <span id="voice-status" class="voice-status" aria-live="polite">语音未加入</span>
+                <div class="voice-controls">
+                  <button id="voice-join" type="button" class="quiet compact-btn">加入语音</button>
+                  <button id="voice-mute" type="button" class="quiet compact-btn" aria-pressed="false" hidden>静音</button>
+                  <button id="voice-leave" type="button" class="quiet compact-btn" hidden>退出语音</button>
+                </div>
+              </div>
+              <ul id="voice-members" class="voice-members" aria-label="语音频道成员"></ul>
+            </div>
+            <ol id="messages" class="chat" role="log" aria-live="polite"></ol>
+            <form id="chat-form" class="chat-form">
+              <input id="chat-input" name="message" maxlength="240" autocomplete="off" aria-label="猜答案或发弹幕" placeholder="猜答案或发弹幕" required>
+              <button id="chat-send" type="submit">发送</button>
+            </form>
+          </div>
+        </div>
       </div>
       <div class="studio-heading">
-        <div><p id="room-mode" class="eyebrow"></p><h1 id="room-title"></h1></div>
+        <div class="studio-title-wrap"><p id="room-mode" class="eyebrow"></p><h1 id="room-title"></h1></div>
         <div class="actions">
+          <button id="studio-layout-btn" type="button" class="quiet has-tip" data-tip="调整卡片位置与侧边栏" aria-label="调整卡片布局" aria-expanded="false" aria-controls="studio-layout-menu">布局</button>
           <button id="studio-preferences" class="quiet has-tip" data-tip="设置" aria-label="设置">⚙</button>
           <button id="room-settings" class="quiet" hidden>画室设置</button>
           <button id="invite" class="quiet">复制邀请</button>
           <button id="leave" class="quiet">回大厅</button>
+        </div>
+        <div id="studio-layout-menu" class="studio-layout-menu panel" role="region" aria-label="画室卡片布局设置" hidden>
+          <div class="layout-menu-row">
+            <span>侧边栏位置</span>
+            <div class="layout-menu-group">
+              <button id="layout-side-left" type="button" class="quiet compact-btn" aria-pressed="false">左侧</button>
+              <button id="layout-side-right" type="button" class="quiet compact-btn" aria-pressed="true">右侧</button>
+            </div>
+          </div>
+          <div class="layout-menu-actions">
+            <button id="layout-swap-cards" type="button" class="quiet compact-btn">交换画笔与记分板</button>
+            <button id="layout-reset-all" type="button" class="quiet compact-btn" disabled>重置全部卡片位置</button>
+          </div>
+          <p class="layout-menu-tip">拖动卡片顶部 ⋮⋮ 可自由调位，聚焦后支持方向键微调，双击 ⋮⋮ 单卡归位。</p>
         </div>
       </div>
       <div id="connection" class="notice" role="status" hidden></div>
@@ -150,7 +200,20 @@
               </div>
             </section>
           </div>
-          <div id="board-dock" class="board-dock" aria-label="画布控制">
+          <div id="board-dock" class="board-dock" data-studio-card="dock" aria-label="画布控制">
+            <div class="dock-group dock-handle-group">
+              <button id="dock-drag-handle" type="button" class="card-drag-handle dock-drag-handle" data-drag-handle="dock" aria-label="拖动画布控制栏，聚焦后可用方向键移动，双击归位" title="拖动控制栏（双击归位）" hidden>⋮⋮</button>
+              <button id="dock-reset-btn" type="button" class="card-reset-btn" data-card-reset="dock" aria-label="画布控制栏归位" title="归位到底部" hidden>↺</button>
+            </div>
+            <div class="dock-group mobile-quick-group">
+              <button id="sidebar-drawer-toggle" type="button" class="primary compact-btn sidebar-drawer-toggle" aria-controls="studio-sidebar" aria-expanded="false">
+                <span id="mobile-color-dot" class="mobile-color-dot" aria-hidden="true"></span>
+                <span>画笔/房间</span>
+              </button>
+              <button id="mobile-solo-next" type="button" class="primary compact-btn" hidden>下一题</button>
+              <button id="mobile-undo" type="button" class="quiet compact-btn" aria-label="撤销">撤销</button>
+              <button id="mobile-redo" type="button" class="quiet compact-btn" aria-label="重做">重做</button>
+            </div>
             <div class="dock-group">
               <button id="hand-tool" type="button" class="quiet has-tip" data-tip="抓手平移 (H)" aria-label="抓手平移" aria-pressed="false">抓手</button>
               <button id="zoom-out" type="button" class="quiet has-tip" data-tip="缩小画布" aria-label="缩小画布">−</button>
@@ -193,10 +256,29 @@
           </div>
           <div id="replay-grid" class="replay-grid" hidden></div>
         </div>
-        <div class="studio-sidebar">
-          <section class="pen-panel panel" aria-label="画笔设置">
+        <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+        <div id="studio-sidebar" class="studio-sidebar">
+          <div class="sidebar-drawer-head">
+            <div class="drawer-tabs" role="tablist" aria-label="侧边栏内容">
+              <button type="button" class="quiet compact-btn is-active" role="tab" aria-selected="true" data-drawer-tab="all">全部</button>
+              <button type="button" class="quiet compact-btn" role="tab" aria-selected="false" data-drawer-tab="pen">画笔</button>
+              <button type="button" class="quiet compact-btn" role="tab" aria-selected="false" data-drawer-tab="scoreboard">房间</button>
+            </div>
+            <div class="drawer-head-actions">
+              <button id="drawer-side-toggle" type="button" class="quiet compact-btn" aria-label="切换侧边栏左右方向">移至左侧</button>
+              <button id="sidebar-drawer-close" type="button" class="quiet compact-btn" aria-label="收起侧边栏">✕</button>
+            </div>
+          </div>
+          <section id="pen-panel" class="pen-panel panel" data-studio-card="pen" aria-label="画笔设置">
             <div class="section-head">
-              <h2>画笔</h2>
+              <div class="card-head-left">
+                <button id="pen-drag-handle" type="button" class="card-drag-handle" data-drag-handle="pen" aria-label="拖动画笔卡片，聚焦后可用方向键移动，双击归位" title="拖动位置（双击归位）" hidden>⋮⋮</button>
+                <h2>画笔</h2>
+                <div class="card-quick-controls">
+                  <button id="pen-swap-btn" type="button" class="quiet card-mini-btn has-tip" data-tip="交换画笔与记分板顺序" aria-label="交换画笔与记分板上下顺序">⇅</button>
+                  <button id="pen-reset-btn" type="button" class="quiet card-reset-btn" data-card-reset="pen" aria-label="画笔卡片停靠回侧栏" title="停靠回侧栏" hidden>↺</button>
+                </div>
+              </div>
               <div class="pen-quick-actions">
                 <button id="pick" class="icon-btn quiet has-tip" data-tip="吸管 (I)" aria-label="吸管取色" aria-pressed="false"></button>
                 <button id="undo" class="icon-btn quiet has-tip" data-tip="撤销 (Ctrl/⌘+Z)" aria-label="撤销"></button>
@@ -223,9 +305,18 @@
               </label>
             </div>
           </section>
-          <aside id="room-sidebar">
-            <div class="panel scoreboard-panel">
-              <div class="section-head"><h2 id="scoreboard-title">记分板</h2></div>
+          <aside id="room-sidebar" data-studio-card="scoreboard">
+            <div id="scoreboard-panel" class="panel scoreboard-panel">
+              <div class="section-head">
+                <div class="card-head-left">
+                  <button id="scoreboard-drag-handle" type="button" class="card-drag-handle" data-drag-handle="scoreboard" aria-label="拖动记分板卡片，聚焦后可用方向键移动，双击归位" title="拖动位置（双击归位）" hidden>⋮⋮</button>
+                  <h2 id="scoreboard-title">记分板</h2>
+                </div>
+                <div class="card-quick-controls">
+                  <button id="scoreboard-swap-btn" type="button" class="quiet card-mini-btn has-tip" data-tip="交换画笔与记分板顺序" aria-label="交换画笔与记分板上下顺序">⇅</button>
+                  <button id="scoreboard-reset-btn" type="button" class="quiet card-reset-btn" data-card-reset="scoreboard" aria-label="记分板卡片停靠回侧栏" title="停靠回侧栏" hidden>↺</button>
+                </div>
+              </div>
               <ul id="players" class="players"></ul>
               <div class="room-actions">
                 <button id="toggle-host-draw" class="quiet" hidden>仅房主画</button>
@@ -238,28 +329,13 @@
                 <button id="copy-invite" type="button" class="quiet" hidden>复制邀请链接</button>
               </div>
             </div>
-            <div id="chat-panel" class="panel chat-inline-panel">
-              <div class="section-head"><h2 id="chat-panel-title">聊天与语音</h2></div>
-              <div id="voice-bar" class="voice-bar" hidden>
-                <div class="voice-bar-head">
-                  <span id="voice-status" class="voice-status" aria-live="polite">语音未加入</span>
-                  <div class="voice-controls">
-                    <button id="voice-join" type="button" class="quiet compact-btn">加入语音</button>
-                    <button id="voice-mute" type="button" class="quiet compact-btn" aria-pressed="false" hidden>静音</button>
-                    <button id="voice-leave" type="button" class="quiet compact-btn" hidden>退出语音</button>
-                  </div>
-                </div>
-                <ul id="voice-members" class="voice-members" aria-label="语音频道成员"></ul>
-              </div>
-              <ol id="messages" class="chat" role="log" aria-live="polite"></ol>
-              <form id="chat-form" class="chat-form">
-                <input id="chat-input" name="message" maxlength="240" autocomplete="off" aria-label="猜答案或发弹幕" placeholder="猜答案或发弹幕" required>
-                <button id="chat-send" type="submit">发送</button>
-              </form>
-            </div>
           </aside>
         </div>
       </div>
+      <button id="sidebar-drawer-tab" type="button" class="sidebar-drawer-tab" aria-controls="studio-sidebar" aria-expanded="false" aria-label="展开画笔与房间侧边栏" hidden>
+        <span class="drawer-tab-color" aria-hidden="true"></span>
+        <span class="drawer-tab-label">工具</span>
+      </button>
     </section>
 
     <section id="gallery" class="page miuix-page" hidden>
@@ -375,7 +451,7 @@
               <input id="pen-only" class="miuix-switch" type="checkbox">
             </label>
             <label class="miuix-row">
-              <span><strong>键盘快捷键</strong><small>B 圆笔 · E 橡皮 · F 填充 · I 吸管 · H 抓手 · Ctrl/⌘+Z 撤销 · 空格拖拽</small></span>
+              <span><strong>键盘快捷键</strong><small>B 圆笔 · E 橡皮 · F 填充 · I 吸管 · H 抓手 · / 聊天岛 · Ctrl/⌘+Z 撤销 · 空格拖拽</small></span>
               <input id="settings-shortcuts" class="miuix-switch" type="checkbox">
             </label>
             <label class="miuix-row">

@@ -294,6 +294,7 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
     markSelectedColor()
     pen = { brush: selected, color: color.value, ...options }
     painter.setPen(pen)
+    canvas.dispatchEvent(new CustomEvent('penchange', { detail: pen }))
     drawPreview()
     save()
   }

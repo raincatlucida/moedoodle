@@ -8,6 +8,7 @@ import { setupDrawingTools } from './drawing-tools.js'
 import type { LocalReview } from './local-boards.js'
 import { exportReviewPdf } from './pdf-export.js'
 import { createReplayController, type ExerciseRecord, type ReplayReturnTarget } from './replay.js'
+import { setupStudioLayout } from './studio-layout.js'
 import { RoomVoiceClient, type VoiceClientState } from './voice.js'
 import {
   brushes, galleryTags, modeLabels,
@@ -413,6 +414,16 @@ function initApp() {
 
   const painter = new DrawingCanvas(canvas, send)
   const drawingTools = setupDrawingTools(painter, canvas)
+  const studioLayout = setupStudioLayout({
+    onBeforeOpenDrawer: () => setChatOpen(false),
+    onBeforeOpenLayoutMenu: () => { if (studioLayout.isNarrow()) setChatOpen(false) },
+    onFeedback: message => feedback(message),
+  })
+  studioLayout.updateDrawerBadge({ penColor: input('pen-color').value })
+  canvas.addEventListener('penchange', event => {
+    const detail = (event as CustomEvent<{ color?: string }>).detail
+    if (detail?.color) studioLayout.updateDrawerBadge({ penColor: detail.color })
+  })
 
   canvas.addEventListener('pointerdown', () => { canvasPointerActive = true })
   const clearPointerActive = () => { canvasPointerActive = false }
@@ -421,8 +432,12 @@ function initApp() {
   canvas.addEventListener('lostpointercapture', clearPointerActive)
 
   function syncUndoRedo(canDraw = studioCanDraw) {
-    button('undo').disabled = !canDraw || !painter.canUndo()
-    button('redo').disabled = !canDraw || !painter.canRedo()
+    const undoDisabled = !canDraw || !painter.canUndo()
+    const redoDisabled = !canDraw || !painter.canRedo()
+    button('undo').disabled = undoDisabled
+    button('redo').disabled = redoDisabled
+    button('mobile-undo').disabled = undoDisabled
+    button('mobile-redo').disabled = redoDisabled
   }
 
   function setHandTool(enabled: boolean) {
@@ -506,6 +521,20 @@ function initApp() {
             ? `语音频道 · ${vstate.members.length} 人`
             : '语音未加入'
 
+    const voicePill = el('chat-voice-pill')
+    const voiceVisible = studioMode === 'online' && (vstate.joined || vstate.joining || vstate.members.length > 0)
+    voicePill.hidden = !voiceVisible
+    if (voiceVisible) {
+      const icon = vstate.joining ? '…' : vstate.joined ? ((vstate.muted || selfMuted) ? '🔇' : '🎙') : '🔊'
+      const count = vstate.members.length || (vstate.joined ? 1 : 0)
+      voicePill.textContent = count > 0 ? `${icon} ${count}` : `${icon} 语音`
+      voicePill.classList.toggle('is-joined', vstate.joined)
+      voicePill.classList.toggle('is-speaking', vstate.joined && vstate.speaking && !vstate.muted && !selfMuted)
+    }
+    const islandDot = button('chat-toggle').querySelector<HTMLElement>('.island-dot')
+    islandDot?.classList.toggle('is-voice-active', studioMode === 'online' && vstate.joined)
+    islandDot?.classList.toggle('is-voice-speaking', studioMode === 'online' && vstate.joined && vstate.speaking && !vstate.muted && !selfMuted)
+
     if (!vstate.members.length) {
       const empty = document.createElement('li')
       empty.className = 'voice-member-empty'
@@ -555,6 +584,7 @@ function initApp() {
     const banner = el('vote-banner')
     const vm = getVoteBannerState(studioMode === 'online' ? next : null, user?.id)
     banner.hidden = !vm.visible
+    studioLayout.updateDrawerBadge({ hasVote: vm.visible })
     if (!vm.visible) return
     el('vote-banner-text').textContent = vm.summary
     el('vote-banner-progress').textContent = vm.progressText
@@ -634,7 +664,14 @@ function initApp() {
       if (mode === 'replay') {
         setHandTool(false)
         el('vote-banner').hidden = true
+        setChatOpen(false)
+        el('chat-island').hidden = true
+        button('studio-layout-btn').hidden = true
+      } else if (view === 'studio') {
+        el('chat-island').hidden = false
+        button('studio-layout-btn').hidden = false
       }
+      studioLayout.setStudioActive(view === 'studio', mode === 'replay')
     },
     setupStudio: (mode, title) => setupStudio(mode, title),
     setInvite,
@@ -779,8 +816,12 @@ function initApp() {
     ;(join.elements.namedItem(room ? 'password' : 'room') as HTMLInputElement).focus()
   }
 
+  function isChatOpen() {
+    return view === 'studio' && studioMode !== 'replay' && !el('chat-island').hidden && !el('chat-panel').hidden
+  }
+
   function isChatFocused() {
-    return el('chat-panel').contains(document.activeElement)
+    return isChatOpen() || el('chat-panel').contains(document.activeElement)
   }
 
   function clearUnreadChat() {
@@ -792,15 +833,30 @@ function initApp() {
     renderMessages()
   }
 
-  function focusInlineChat() {
-    if (view !== 'studio' || studioMode === 'replay') return
-    el('chat-panel').hidden = false
-    button('chat-toggle').setAttribute('aria-expanded', 'true')
-    clearUnreadChat()
-    el('chat-panel').scrollIntoView({ block: 'nearest' })
-    const chatEl = el('messages')
-    chatEl.scrollTop = chatEl.scrollHeight
-    input('chat-input').focus()
+  function setChatOpen(open: boolean, opts: { focusInput?: boolean; restoreToggleFocus?: boolean } = {}) {
+    const canOpen = open && view === 'studio' && studioMode !== 'replay' && !el('chat-island').hidden
+    const panel = el('chat-panel')
+    const island = el('chat-island')
+    const toggle = button('chat-toggle')
+    if (canOpen) {
+      studioLayout.closeDrawer(false)
+      studioLayout.closeLayoutMenu()
+      panel.hidden = false
+      island.classList.add('is-open')
+      toggle.setAttribute('aria-expanded', 'true')
+      clearUnreadChat()
+      studioLayout.positionChatPanel()
+      const chatEl = el('messages')
+      chatEl.scrollTop = chatEl.scrollHeight
+      if (opts.focusInput) input('chat-input').focus({ preventScroll: true })
+    } else {
+      panel.hidden = true
+      island.classList.remove('is-open')
+      toggle.setAttribute('aria-expanded', 'false')
+      if (opts.restoreToggleFocus && view === 'studio' && !island.hidden) {
+        toggle.focus({ preventScroll: true })
+      }
+    }
   }
 
   function pushDanmaku(line: ChatLine) {
@@ -815,6 +871,7 @@ function initApp() {
     item.append(document.createTextNode(line.text))
     container.prepend(item)
     while (container.children.length > 3) container.lastElementChild?.remove()
+    studioLayout.positionChatPanel()
     window.setTimeout(() => item.remove(), 4500)
   }
 
@@ -876,7 +933,7 @@ function initApp() {
         if (nonEmpty.length) saveExercise(nonEmpty)
       }
       exercise = undefined
-      el('chat-panel').hidden = true
+      setChatOpen(false)
       setHandTool(false)
       painter.setEnabled(false)
       closeConnection()
@@ -887,6 +944,7 @@ function initApp() {
     document.body.classList.toggle('studio-open', next === 'studio')
     document.body.classList.toggle('studio-online', next === 'studio' && studioMode === 'online')
     for (const name of mainViews) el(name).hidden = name !== next
+    studioLayout.setStudioActive(next === 'studio', studioMode === 'replay')
     if (next !== 'studio') {
       const targetHash = serializeHashRoute(next as HashRoute)
       if (location.hash.toLowerCase() !== targetHash) {
@@ -1050,10 +1108,10 @@ function initApp() {
     clearTimeout(chatNoticeTimer)
     el('chat-summary').textContent = mode === 'online' ? '等待房主开始游戏' : title
     el('chat-unread').hidden = true
+    el('chat-voice-pill').hidden = true
     el('island-danmaku').replaceChildren()
     el('chat-island').hidden = mode === 'replay'
-    el('chat-panel').hidden = mode === 'replay'
-    button('chat-toggle').setAttribute('aria-expanded', String(mode !== 'replay'))
+    setChatOpen(false)
     el('board-dock').hidden = mode === 'replay'
     el('replay-grid').hidden = true
     el('replay-grid').replaceChildren()
@@ -1091,6 +1149,7 @@ function initApp() {
     el('replay-controls').hidden = mode !== 'replay'
     const local = mode === 'practice' || mode === 'solo'
     button('solo-next').hidden = mode !== 'solo'
+    button('mobile-solo-next').hidden = mode !== 'solo'
     button('submit-gallery').hidden = !local
     button('export').hidden = mode === 'online' || mode === 'replay'
     painter.setLocal(local)
@@ -1101,11 +1160,14 @@ function initApp() {
       applyFavoriteBrush(user.favoriteBrush)
     }
     updateTools(local, local)
+    button('studio-layout-btn').hidden = mode === 'replay'
+    studioLayout.updateDrawerBadge({ hasVote: false, penColor: input('pen-color').value })
     syncSelfMuteState()
     show('studio')
     renderLocalSidebar()
     el('round-status').textContent = mode === 'practice' ? '在画布上开始作画' : mode === 'replay' ? '正在回放' : '正在加入画室'
     if (mode === 'practice') pushIslandNotice('喵朵朵', '自由试画已就绪，可随时发送弹幕笔记')
+    else if (mode !== 'replay') renderMessages()
   }
 
   function updateTools(canDraw: boolean, canClear: boolean) {
@@ -1151,7 +1213,7 @@ function initApp() {
     socket.addEventListener('open', () => {
       if (!current()) return
       lines.clear()
-      el('messages').replaceChildren()
+      renderMessages()
       socket.send(JSON.stringify({ type: 'join', room: connection.room, password: connection.password }))
     })
     socket.addEventListener('message', message => {
@@ -2408,6 +2470,8 @@ function initApp() {
 
   bind('undo', () => painter.undo())
   bind('redo', () => painter.redo())
+  bind('mobile-undo', () => painter.undo())
+  bind('mobile-redo', () => painter.redo())
   bind('clear', () => {
     if (studioMode === 'practice') {
       if (painter.snapshot().length) painter.loadBoard([])
@@ -2492,6 +2556,7 @@ function initApp() {
     el('clock').textContent = ''
     showProgress(0)
     button('solo-next').hidden = true
+    button('mobile-solo-next').hidden = true
     el('round-overlay').hidden = false
     el('phase-heading').textContent = '单人练习完成'
     el('phase-description').textContent = '本次完成 ' + (finishedExercise?.records?.length ?? 0) + ' 题'
@@ -2530,6 +2595,7 @@ function initApp() {
 
   bind('solo-link', () => dialog('solo-dialog').showModal())
   bind('solo-next', nextExercise)
+  bind('mobile-solo-next', nextExercise)
   submit('solo-form', async fields => {
     const query = new URLSearchParams({ category: String(fields.get('category')), rounds: String(fields.get('rounds')) })
     const { words } = await api<{ words: string[] }>('practice?' + query)
@@ -2613,13 +2679,36 @@ function initApp() {
   document.addEventListener('pointerdown', event => {
     const target = event.target as Node
     if (!el('site-header').contains(target) && !button('nav-toggle').contains(target)) setNavigation(false)
+    if (isChatOpen() && !studioLayout.getChatPinned() && !el('chat-island').contains(target)) {
+      const inDialog = target instanceof Element && Boolean(target.closest('dialog'))
+      if (!inDialog) {
+        if (studioLayout.isNarrow()) {
+          setChatOpen(false)
+        } else if (studioCanDraw && !studioLayout.hasCustomChatPosition() && target === canvas) {
+          setChatOpen(false)
+        }
+      }
+    }
   })
-  bind('chat-toggle', focusInlineChat)
+  bind('chat-toggle', () => {
+    const opening = !isChatOpen()
+    const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
+    setChatOpen(opening, { focusInput: opening && !coarse })
+  })
+  bind('chat-collapse', () => setChatOpen(false, { restoreToggleFocus: true }))
+  bind('chat-pin', () => studioLayout.setChatPinned(!studioLayout.getChatPinned()))
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape' && !event.isComposing) {
       if (button('nav-toggle').getAttribute('aria-expanded') === 'true') {
         setNavigation(false)
         button('nav-toggle').focus()
+      } else if (studioLayout.isLayoutMenuOpen()) {
+        studioLayout.closeLayoutMenu()
+        button('studio-layout-btn').focus()
+      } else if (studioLayout.isDrawerOpen()) {
+        studioLayout.closeDrawer(true)
+      } else if (view === 'studio' && isChatOpen()) {
+        setChatOpen(false, { restoreToggleFocus: true })
       } else if (view === 'studio' && isChatFocused()) {
         (document.activeElement as HTMLElement | null)?.blur()
         canvas.focus({ preventScroll: true })
@@ -2636,7 +2725,6 @@ function initApp() {
       && !event.ctrlKey
       && !event.metaKey
       && !event.altKey
-      && event.key.toLowerCase() === 'h'
       && !document.querySelector('dialog[open]')
     ) {
       const target = event.target as HTMLElement | null
@@ -2648,8 +2736,13 @@ function initApp() {
       ) {
         return
       }
-      event.preventDefault()
-      setHandTool(!handMode)
+      if (event.key.toLowerCase() === 'h') {
+        event.preventDefault()
+        setHandTool(!handMode)
+      } else if (event.key === '/') {
+        event.preventDefault()
+        setChatOpen(true, { focusInput: true })
+      }
     }
   })
 

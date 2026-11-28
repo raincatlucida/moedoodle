@@ -476,9 +476,9 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
       assert.equal(bundle.allJs.includes('auth-dialog'), false)
     })
 
-    test('T3.21 (F20+WS) inline studio chat DOM contracts combine with live WS guess/chat broadcasts', async t => {
-      assert.match(bundle.html, /id="studio-grid"[\s\S]*id="messages"[\s\S]*id="chat-form"/)
-      assert.equal(/#chat-panel\{[^}]*animation:\s*[^;}]*islandExpand/.test(bundle.css), false)
+    test('T3.21 (F20+WS) chat island DOM contracts combine with live WS guess/chat broadcasts', async t => {
+      assert.match(bundle.html, /id="chat-island"[\s\S]*id="chat-panel"[\s\S]*id="messages"[\s\S]*id="chat-form"/)
+      assert(bundle.css.includes('.chat-island-panel'))
 
       const wsHost = await startE2EHost({}, t)
       const p1 = createClient(wsHost.origin)
@@ -675,8 +675,8 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
       assert.equal(afterClose.members?.length, 1)
     })
 
-    test('T3.28 (F28+F20+Voice) Inline #chat-panel houses #voice-bar on one screen + RoomVoiceClient lifecycle', async () => {
-      assert.match(bundle.html, /id="studio-grid"[\s\S]*id="chat-panel"[\s\S]*id="voice-bar"/)
+    test('T3.28 (F28+F20+Voice) Chat island #chat-panel houses #voice-bar on one screen + RoomVoiceClient lifecycle', async () => {
+      assert.match(bundle.html, /id="chat-island"[\s\S]*id="chat-panel"[\s\S]*id="voice-bar"/)
       for (const id of ['voice-join', 'voice-mute', 'voice-leave', 'voice-members', 'voice-status']) {
         assert(bundle.html.includes(`id="${id}"`), `missing #${id} in served HTML`)
       }

@@ -1795,24 +1795,28 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     })
   })
 
-  // --- Feature 20: Inline persistent studio chat box («聊天框也在原地展示») ---
-  test('F20.1 served index.html places #messages and #chat-form inline inside #studio-grid', () => {
-    assert.match(bundle.html, /id="studio-grid"[\s\S]*id="messages"[\s\S]*id="chat-form"/)
+  // --- Feature 20: Chat island hosting chat + voice in one screen («聊天应该是岛上的») ---
+  test('F20.1 served index.html places #chat-panel (#voice-bar, #messages, #chat-form) inside #chat-island', () => {
+    const islandStart = bundle.html.indexOf('id="chat-island"')
+    const gridStart = bundle.html.indexOf('id="studio-grid"')
+    assert(islandStart >= 0 && gridStart > islandStart, 'missing #chat-island before #studio-grid')
+    const islandHtml = bundle.html.slice(islandStart, gridStart)
+    assert.match(islandHtml, /id="chat-panel"[\s\S]*id="voice-bar"[\s\S]*id="messages"[\s\S]*id="chat-form"/)
   })
 
-  test('F20.2 served index.html keeps inline studio chat container unhidden by default with accessible log & input', () => {
-    const gridIdx = bundle.html.indexOf('id="studio-grid"')
-    assert(gridIdx >= 0, 'missing #studio-grid')
-    const gridHtml = bundle.html.slice(gridIdx)
-    assert.match(gridHtml, /id="messages"[^>]*role="log"/)
-    assert.match(gridHtml, /id="chat-form"[\s\S]*name="message"[^>]*maxlength="240"/)
-    const chatPanelTag = /<[^>]*id="chat-panel"[^>]*>/.exec(gridHtml)?.[0]
-    if (chatPanelTag) {
-      assert.equal(/\bhidden\b/.test(chatPanelTag), false, 'inline #chat-panel inside #studio-grid must not have default hidden attribute')
-    }
+  test('F20.2 served index.html keeps chat island panel accessible with toggle, pin, collapse, log & input', () => {
+    const islandStart = bundle.html.indexOf('id="chat-island"')
+    const gridStart = bundle.html.indexOf('id="studio-grid"')
+    assert(islandStart >= 0 && gridStart > islandStart, 'missing #chat-island')
+    const islandHtml = bundle.html.slice(islandStart, gridStart)
+    assert.match(islandHtml, /id="chat-toggle"[^>]*aria-controls="chat-panel"/)
+    assert.match(islandHtml, /id="messages"[^>]*role="log"/)
+    assert.match(islandHtml, /id="chat-form"[\s\S]*name="message"[^>]*maxlength="240"/)
+    assert(islandHtml.includes('id="chat-pin"'), 'missing #chat-pin inside #chat-island')
+    assert(islandHtml.includes('id="chat-collapse"'), 'missing #chat-collapse inside #chat-island')
   })
 
-  test('F20.3 served JS wires inline studio chat and WS room chat broadcasts messages live', async t => {
+  test('F20.3 served JS wires studio chat island and WS room chat broadcasts messages live', async t => {
     assert(bundle.allJs.includes('chat-form'))
     assert(bundle.allJs.includes('messages'))
     const hostEnv = await startE2EHost({}, t)
@@ -1820,7 +1824,7 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     const p2 = createClient(hostEnv.origin)
     await p1.register('f20_p1', 'Password123!', '聊天画师')
     await p2.register('f20_p2', 'Password123!', '聊天观众')
-    const room = await p1.post<{ room: { id: string } }>('/api/rooms', { title: '原地聊天测试房', mode: 'together' })
+    const room = await p1.post<{ room: { id: string } }>('/api/rooms', { title: '聊天岛测试房', mode: 'together' })
     const ws1 = await openWs(t, hostEnv.origin, p1.cookie)
     const ws2 = await openWs(t, hostEnv.origin, p2.cookie)
     ws1.send({ type: 'join', room: room.data.room.id, password: '' })
@@ -1828,14 +1832,13 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     await ws1.waitFor('state')
     await ws2.waitFor('state')
 
-    ws1.send({ type: 'chat', text: '原地聊天框实时消息测试' })
-    const msg = await ws2.waitFor('message', e => e.line?.text === '原地聊天框实时消息测试')
+    ws1.send({ type: 'chat', text: '聊天岛实时消息测试' })
+    const msg = await ws2.waitFor('message', e => e.line?.text === '聊天岛实时消息测试')
     assert.equal(msg.line?.name, '聊天画师')
   })
 
-  test('F20.4 served CSS styles inline chat inside studio layout without floating popover animation', () => {
-    assert.equal(/#chat-panel\{[^}]*animation:\s*[^;}]*islandExpand/.test(bundle.css), false,
-      '#chat-panel should no longer be styled as an islandExpand floating popover')
+  test('F20.4 served CSS styles .chat-island-panel on the chat island with scrollable .chat', () => {
+    assert(bundle.css.includes('.chat-island-panel'), 'served CSS must define .chat-island-panel')
     assert(bundle.css.includes('.chat') && /overflow-y:\s*auto/.test(bundle.css),
       'served CSS must include scrollable .chat styling')
   })
@@ -2757,5 +2760,36 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
       /type:\s*["'`]host-mute["'`]/.test(bundle.allJs),
       'expected host-mute WS command in JS bundle',
     )
+  })
+
+  // --- Feature 32: Adjustable studio card positions, narrow/mobile sidebar drawer, and mobile polish ---
+  test('F32.1 served HTML provides drag handles, reset controls, layout menu, and narrow sidebar drawer controls', () => {
+    assert(bundle.html.includes('viewport-fit=cover'), 'expected viewport-fit=cover in viewport meta')
+    for (const id of [
+      'studio-layout-btn', 'studio-layout-menu', 'layout-side-left', 'layout-side-right',
+      'layout-swap-cards', 'layout-reset-all', 'layout-announcer', 'studio-dock-hint',
+      'pen-drag-handle', 'scoreboard-drag-handle', 'chat-drag-handle', 'dock-drag-handle',
+      'sidebar-backdrop', 'studio-sidebar', 'sidebar-drawer-toggle', 'sidebar-drawer-tab',
+      'sidebar-drawer-close', 'drawer-side-toggle', 'mobile-undo', 'mobile-redo',
+    ]) {
+      assert(bundle.html.includes(`id="${id}"`), `missing #${id} in served HTML`)
+    }
+  })
+
+  test('F32.2 served CSS turns studio cards into a slide-out sidebar drawer on mobile/narrow viewports', () => {
+    assert.match(bundle.css, /@media\s*\((?:max-width:\s*900px|width\s*<=\s*900px)\)/)
+    assert(bundle.css.includes('.sidebar-drawer-tab'), 'missing .sidebar-drawer-tab CSS')
+    assert(bundle.css.includes('.is-drawer-open'), 'missing .is-drawer-open drawer transition CSS')
+    assert(bundle.css.includes('.card-drag-handle'), 'missing .card-drag-handle CSS')
+    assert(bundle.css.includes('.studio-dock-hint'), 'missing .studio-dock-hint CSS')
+  })
+
+  test('F32.3 served JS wires studio card dragging, layout persistence, and responsive sidebar drawer', () => {
+    for (const token of [
+      'moew-studio-layout-v1', 'studio-layout-btn', 'sidebar-drawer-toggle',
+      'sidebar-drawer-tab', 'drawer-side-toggle', 'chat-collapse', 'chat-pin',
+    ]) {
+      assert(bundle.allJs.includes(token), `missing ${token} in served JS bundle`)
+    }
   })
 })

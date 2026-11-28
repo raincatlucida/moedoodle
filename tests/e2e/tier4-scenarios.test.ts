@@ -498,10 +498,10 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
     assert.match(bundle.html, /data-admin="audit"/)
     assert.match(bundle.html, /data-admin="matches"/)
 
-    // Features #20–#28 HTML/CSS/JS contracts
-    assert.match(bundle.html, /id="studio-grid"[\s\S]*id="messages"[\s\S]*id="chat-form"/)
-    assert.match(bundle.html, /id="chat-panel"[\s\S]*id="voice-bar"/)
-    assert.equal(/#chat-panel\{[^}]*animation:\s*[^;}]*islandExpand/.test(bundle.css), false)
+    // Features #20–#32 HTML/CSS/JS contracts
+    assert.match(bundle.html, /id="chat-island"[\s\S]*id="chat-panel"[\s\S]*id="voice-bar"[\s\S]*id="messages"[\s\S]*id="chat-form"/)
+    assert(bundle.css.includes('.chat-island-panel'))
+    assert(bundle.css.includes('.sidebar-drawer-tab'))
     const featuredTag = /<ul[^>]*id="featured-cards"[^>]*>/.exec(bundle.html)?.[0] ?? ''
     assert(featuredTag.length > 0 && !/\broom-list\b/.test(featuredTag))
     assert.match(bundle.css, /#featured-cards\{[^}]*display:\s*grid/)

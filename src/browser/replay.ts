@@ -276,11 +276,11 @@ export function createReplayController(host: ReplayHost) {
     setPlaying(false)
     host.painter.accept({ type: 'board', marks: matchReplayBoard })
     matchReplayBoard = undefined
-    host.setStudioMode('online')
     el('replay-controls').hidden = true
     el('board-dock').hidden = false
     el('room-sidebar').hidden = false
     el('studio-grid').classList.remove('solo')
+    host.setStudioMode('online')
     button('leave').textContent = '回大厅'
     if (restoreState) host.restoreOnlineState()
   }
