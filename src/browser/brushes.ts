@@ -247,13 +247,13 @@ function paintTexture(
   }
   if (brush === 'watercolor') {
     if (complete) {
-      ctx.shadowBlur = Math.min(14 * scale, base * 0.26)
+      ctx.shadowBlur = Math.min(16 * scale, base * 0.28)
       ctx.shadowColor = ctx.fillStyle as string
     }
-    ctx.globalAlpha = opacity * 0.28
+    ctx.globalAlpha = opacity * 0.22
     ctx.fill(particles)
     ctx.shadowBlur = 0
-    ctx.globalAlpha = opacity * 0.18
+    ctx.globalAlpha = opacity * 0.15
     ctx.fill(pigment)
   } else if (brush === 'spray') {
     ctx.globalAlpha = opacity * 0.44
@@ -261,16 +261,17 @@ function paintTexture(
   } else if (brush === 'crayon') {
     const grain = new Path2D()
     for (const [index, point] of samples.entries()) {
-      const radius = Math.max(1.2 * scale, base * 0.52 * (0.55 + 0.45 * point.pressure))
-      for (let g = 0; g < 6; g++) {
-        const seed = index * 6 + g
+      const radius = Math.max(1.2 * scale, base * 0.54 * (0.52 + 0.48 * point.pressure))
+      const count = 8
+      for (let g = 0; g < count; g++) {
+        const seed = index * count + g
         const angle = noise(seed, 0) * Math.PI * 2
-        const dist = noise(seed, 1) * radius
-        const dotR = Math.max(0.7 * scale, radius * (0.24 + 0.2 * noise(seed, 2)))
+        const dist = (noise(seed, 1) ** 0.75) * radius
+        const dotR = Math.max(0.65 * scale, radius * (0.18 + 0.22 * noise(seed, 2)))
         dab(grain, point.x + Math.cos(angle) * dist, point.y + Math.sin(angle) * dist, dotR)
       }
     }
-    ctx.globalAlpha = opacity * 0.58
+    ctx.globalAlpha = opacity * 0.54
     ctx.fill(grain)
   } else if (brush === 'pixel') {
     const cell = Math.max(2 * scale, base * 0.85)
@@ -333,6 +334,7 @@ export function drawStroke(ctx: CanvasRenderingContext2D, mark: Mark, logicalWid
     const nibAngle = -Math.PI / 4
     const cosN = Math.cos(nibAngle)
     const sinN = Math.sin(nibAngle)
+    const stepSize = Math.max(1.2 * scale, 2 * scale)
     for (let i = 0; i < samples.length; i++) {
       const s = samples[i]
       const prev = samples[Math.max(0, i - 1)]
@@ -343,9 +345,16 @@ export function drawStroke(ctx: CanvasRenderingContext2D, mark: Mark, logicalWid
       const dirFactor = len > 0.01 ? Math.abs((dx / len) * cosN + (dy / len) * sinN) : 0.65
       const rMajor = radii[i] * (0.55 + 0.75 * (1 - dirFactor * 0.65))
       const rMinor = Math.max(0.45 * scale, rMajor * 0.32)
-      ctx.beginPath()
-      ctx.ellipse(s.x, s.y, rMajor, rMinor, nibAngle, 0, Math.PI * 2)
-      ctx.fill()
+      const segLen = i > 0 ? Math.hypot(s.x - prev.x, s.y - prev.y) : 0
+      const steps = segLen > stepSize ? Math.min(24, Math.ceil(segLen / stepSize)) : 1
+      for (let step = 1; step <= steps; step++) {
+        const t = steps === 1 ? 1 : step / steps
+        const px = prev.x + (s.x - prev.x) * t
+        const py = prev.y + (s.y - prev.y) * t
+        ctx.beginPath()
+        ctx.ellipse(px, py, rMajor, rMinor, nibAngle, 0, Math.PI * 2)
+        ctx.fill()
+      }
     }
     ctx.restore()
     return
