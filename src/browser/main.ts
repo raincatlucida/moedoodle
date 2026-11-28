@@ -400,20 +400,38 @@ async function loadHome() {
     void api<{ review: Review & { marks: Mark[] } }>('reviews/' + review.id).then(({ review: full }) => {
       const tctx = thumb.getContext('2d', { willReadFrequently: true })
       if (!tctx) return
-      tctx.fillStyle = '#ffffff'
-      tctx.fillRect(0, 0, thumb.width, thumb.height)
-      for (const mark of full.marks) {
-        if (!mark.points.length) continue
-        if (mark.pen.brush === 'fill' && mark.complete) {
-          const x = Math.min(thumb.width - 1, Math.floor(mark.points[0][0] * thumb.width))
-          const y = Math.min(thumb.height - 1, Math.floor(mark.points[0][1] * thumb.height))
-          const img = tctx.getImageData(0, 0, thumb.width, thumb.height)
-          if (toleranceFloodFill(img.data, thumb.width, thumb.height, x, y, mark.pen.color, mark.pen.opacity ?? 1)) {
-            tctx.putImageData(img, 0, 0)
+      const renderFrame = (limit: number) => {
+        tctx.fillStyle = '#ffffff'
+        tctx.fillRect(0, 0, thumb.width, thumb.height)
+        for (let i = 0; i < limit && i < full.marks.length; i++) {
+          const mark = full.marks[i]
+          if (!mark.points.length) continue
+          if (mark.pen.brush === 'fill' && mark.complete) {
+            const x = Math.min(thumb.width - 1, Math.floor(mark.points[0][0] * thumb.width))
+            const y = Math.min(thumb.height - 1, Math.floor(mark.points[0][1] * thumb.height))
+            const img = tctx.getImageData(0, 0, thumb.width, thumb.height)
+            if (toleranceFloodFill(img.data, thumb.width, thumb.height, x, y, mark.pen.color, mark.pen.opacity ?? 1)) {
+              tctx.putImageData(img, 0, 0)
+            }
+            continue
           }
-          continue
+          drawStroke(tctx, mark, 800)
         }
-        drawStroke(tctx, mark, 800)
+      }
+      renderFrame(full.marks.length)
+      if (full.marks.length > 1) {
+        let step = 1
+        let lastTick = 0
+        const loop = (now: number) => {
+          if (!thumb.isConnected) return
+          if (!el('lobby').hidden && now - lastTick >= 420) {
+            lastTick = now
+            renderFrame(step)
+            step = step >= full.marks.length ? 1 : step + 1
+          }
+          requestAnimationFrame(loop)
+        }
+        requestAnimationFrame(loop)
       }
     }).catch(() => undefined)
     return item
