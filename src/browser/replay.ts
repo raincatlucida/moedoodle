@@ -2,6 +2,7 @@ import type { Mark, Review } from '../shared/protocol.js'
 import { api, bind, button, el, input, makeButton, select, showError } from './api.js'
 import type { DrawingCanvas } from './canvas.js'
 import type { LocalReview } from './local-boards.js'
+import { exportReviewPdf } from './pdf-export.js'
 
 export interface ExerciseRecord {
   answer: string | null
@@ -30,6 +31,7 @@ export function createReplayController(host: ReplayHost) {
   let replayNextAt = 0
   let returnTarget: 'reviews' | 'admin' | 'lobby' = 'reviews'
   let matchReplayBoard: Mark[] | undefined
+  let currentReview: LocalReview | undefined
 
   let reviewCursor: number | undefined
   let reviewRequest = 0
@@ -96,11 +98,13 @@ export function createReplayController(host: ReplayHost) {
   }
 
   function play(review: LocalReview) {
+    currentReview = review
     if (host.getView() === 'studio' && host.getStudioMode() === 'online') {
       matchReplayBoard = host.painter.snapshot()
       host.painter.setEnabled(false)
       host.setStudioMode('replay')
       el('round-overlay').hidden = true
+      el('board-dock').hidden = true
       el('replay-controls').hidden = false
       el('room-sidebar').hidden = true
       el('studio-grid').classList.add('solo')
@@ -133,6 +137,7 @@ export function createReplayController(host: ReplayHost) {
     matchReplayBoard = undefined
     host.setStudioMode('online')
     el('replay-controls').hidden = true
+    el('board-dock').hidden = false
     el('room-sidebar').hidden = false
     el('studio-grid').classList.remove('solo')
     button('leave').textContent = '回大厅'
@@ -175,6 +180,15 @@ export function createReplayController(host: ReplayHost) {
         if (cloud) void openCloud(item.id).catch(showError)
         else play(item)
       }, `播放 ${item.title}`))
+      actions.append(makeButton('PDF', () => {
+        if (cloud) {
+          void api<{ review: Review & { marks: Mark[] } }>('reviews/' + item.id).then(({ review }) => {
+            exportReviewPdf({ title: review.title, answer: review.answer, marks: review.marks, createdAt: review.createdAt })
+          }).catch(showError)
+        } else {
+          exportReviewPdf(item)
+        }
+      }, `导出 ${item.title} 为 PDF`))
       const localId = !cloud ? item.id : undefined
       if (localId) actions.append(makeButton('删除', () => {
         if (!window.confirm('删除这一条本机复盘？')) return
@@ -204,6 +218,9 @@ export function createReplayController(host: ReplayHost) {
     else setPlaying(!replayPlaying)
   })
   bind('replay-reset', reset)
+  bind('replay-pdf', () => {
+    if (currentReview) exportReviewPdf(currentReview)
+  })
   input('replay-progress').addEventListener('input', () => {
     setPlaying(false)
     replayMarkIndex = Number(input('replay-progress').value)

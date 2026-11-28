@@ -83,6 +83,12 @@ function updateAdminVisibility() {
 function updateUser(account: User | null) {
   user = account
   button('user-link').textContent = account?.name ?? '登录'
+  const roleNames = { admin: '管理员', member: '正式成员', guest: '游客' } as const
+  el('settings-user-label').textContent = account
+    ? `${account.name}（${roleNames[account.role]}）`
+    : '未登录（点击右侧登录或注册）'
+  button('settings-logout-btn').hidden = !account
+  el('settings-security').hidden = !account || account.role === 'guest'
   updateAdminVisibility()
 }
 
@@ -144,6 +150,7 @@ function setNavigation(open: boolean) {
   const header = el('site-header')
   header.classList.toggle('is-open', open)
   header.inert = !open
+  button('nav-toggle').classList.toggle('is-hidden', open)
   button('nav-toggle').setAttribute('aria-expanded', String(open))
   button('nav-toggle').setAttribute('aria-label', open ? '收起导航' : '展开导航')
   if (open) scheduleNavigationClose()
@@ -190,9 +197,25 @@ function setChatOpen(open: boolean) {
     unreadChat = 0
     chatNotice = undefined
     clearTimeout(chatNoticeTimer)
+    el('island-danmaku').replaceChildren()
     renderMessages()
     el('messages').scrollTop = el('messages').scrollHeight
   }
+}
+
+function pushDanmaku(line: ChatLine) {
+  if (!el('chat-panel').hidden) return
+  const container = el('island-danmaku')
+  const item = document.createElement('li')
+  if (line.from) {
+    const sender = document.createElement('strong')
+    sender.textContent = line.name
+    item.append(sender)
+  }
+  item.append(document.createTextNode(line.text))
+  container.prepend(item)
+  while (container.children.length > 3) container.lastElementChild?.remove()
+  window.setTimeout(() => item.remove(), 4500)
 }
 
 function pushIslandNotice(name: string, text: string, from: string | null = null) {
@@ -203,6 +226,7 @@ function pushIslandNotice(name: string, text: string, from: string | null = null
     chatNotice = line
     clearTimeout(chatNoticeTimer)
     chatNoticeTimer = window.setTimeout(() => { chatNotice = undefined; renderMessages() }, 3500)
+    if (from !== null) pushDanmaku(line)
   }
   lines.set(id, line)
   if (lines.size > 40) lines.delete(lines.keys().next().value!)
@@ -257,6 +281,7 @@ function show(next: typeof mainViews[number]) {
   for (const name of mainViews) el(name).hidden = name !== next
   window.scrollTo(0, 0)
   void updateWakeLock()
+  updateKeepAliveAudio()
 }
 
 function setInvite(room?: string) {
@@ -317,7 +342,7 @@ function startArt() {
     swap()
     window.setInterval(() => {
       if (view === 'lobby' && !document.hidden && !reducedMotion()) swap()
-    }, 12_000)
+    }, 45_000)
   }
 }
 
@@ -382,9 +407,11 @@ function setupStudio(mode: typeof studioMode, title: string) {
   setChatOpen(false)
   chatNotice = undefined
   clearTimeout(chatNoticeTimer)
-  el('chat-summary').textContent = mode === 'online' ? '聊天与弹幕' : title
+  el('chat-summary').textContent = mode === 'online' ? '等待房主开始游戏' : title
   el('chat-unread').hidden = true
+  el('island-danmaku').replaceChildren()
   el('chat-island').hidden = mode === 'replay'
+  el('board-dock').hidden = mode === 'replay'
   el('messages').replaceChildren()
   el('players').replaceChildren()
   el('clock').textContent = ''
@@ -501,6 +528,7 @@ function connect(connection: NonNullable<typeof roomConnection>) {
         chatNotice = event.line
         clearTimeout(chatNoticeTimer)
         chatNoticeTimer = window.setTimeout(() => { chatNotice = undefined; renderMessages() }, 3500)
+        pushDanmaku(event.line)
       }
       if (connection.joined && event.line.from === null) {
         if (event.line.text.includes('猜中了')) [523, 659, 784].forEach((note, index) => tone(note, index * .085))
@@ -547,7 +575,8 @@ function renderMessages() {
   const previousScroll = chat.scrollTop
   const visible = [...lines.values()].filter(line => !line.from || !blocked.has(line.from))
   const notice = chatNotice && (!chatNotice.from || !blocked.has(chatNotice.from)) ? chatNotice : undefined
-  el('chat-summary').textContent = notice ? (notice.from ? notice.name + ' · ' : '') + notice.text : state ? el('round-status').textContent || '聊天' : '聊天'
+  const subtitle = el('round-status').textContent || el('room-title').textContent || '画室已就绪'
+  el('chat-summary').textContent = subtitle
   button('chat-toggle').classList.toggle('has-notice', Boolean(notice))
   el('chat-unread').textContent = String(Math.min(99, unreadChat))
   el('chat-unread').hidden = !unreadChat
@@ -612,7 +641,7 @@ function updateState(next: RoomState) {
       next.phase === 'drawing' ? `第 ${next.round}/${next.rounds} 轮 · ${next.prompt ? '题目：' + next.prompt : '从聊天框猜答案'}` :
         next.phase === 'reveal' ? `答案：${next.prompt ?? ''}` : '对局结束'
   renderRoomPhase(next)
-  if (!chatNotice) el('chat-summary').textContent = el('round-status').textContent || '聊天'
+  el('chat-summary').textContent = el('round-status').textContent || next.room.title
 
   const players = el('players')
   players.replaceChildren()
@@ -1191,6 +1220,27 @@ async function updateWakeLock() {
   finally { requestingWakeLock = false }
 }
 
+let keepAliveAudio: HTMLAudioElement | undefined
+function updateKeepAliveAudio() {
+  const enabled = input('keep-alive-audio').checked && view === 'studio'
+  if (!enabled) {
+    keepAliveAudio?.pause()
+    return
+  }
+  if (!keepAliveAudio) {
+    keepAliveAudio = new Audio('data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA')
+    keepAliveAudio.loop = true
+    keepAliveAudio.volume = 0.01
+  }
+  void keepAliveAudio.play().catch(() => undefined)
+}
+
+input('keep-alive-audio').checked = readPreference('moew-keep-alive-audio') === 'on'
+input('keep-alive-audio').addEventListener('change', () => {
+  writePreference('moew-keep-alive-audio', input('keep-alive-audio').checked ? 'on' : 'off')
+  updateKeepAliveAudio()
+})
+
 el('wake-lock-setting').hidden = !navigator.wakeLock
 input('wake-lock').checked = readPreference('moew-wake-lock') === 'on'
 input('wake-lock').addEventListener('change', () => {
@@ -1235,6 +1285,12 @@ async function openPreferences() {
 
 bind('settings-link', openPreferences)
 bind('studio-preferences', openPreferences)
+bind('settings-login-btn', () => openAccount(user ? 'login' : 'guest'))
+bind('settings-logout-btn', async () => {
+  await api('auth/logout', 'POST')
+  updateUser(null)
+  feedback('已退出登录')
+})
 bind('settings-back', () => {
   show(settingsReturn === 'settings' ? 'lobby' : settingsReturn)
 })

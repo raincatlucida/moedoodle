@@ -9,7 +9,7 @@
   <title>喵朵朵 · 多人画室</title>
 </head>
 <body>
-  <button id="nav-toggle" class="nav-toggle" aria-label="展开导航" aria-expanded="false" aria-controls="site-header"><span class="nav-indicator" aria-hidden="true"></span><span>喵朵朵</span><span aria-hidden="true">⌄</span></button>
+  <button id="nav-toggle" class="nav-toggle" aria-label="展开导航" aria-expanded="false" aria-controls="site-header"><span class="nav-indicator" aria-hidden="true"></span><span>喵朵朵</span></button>
   <header id="site-header" class="site-header" inert>
     <a class="brand" href="/" id="home-link"><span class="brand-mark" aria-hidden="true"></span><span class="brand-name">喵朵朵</span></a>
     <nav aria-label="主导航">
@@ -33,7 +33,7 @@
       </div>
       <div class="lobby-stage">
         <div class="lobby-hero-card">
-          <p class="eyebrow">MOEWDOODLE STUDIO</p>
+          <p class="eyebrow">Raincat Studio</p>
           <h1>喵朵朵</h1>
           <p class="hero-subtitle">联机你画我猜 · 茶绘共画 · 单人抽题练习</p>
           <div class="hero-grid-actions">
@@ -85,9 +85,10 @@
       <div id="chat-island" class="chat-island" hidden>
         <button id="chat-toggle" class="chat-toggle" aria-controls="chat-panel" aria-expanded="false">
           <span class="island-dot" aria-hidden="true"></span>
-          <span id="chat-summary" aria-live="polite">聊天与弹幕</span>
+          <span id="chat-summary" aria-live="polite">画室已就绪</span>
           <span id="chat-unread" hidden></span>
         </button>
+        <ol id="island-danmaku" class="island-danmaku" aria-live="polite"></ol>
         <div id="chat-panel" class="panel" hidden>
           <div class="section-head"><h2 id="chat-panel-title">聊天与弹幕</h2><button id="chat-close" class="quiet">收起</button></div>
           <ol id="messages" class="chat" role="log" aria-live="polite"></ol>
@@ -100,7 +101,7 @@
       <div class="studio-heading">
         <div><p id="room-mode" class="eyebrow"></p><h1 id="room-title"></h1></div>
         <div class="actions">
-          <button id="studio-preferences" class="quiet" title="设置" aria-label="设置">⚙</button>
+          <button id="studio-preferences" class="quiet has-tip" data-tip="设置" aria-label="设置">⚙</button>
           <button id="room-settings" class="quiet" hidden>画室设置</button>
           <button id="invite" class="quiet">复制邀请</button>
           <button id="leave" class="quiet">回大厅</button>
@@ -134,12 +135,41 @@
               </div>
             </section>
           </div>
+          <div id="board-dock" class="board-dock" aria-label="画布控制">
+            <div class="dock-group">
+              <button id="zoom-out" class="quiet has-tip" data-tip="缩小画布" aria-label="缩小画板">−</button>
+              <button id="reset-view" class="quiet has-tip" data-tip="复原视图">100%</button>
+              <button id="zoom-in" class="quiet has-tip" data-tip="放大画布" aria-label="放大画板">＋</button>
+              <button id="hand-mode" class="quiet has-tip" data-tip="抓手平移" aria-pressed="false">抓手</button>
+            </div>
+            <div class="dock-group">
+              <select id="guides" aria-label="辅助线" title="辅助线">
+                <option value="none">无辅助线</option>
+                <option value="thirds">三分构图</option>
+                <option value="symmetry">中心对称</option>
+                <option value="perspective">一点透视</option>
+              </select>
+              <button id="clear" class="quiet">清空</button>
+            </div>
+            <div class="dock-group">
+              <button id="save-review" class="quiet" hidden>保存复盘</button>
+              <select id="export-background" aria-label="导出底色" title="导出底色">
+                <option value="white">白底</option>
+                <option value="dark">暗底</option>
+              </select>
+              <button id="export" class="quiet">导出 PNG</button>
+              <button id="import-board" class="quiet" hidden>导入笔迹</button>
+              <input id="board-file" type="file" accept=".json,application/json" hidden>
+              <button id="export-board" class="quiet" hidden>导出笔迹</button>
+            </div>
+          </div>
           <div id="replay-controls" class="tools" hidden>
             <button id="replay-play" class="quiet">暂停</button>
             <button id="replay-reset" class="quiet">从头播放</button>
             <label id="replay-round-field" hidden>题目<select id="replay-round"></select></label>
             <label>进度<input id="replay-progress" type="range" min="0" max="0" value="0"></label>
             <label>速度<select id="replay-speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+            <button id="replay-pdf" class="primary compact-btn">导出 PDF</button>
           </div>
         </div>
         <div class="studio-sidebar">
@@ -147,9 +177,9 @@
             <div class="section-head">
               <h2>画笔</h2>
               <div class="pen-quick-actions">
-                <button id="pick" class="icon-btn quiet" aria-label="吸管取色" aria-pressed="false" title="吸管 (I)"></button>
-                <button id="undo" class="icon-btn quiet" aria-label="撤销" title="撤销 (Ctrl/⌘+Z)"></button>
-                <button id="redo" class="icon-btn quiet" aria-label="重做" title="重做 (Shift+Ctrl/⌘+Z)"></button>
+                <button id="pick" class="icon-btn quiet has-tip" data-tip="吸管 (I)" aria-label="吸管取色" aria-pressed="false"></button>
+                <button id="undo" class="icon-btn quiet has-tip" data-tip="撤销 (Ctrl/⌘+Z)" aria-label="撤销"></button>
+                <button id="redo" class="icon-btn quiet has-tip" data-tip="重做 (Shift+Ctrl/⌘+Z)" aria-label="重做"></button>
                 <button id="solo-next" class="primary compact-btn" hidden>下一题</button>
               </div>
             </div>
@@ -157,7 +187,7 @@
               <div id="brush-icons" class="brush-icons" role="group" aria-label="笔刷"></div>
               <div class="palette-row">
                 <div id="quick-palette" class="quick-palette" role="group" aria-label="常用颜色"></div>
-                <label class="color-picker-wrap" title="自定义颜色">
+                <label class="color-picker-wrap has-tip" data-tip="自定义颜色">
                   <input id="pen-color" type="color" value="#152633" aria-label="自定义颜色">
                 </label>
               </div>
@@ -166,29 +196,6 @@
                 <input id="pen-width" type="range" min="1" max="80" value="7">
                 <output id="pen-width-value">7</output>
               </label>
-              <details class="tool-overflow">
-                <summary>画布与导出</summary>
-                <div class="tool-options">
-                  <div class="tool-grid-btns">
-                    <button id="clear" class="quiet">清空画布</button>
-                    <button id="export" class="quiet">导出 PNG</button>
-                    <button id="save-review" class="quiet" hidden>保存复盘</button>
-                    <button id="import-board" class="quiet" hidden>导入笔迹</button>
-                    <input id="board-file" type="file" accept=".json,application/json" hidden>
-                    <button id="export-board" class="quiet" hidden>导出笔迹</button>
-                  </div>
-                  <div class="tool-select-row">
-                    <label>底色<select id="export-background"><option value="white">白底</option><option value="dark">暗底</option></select></label>
-                    <label>辅助线<select id="guides"><option value="none">关闭</option><option value="thirds">三分构图</option><option value="symmetry">中心对称</option><option value="perspective">一点透视</option></select></label>
-                  </div>
-                  <div class="tool-zoom-row">
-                    <button id="zoom-out" class="quiet" aria-label="缩小画板" title="缩小">−</button>
-                    <button id="reset-view" class="quiet">复原</button>
-                    <button id="zoom-in" class="quiet" aria-label="放大画板" title="放大">＋</button>
-                    <button id="hand-mode" class="quiet" aria-pressed="false">抓手</button>
-                  </div>
-                </div>
-              </details>
             </div>
           </section>
           <aside id="room-sidebar">
@@ -249,10 +256,26 @@
               <span><strong>仅用触控笔落笔</strong><small>开启后手指触摸仅用于缩放与平移</small></span>
               <input id="pen-only" class="miuix-switch" type="checkbox">
             </label>
+            <label class="miuix-row">
+              <span><strong>后台防掉线</strong><small>循环播放静音空白音频，防止切后台或息屏断连</small></span>
+              <input id="keep-alive-audio" class="miuix-switch" type="checkbox">
+            </label>
             <label id="wake-lock-setting" class="miuix-row" hidden>
               <span><strong>作画时保持屏幕常亮</strong><small>防止长时间绘制自动息屏</small></span>
               <input id="wake-lock" class="miuix-switch" type="checkbox">
             </label>
+          </div>
+        </section>
+        <section class="miuix-group" aria-label="用户设置">
+          <h2 class="miuix-group-title">用户设置</h2>
+          <div class="miuix-card">
+            <div class="miuix-row miuix-static-row">
+              <span><strong>当前账号</strong><small id="settings-user-label">未登录（点击右侧登录或注册）</small></span>
+              <div class="miuix-inline-actions">
+                <button id="settings-login-btn" type="button" class="miuix-btn secondary">登录 / 切换</button>
+                <button id="settings-logout-btn" type="button" class="miuix-btn danger" hidden>退出登录</button>
+              </div>
+            </div>
           </div>
         </section>
         <section id="settings-security" class="miuix-group" aria-label="账号安全" hidden>

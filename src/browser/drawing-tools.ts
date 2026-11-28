@@ -121,8 +121,9 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
   for (const [kind, label] of Object.entries(brushes) as [Pen['brush'], string][]) {
     const control = document.createElement('button')
     control.type = 'button'
+    control.className = 'has-tip'
+    control.dataset.tip = label
     control.innerHTML = brushSvgs[kind]
-    control.title = label
     control.setAttribute('aria-label', label)
     control.addEventListener('click', () => selectBrush(kind))
     icons.append(control)
@@ -225,9 +226,10 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
     quickPalette.replaceChildren(...settings.palette.map(swatch => {
       const item = document.createElement('button')
       item.type = 'button'
+      item.className = 'has-tip'
+      item.dataset.tip = swatch
       item.value = swatch
       item.style.backgroundColor = swatch
-      item.title = swatch
       item.setAttribute('aria-label', '颜色 ' + swatch)
       item.addEventListener('click', () => {
         color.value = swatch
