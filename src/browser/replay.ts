@@ -163,7 +163,7 @@ export function createReplayController(host: ReplayHost) {
 
   async function openCloud(id: number) {
     const origin = host.getView()
-    const { review } = await api<{ review: Review & { marks: Mark[] } }>('reviews/' + id)
+    const { review } = await api<{ review: Review & { marks: Mark[] } }>('reviews/' + id + '?view=1')
     if (!['reviews', 'admin', 'lobby', 'gallery'].includes(origin) || origin !== host.getView()) return
     play({ title: review.title, answer: review.answer, marks: review.marks, createdAt: review.createdAt })
   }

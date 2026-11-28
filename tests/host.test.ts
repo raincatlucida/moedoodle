@@ -820,3 +820,72 @@ test('keeps gallery submission reason private to admin and publishes when featur
     body: { type: 'word-batch-remove', ids: [added.id] },
   })
 })
+
+test('persists user profile settings and supports gallery tags, likes, views, and sorting', async t => {
+  const token = 'setup-secret-token-for-testing-24chars'
+  const host = await startHost(':memory:', 'dist/site', { setupToken: token })
+  t.after(() => host.close())
+  const adminRes = await request(host.origin, '/api/auth/setup-admin', {
+    body: { name: '管理员', username: 'admin1', password: 'admin-password', token },
+  })
+  const adminCookie = sessionCookie(adminRes.response)
+  const userRes = await request(host.origin, '/api/auth/register', {
+    body: { name: '画师甲', username: 'artist_a', password: 'artist-password' },
+  })
+  const userCookie = sessionCookie(userRes.response)
+
+  // 更新用户 Profile
+  const updateProfile = await request<{ profile: { name: string; bio: string; avatarEmoji: string; avatarColor: string; favoriteBrush: string; showOnline: boolean } }>(
+    host.origin, '/api/profile',
+    {
+      cookie: userCookie,
+      body: { name: '喵画师', bio: '喜欢动漫与素描', avatarEmoji: '🎨', avatarColor: '#ec4899', favoriteBrush: 'calligraphy', showOnline: false },
+    },
+  )
+  assert.equal(updateProfile.response.status, 200)
+  assert.equal(updateProfile.data.profile.name, '喵画师')
+  assert.equal(updateProfile.data.profile.bio, '喜欢动漫与素描')
+  assert.equal(updateProfile.data.profile.favoriteBrush, 'calligraphy')
+  assert.equal(updateProfile.data.profile.showOnline, false)
+
+  // 投稿两幅带不同标签的作品并设为精选
+  const marks = [{ id: randomUUID(), pen: { brush: 'round', color: '#152633', width: 6 }, points: [[0.1, 0.2, 0.5]], complete: true }]
+  const sub1 = await request<{ review: Review }>(host.origin, '/api/reviews/submit', {
+    cookie: userCookie,
+    body: { title: '动漫少女', reason: '练习', answer: '少女', marks, tags: ['动漫', '素描'] },
+  })
+  const sub2 = await request<{ review: Review }>(host.origin, '/api/reviews/submit', {
+    cookie: userCookie,
+    body: { title: '大西瓜', reason: '水果', answer: '西瓜', marks, tags: ['水果'] },
+  })
+  const id1 = sub1.data.review.id
+  const id2 = sub2.data.review.id
+
+  await request(host.origin, '/api/admin/action', {
+    cookie: adminCookie,
+    body: { type: 'review-batch-feature', ids: [id1, id2], enabled: true },
+  })
+
+  // 点赞 id2 与增加 id1 浏览量
+  const likeRes = await request<{ likes: number; liked: boolean }>(host.origin, `/api/reviews/${id2}/like`, { cookie: userCookie, body: {} })
+  assert.equal(likeRes.response.status, 200)
+  assert.equal(likeRes.data.likes, 1)
+  assert.equal(likeRes.data.liked, true)
+
+  await request(host.origin, `/api/reviews/${id1}?view=1`)
+  await request(host.origin, `/api/reviews/${id1}?view=1`)
+
+  // 按点赞最多排序
+  const byLikes = await request<{ reviews: Review[] }>(host.origin, '/api/reviews?featured=1&sort=likes')
+  assert.equal(byLikes.data.reviews[0].id, id2)
+
+  // 按浏览最多排序
+  const byViews = await request<{ reviews: Review[] }>(host.origin, '/api/reviews?featured=1&sort=views')
+  assert.equal(byViews.data.reviews[0].id, id1)
+  assert.equal(byViews.data.reviews[0].views, 2)
+
+  // 按标签筛选
+  const byTag = await request<{ reviews: Review[] }>(host.origin, `/api/reviews?featured=1&tag=${encodeURIComponent('动漫')}`)
+  assert.equal(byTag.data.reviews.length, 1)
+  assert.equal(byTag.data.reviews[0].id, id1)
+})

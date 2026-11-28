@@ -21,6 +21,7 @@
         <button id="admin-link" class="quiet" hidden>管理后台</button>
       </div>
       <div class="nav-settings">
+        <button id="profile-link" class="quiet" hidden>个人主页</button>
         <button id="settings-link" class="quiet">设置</button>
         <button id="user-link" class="quiet">登录</button>
       </div>
@@ -227,8 +228,56 @@
       <div class="miuix-header">
         <button id="gallery-back" class="miuix-back" type="button">‹ 返回</button>
         <h1>精选画廊</h1>
+        <label class="gallery-sort-wrap">
+          <span>排序</span>
+          <select id="gallery-sort">
+            <option value="latest">最新发布</option>
+            <option value="likes">点赞最多</option>
+            <option value="views">浏览最多</option>
+          </select>
+        </label>
       </div>
+      <div id="gallery-tags" class="gallery-tags" role="group" aria-label="画廊标签筛选"></div>
       <div id="gallery-list" class="gallery-grid"></div>
+    </section>
+
+    <section id="profile" class="page miuix-page" hidden>
+      <div class="miuix-header">
+        <button id="profile-back" class="miuix-back" type="button">‹ 返回</button>
+        <h1>个人主页</h1>
+      </div>
+      <div class="profile-layout">
+        <div class="miuix-card profile-hero-card">
+          <div id="profile-avatar" class="profile-avatar">🐱</div>
+          <div class="profile-hero-info">
+            <h2 id="profile-display-name">未登录</h2>
+            <p id="profile-bio-preview" class="muted">暂无个人简介</p>
+            <div class="profile-stats">
+              <span>积分 <strong id="profile-score">0</strong></span>
+              <span>小红花 <strong id="profile-flowers">0</strong></span>
+              <span>对局 <strong id="profile-games">0</strong></span>
+              <span>精选 <strong id="profile-featured">0</strong></span>
+            </div>
+          </div>
+        </div>
+        <form id="profile-form" class="miuix-card stack profile-form">
+          <h3>个人资料与偏好设置</h3>
+          <label>昵称<input id="profile-name" maxlength="20" required></label>
+          <div class="row">
+            <label>头像表情<input id="profile-emoji" maxlength="8" value="🐱"></label>
+            <label>头像主题色<input id="profile-color" type="color" value="#3b82f6"></label>
+          </div>
+          <label>个人简介<textarea id="profile-bio" maxlength="200" rows="3" placeholder="介绍一下你的画风或喜好…"></textarea></label>
+          <div class="row">
+            <label>常用笔刷
+              <select id="profile-brush"></select>
+            </label>
+            <label>个人主页 / 社交链接<input id="profile-website" maxlength="200" placeholder="https://..."></label>
+          </div>
+          <label class="checkbox-row"><input id="profile-online" type="checkbox" checked> 在大厅与画室中显示在线状态</label>
+          <button type="submit" class="primary">保存个人设置</button>
+        </form>
+      </div>
     </section>
 
     <section id="reviews" class="page" hidden>

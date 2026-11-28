@@ -104,6 +104,22 @@ export class Store {
           owner TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
           name TEXT NOT NULL, config TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS account_profiles (
+          account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+          bio TEXT NOT NULL DEFAULT '',
+          avatarEmoji TEXT NOT NULL DEFAULT '🐱',
+          avatarColor TEXT NOT NULL DEFAULT '#3b82f6',
+          favoriteBrush TEXT NOT NULL DEFAULT 'round',
+          website TEXT NOT NULL DEFAULT '',
+          showOnline INTEGER NOT NULL DEFAULT 1,
+          updatedAt INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS review_likes (
+          review INTEGER NOT NULL REFERENCES web_reviews(id) ON DELETE CASCADE,
+          user TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+          createdAt INTEGER NOT NULL,
+          PRIMARY KEY (review, user)
+        );
         CREATE INDEX IF NOT EXISTS room_presets_owner ON room_presets(owner);
         CREATE TABLE IF NOT EXISTS admin_audit (
           id INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT, createdAt INTEGER NOT NULL
@@ -305,6 +321,15 @@ export class Store {
       if (!reviewColumns.some(column => column.name === 'submitted')) {
         this.db.exec('ALTER TABLE web_reviews ADD COLUMN submitted INTEGER NOT NULL DEFAULT 0')
       }
+      if (!reviewColumns.some(column => column.name === 'likes')) {
+        this.db.exec('ALTER TABLE web_reviews ADD COLUMN likes INTEGER NOT NULL DEFAULT 0')
+      }
+      if (!reviewColumns.some(column => column.name === 'views')) {
+        this.db.exec('ALTER TABLE web_reviews ADD COLUMN views INTEGER NOT NULL DEFAULT 0')
+      }
+      if (!reviewColumns.some(column => column.name === 'tags')) {
+        this.db.exec("ALTER TABLE web_reviews ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'")
+      }
       const logColumns = this.db.prepare('PRAGMA table_info(match_logs)').all()
       if (!logColumns.some(column => column.name === 'winner')) {
         this.db.exec('ALTER TABLE match_logs ADD COLUMN winner TEXT')
@@ -375,22 +400,23 @@ export class Store {
   }
 
   saveReview(title: string, answer: string | null, marks: Mark[], users: Iterable<string>,
-    { mode = 'multiplayer', author = null, roomCode = null, submissionReason = null, submitted = 0 }:
-      { mode?: ReviewMode; author?: string | null; roomCode?: string | null; submissionReason?: string | null; submitted?: number } = {},
+    { mode = 'multiplayer', author = null, roomCode = null, submissionReason = null, submitted = 0, tags = [] }:
+      { mode?: ReviewMode; author?: string | null; roomCode?: string | null; submissionReason?: string | null; submitted?: number; tags?: string[] } = {},
   ) {
     if (!marks.length) return
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const createdAt = Date.now()
+      const cleanTags = JSON.stringify(tags)
       const result = this.db.prepare(
-        'INSERT INTO web_reviews(title, answer, marks, createdAt, mode, author, roomCode, submissionReason, submitted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      ).run(title, answer, JSON.stringify(marks), createdAt, mode, author, roomCode, submissionReason, submitted)
+        'INSERT INTO web_reviews(title, answer, marks, createdAt, mode, author, roomCode, submissionReason, submitted, tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(title, answer, JSON.stringify(marks), createdAt, mode, author, roomCode, submissionReason, submitted, cleanTags)
       const addAccess = this.db.prepare('INSERT INTO review_access VALUES (?, ?)')
       for (const user of new Set(users)) addAccess.run(result.lastInsertRowid, user)
       const settings = this.serviceSettings()
       this.trimReviews(mode, mode === 'solo' ? settings.maxSoloCloudReviews : settings.maxCloudReviews)
       this.db.exec('COMMIT')
-      return { id: Number(result.lastInsertRowid), title, answer, createdAt, featured: 0, mode, author }
+      return { id: Number(result.lastInsertRowid), title, answer, createdAt, featured: 0, mode, author, likes: 0, views: 0, tags }
     } catch (error) {
       this.db.exec('ROLLBACK')
       throw error
@@ -405,14 +431,124 @@ export class Store {
     `).run(mode, limit)
   }
 
-  reviews(user: string | undefined, before: number, featured: boolean) {
-    return this.db.prepare(`
-      SELECT id, title, answer, createdAt, featured, mode, author FROM web_reviews
+  reviews(user: string | undefined, before: number, featured: boolean,
+    options: { sort?: 'latest' | 'likes' | 'views'; tag?: string; viewerId?: string } = {},
+  ) {
+    const orderBy = options.sort === 'likes'
+      ? 'likes DESC, id DESC'
+      : options.sort === 'views'
+        ? 'views DESC, id DESC'
+        : 'id DESC'
+    const tagFilter = options.tag && options.tag !== '全部' ? options.tag : null
+    const rows = this.db.prepare(`
+      SELECT id, title, answer, createdAt, featured, mode, author, likes, views, tags,
+        EXISTS (SELECT 1 FROM review_likes WHERE review = web_reviews.id AND user = ?) AS liked
+      FROM web_reviews
       WHERE id < ? AND (featured = 1 OR (? = 0 AND EXISTS (
         SELECT 1 FROM review_access WHERE review = web_reviews.id AND user = ?
       )))
-      ORDER BY id DESC LIMIT 12
-    `).all(before, Number(featured), user ?? '') as unknown as Review[]
+      ORDER BY ${orderBy} LIMIT 60
+    `).all(options.viewerId ?? '', before, Number(featured), user ?? '') as unknown as (Omit<Review, 'tags' | 'liked'> & { tags: string; liked: number })[]
+    const mapped = rows.map(row => {
+      let parsedTags: string[] = []
+      try { parsedTags = JSON.parse(row.tags || '[]') as string[] } catch { parsedTags = [] }
+      return { ...row, tags: parsedTags, liked: Boolean(row.liked) }
+    })
+    return (tagFilter ? mapped.filter(r => r.tags.includes(tagFilter)) : mapped).slice(0, 24)
+  }
+
+  incrementReviewViews(id: number) {
+    this.db.prepare('UPDATE web_reviews SET views = views + 1 WHERE id = ?').run(id)
+  }
+
+  toggleReviewLike(reviewId: number, accountId: string) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const exists = this.db.prepare('SELECT 1 FROM review_likes WHERE review = ? AND user = ?').get(reviewId, accountId)
+      if (exists) {
+        this.db.prepare('DELETE FROM review_likes WHERE review = ? AND user = ?').run(reviewId, accountId)
+        this.db.prepare('UPDATE web_reviews SET likes = max(0, likes - 1) WHERE id = ?').run(reviewId)
+      } else {
+        this.db.prepare('INSERT INTO review_likes(review, user, createdAt) VALUES (?, ?, ?)').run(reviewId, accountId, Date.now())
+        this.db.prepare('UPDATE web_reviews SET likes = likes + 1 WHERE id = ?').run(reviewId)
+      }
+      const row = this.db.prepare('SELECT likes FROM web_reviews WHERE id = ?').get(reviewId) as { likes?: number } | undefined
+      this.db.exec('COMMIT')
+      return { likes: Number(row?.likes ?? 0), liked: !exists }
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  getProfile(accountId: string) {
+    const row = this.db.prepare(`
+      SELECT accounts.id, accounts.name, accounts.role, accounts.gamesPlayed,
+        coalesce(rankings.score, 0) AS score, coalesce(rankings.flowers, 0) AS flowers,
+        coalesce(account_profiles.bio, '') AS bio,
+        coalesce(account_profiles.avatarEmoji, '🐱') AS avatarEmoji,
+        coalesce(account_profiles.avatarColor, '#3b82f6') AS avatarColor,
+        coalesce(account_profiles.favoriteBrush, 'round') AS favoriteBrush,
+        coalesce(account_profiles.website, '') AS website,
+        coalesce(account_profiles.showOnline, 1) AS showOnline,
+        (SELECT count(*) FROM web_reviews WHERE featured = 1 AND author = accounts.name) AS featuredCount
+      FROM accounts
+      LEFT JOIN rankings ON accounts.id = rankings.account
+      LEFT JOIN account_profiles ON accounts.id = account_profiles.account
+      WHERE accounts.id = ?
+    `).get(accountId) as Record<string, unknown> | undefined
+    if (!row) return null
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      role: String(row.role) as 'guest' | 'member' | 'admin',
+      bio: String(row.bio ?? ''),
+      avatarEmoji: String(row.avatarEmoji ?? '🐱'),
+      avatarColor: String(row.avatarColor ?? '#3b82f6'),
+      favoriteBrush: String(row.favoriteBrush ?? 'round'),
+      website: String(row.website ?? ''),
+      showOnline: Boolean(row.showOnline),
+      score: Number(row.score ?? 0),
+      flowers: Number(row.flowers ?? 0),
+      gamesPlayed: Number(row.gamesPlayed ?? 0),
+      featuredCount: Number(row.featuredCount ?? 0),
+    }
+  }
+
+  updateProfile(accountId: string, patch: {
+    name?: string; bio?: string; avatarEmoji?: string; avatarColor?: string;
+    favoriteBrush?: string; website?: string; showOnline?: boolean;
+  }) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      if (patch.name) {
+        this.db.prepare('UPDATE accounts SET name = ? WHERE id = ?').run(patch.name, accountId)
+      }
+      const existing = this.getProfile(accountId)
+      if (!existing) { this.db.exec('ROLLBACK'); return null }
+      this.db.prepare(`
+        INSERT INTO account_profiles(account, bio, avatarEmoji, avatarColor, favoriteBrush, website, showOnline, updatedAt)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account) DO UPDATE SET
+          bio = excluded.bio, avatarEmoji = excluded.avatarEmoji, avatarColor = excluded.avatarColor,
+          favoriteBrush = excluded.favoriteBrush, website = excluded.website,
+          showOnline = excluded.showOnline, updatedAt = excluded.updatedAt
+      `).run(
+        accountId,
+        patch.bio ?? existing.bio,
+        patch.avatarEmoji ?? existing.avatarEmoji,
+        patch.avatarColor ?? existing.avatarColor,
+        patch.favoriteBrush ?? existing.favoriteBrush,
+        patch.website ?? existing.website,
+        Number(patch.showOnline ?? existing.showOnline),
+        Date.now(),
+      )
+      this.db.exec('COMMIT')
+      return this.getProfile(accountId)
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
   }
 
   reviewCount(user: string | undefined, featured: boolean) {

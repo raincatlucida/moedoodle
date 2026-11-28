@@ -986,3 +986,19 @@ dialog [data-close] { min-height: 34px; padding-inline: 12px; }
 .more-brushes[open] > summary {
   color: var(--ink);
 }
+
+.gallery-sort-wrap { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; font-size: 13px; color: var(--muted); }
+.gallery-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+.gallery-card-tags { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
+.tag-chip { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--surface-2, rgba(128,128,128,0.14)); color: var(--ink); }
+.is-liked { color: #ef4444 !important; border-color: rgba(239, 68, 68, 0.4) !important; }
+.submit-tags { display: grid; gap: 6px; margin: 4px 0; }
+.submit-tag-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.tag-check { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; cursor: pointer; }
+.profile-layout { display: grid; gap: 16px; max-width: 720px; }
+.profile-hero-card { display: flex; align-items: center; gap: 16px; padding: 18px; }
+.profile-avatar { width: 64px; height: 64px; border-radius: 50%; display: grid; place-items: center; font-size: 32px; flex-shrink: 0; color: #fff; }
+.profile-stats { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 8px; font-size: 13px; color: var(--muted); }
+.profile-stats strong { color: var(--ink); font-size: 15px; margin-left: 4px; }
+.profile-form { padding: 18px; }
+.checkbox-row { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }

@@ -64,3 +64,14 @@ export const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('chat'), text: z.string().trim().min(1).max(240) }),
   z.object({ type: z.literal('vote'), action: z.enum(['skip', 'restart', 'kick']), target: z.string().max(36).optional() }),
 ])
+
+export const galleryTagSchema = z.enum(['动漫', '水果', '素描', '游戏', '风景', '萌宠', '日常', '其他'])
+export const profileUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(20).optional(),
+  bio: z.string().trim().max(200).optional(),
+  avatarEmoji: z.string().trim().min(1).max(8).optional(),
+  avatarColor: z.string().regex(/^#[0-9a-f]{6}$/i).optional(),
+  favoriteBrush: z.string().trim().min(1).max(20).optional(),
+  website: z.string().trim().max(200).optional(),
+  showOnline: z.boolean().optional(),
+})

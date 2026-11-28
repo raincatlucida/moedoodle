@@ -10,10 +10,10 @@ import { setupDrawingTools } from './drawing-tools.js'
 import type { LocalReview } from './local-boards.js'
 import { exportReviewPdf } from './pdf-export.js'
 import { createReplayController, type ExerciseRecord } from './replay.js'
-import { modeLabels, type ChatLine, type Command, type Mark, type Review, type RoomConfig, type RoomEditableConfig, type RoomEvent, type RoomPreset, type RoomState, type RoomSummary, type User } from '../shared/protocol.js'
+import { brushes, galleryTags, modeLabels, type ChatLine, type Command, type Mark, type Review, type RoomConfig, type RoomEditableConfig, type RoomEvent, type RoomPreset, type RoomState, type RoomSummary, type User, type UserProfile } from '../shared/protocol.js'
 
 const canvas = el<HTMLCanvasElement>('drawing')
-const mainViews = ['lobby', 'studio', 'gallery', 'reviews', 'leaderboard', 'admin', 'settings'] as const
+const mainViews = ['lobby', 'studio', 'gallery', 'profile', 'reviews', 'leaderboard', 'admin', 'settings'] as const
 const lastRoomKey = 'moew-active-room'
 
 let user: User | null = null
@@ -83,6 +83,7 @@ const admin = setupAdmin({
 })
 
 function updateAdminVisibility() {
+  button('profile-link').hidden = !user
   button('admin-link').hidden = !(user?.role === 'admin' || setupAvailable)
 }
 
@@ -794,14 +795,61 @@ bind('logout', async () => {
 })
 bind('lobby-link', lobby)
 el('home-link').addEventListener('click', event => { event.preventDefault(); lobby() })
+let gallerySort: 'latest' | 'likes' | 'views' = 'latest'
+let galleryTag = '全部'
+
+function downloadReviewPng(review: Review & { marks: Mark[] }) {
+  const off = document.createElement('canvas')
+  off.width = 800
+  off.height = 600
+  const octx = off.getContext('2d', { willReadFrequently: true })
+  if (!octx) return
+  octx.fillStyle = '#ffffff'
+  octx.fillRect(0, 0, off.width, off.height)
+  for (const mark of review.marks) {
+    if (!mark.points.length) continue
+    if (mark.pen.brush === 'fill' && mark.complete) {
+      const x = Math.min(off.width - 1, Math.floor(mark.points[0][0] * off.width))
+      const y = Math.min(off.height - 1, Math.floor(mark.points[0][1] * off.height))
+      const img = octx.getImageData(0, 0, off.width, off.height)
+      if (toleranceFloodFill(img.data, off.width, off.height, x, y, mark.pen.color, mark.pen.opacity ?? 1)) {
+        octx.putImageData(img, 0, 0)
+      }
+      continue
+    }
+    drawStroke(octx, mark, 800)
+  }
+  const link = document.createElement('a')
+  link.download = `${review.title || 'moewdoodle'}.png`
+  link.href = off.toDataURL('image/png')
+  link.click()
+}
+
 async function showGallery() {
   show('gallery')
   setInvite()
+  const tagsEl = el('gallery-tags')
+  tagsEl.replaceChildren(...['全部', ...galleryTags].map(tag => {
+    const btn = makeButton(tag, () => {
+      galleryTag = tag
+      void showGallery().catch(showError)
+    })
+    btn.className = tag === galleryTag ? 'primary compact-btn' : 'quiet compact-btn'
+    btn.setAttribute('aria-pressed', String(tag === galleryTag))
+    return btn
+  }))
+  const sortEl = select('gallery-sort')
+  sortEl.value = gallerySort
+  sortEl.onchange = () => {
+    gallerySort = sortEl.value as 'latest' | 'likes' | 'views'
+    void showGallery().catch(showError)
+  }
   const list = el('gallery-list')
   list.textContent = '正在加载精选画作…'
-  const { reviews } = await api<{ reviews: Review[] }>('reviews?featured=1')
+  const query = `reviews?featured=1&sort=${encodeURIComponent(gallerySort)}&tag=${encodeURIComponent(galleryTag)}`
+  const { reviews } = await api<{ reviews: Review[] }>(query)
   if (!reviews.length) {
-    list.textContent = '暂无精选画作'
+    list.textContent = galleryTag === '全部' ? '暂无精选画作' : `「${galleryTag}」标签下暂无精选画作`
     return
   }
   list.replaceChildren(...reviews.map(item => {
@@ -815,18 +863,39 @@ async function showGallery() {
     const title = document.createElement('h3')
     title.textContent = item.title
     const meta = document.createElement('small')
-    meta.textContent = `${item.author ?? '画师'} · ${new Date(item.createdAt).toLocaleDateString('zh-CN')}`
+    meta.textContent = `${item.author ?? '画师'} · ${new Date(item.createdAt).toLocaleDateString('zh-CN')} · 👁 ${item.views ?? 0}`
+    const tagRow = document.createElement('div')
+    tagRow.className = 'gallery-card-tags'
+    for (const t of item.tags ?? []) {
+      const chip = document.createElement('span')
+      chip.className = 'tag-chip'
+      chip.textContent = t
+      tagRow.append(chip)
+    }
+    const likeBtn = makeButton(`${item.liked ? '♥' : '♡'} ${item.likes ?? 0}`, () => {
+      void api<{ likes: number; liked: boolean }>(`reviews/${item.id}/like`, 'POST', {}).then(res => {
+        likeBtn.textContent = `${res.liked ? '♥' : '♡'} ${res.likes}`
+        likeBtn.classList.toggle('is-liked', res.liked)
+      }).catch(showError)
+    })
+    likeBtn.className = item.liked ? 'quiet compact-btn is-liked' : 'quiet compact-btn'
     const actions = document.createElement('div')
     actions.className = 'actions'
     actions.append(
+      likeBtn,
       makeButton('播放', () => { void replay.openCloud(item.id).catch(showError) }),
+      makeButton('下载 PNG', () => {
+        void api<{ review: Review & { marks: Mark[] } }>('reviews/' + item.id).then(({ review }) => {
+          downloadReviewPng(review)
+        }).catch(showError)
+      }),
       makeButton('PDF', () => {
         void api<{ review: Review & { marks: Mark[] } }>('reviews/' + item.id).then(({ review }) => {
           exportReviewPdf({ title: review.title, answer: review.answer, marks: review.marks, createdAt: review.createdAt })
         }).catch(showError)
       }),
     )
-    card.append(thumb, title, meta, actions)
+    card.append(thumb, title, meta, ...(item.tags?.length ? [tagRow] : []), actions)
     void api<{ review: Review & { marks: Mark[] } }>('reviews/' + item.id).then(({ review }) => {
       const tctx = thumb.getContext('2d', { willReadFrequently: true })
       if (!tctx) return
@@ -849,8 +918,60 @@ async function showGallery() {
     return card
   }))
 }
+
+async function showProfile() {
+  if (!user) { dialog('auth-dialog').showModal(); return }
+  show('profile')
+  setInvite()
+  const brushSelect = select('profile-brush')
+  if (!brushSelect.options.length) {
+    for (const [k, label] of Object.entries(brushes)) {
+      const opt = document.createElement('option')
+      opt.value = k
+      opt.textContent = label
+      brushSelect.append(opt)
+    }
+  }
+  const { profile } = await api<{ profile: UserProfile }>('profile')
+  el('profile-avatar').textContent = profile.avatarEmoji
+  el('profile-avatar').style.background = profile.avatarColor
+  el('profile-display-name').textContent = profile.name
+  el('profile-bio-preview').textContent = profile.bio || '暂无个人简介'
+  el('profile-score').textContent = String(profile.score)
+  el('profile-flowers').textContent = String(profile.flowers)
+  el('profile-games').textContent = String(profile.gamesPlayed)
+  el('profile-featured').textContent = String(profile.featuredCount)
+  input('profile-name').value = profile.name
+  input('profile-emoji').value = profile.avatarEmoji
+  input('profile-color').value = profile.avatarColor
+  ;(el<HTMLTextAreaElement>('profile-bio')).value = profile.bio
+  brushSelect.value = profile.favoriteBrush
+  input('profile-website').value = profile.website
+  input('profile-online').checked = profile.showOnline
+}
 bind('gallery-link', showGallery)
 bind('home-gallery', showGallery)
+bind('profile-link', showProfile)
+bind('profile-back', () => show('lobby'))
+el('profile-form').addEventListener('submit', event => {
+  event.preventDefault()
+  void api<{ profile: UserProfile }>('profile', 'POST', {
+    name: input('profile-name').value.trim(),
+    avatarEmoji: input('profile-emoji').value.trim() || '🐱',
+    avatarColor: input('profile-color').value,
+    bio: (el<HTMLTextAreaElement>('profile-bio')).value.trim(),
+    favoriteBrush: select('profile-brush').value,
+    website: input('profile-website').value.trim(),
+    showOnline: input('profile-online').checked,
+  }).then(({ profile }) => {
+    if (user) { user.name = profile.name; el('auth-button').textContent = profile.name }
+    el('profile-avatar').textContent = profile.avatarEmoji
+    el('profile-avatar').style.background = profile.avatarColor
+    el('profile-display-name').textContent = profile.name
+    el('profile-bio-preview').textContent = profile.bio || '暂无个人简介'
+    feedback('个人设置已保存')
+  }).catch(showError)
+})
 bind('gallery-back', lobby)
 async function showHistory() { show('reviews'); setInvite(); await replay.loadReviews(true) }
 bind('review-link', showHistory)
@@ -1122,6 +1243,13 @@ function openSubmitDialog(payload: { answer: string | null; marks: Mark[]; title
     const f = form('submit-form')
     f.reset()
     ;(f.elements.namedItem('title') as HTMLInputElement).value = payload.title ?? ''
+    if (!document.getElementById('submit-tags')) {
+      const wrap = document.createElement('div')
+      wrap.id = 'submit-tags'
+      wrap.className = 'submit-tags'
+      wrap.innerHTML = `<span class="muted">作品标签（可选，最多 5 个）</span><div class="submit-tag-list">${galleryTags.map(t => `<label class="tag-check"><input type="checkbox" name="tags" value="${t}"><span>${t}</span></label>`).join('')}</div>`
+      f.insertBefore(wrap, f.querySelector('button[type="submit"]'))
+    }
     dialog('submit-dialog').showModal()
   })
 }
@@ -1141,6 +1269,7 @@ submit('submit-form', async fields => {
     reason: fields.get('reason'),
     answer: pendingSubmission.answer,
     marks: pendingSubmission.marks,
+    tags: fields.getAll('tags').map(String),
   })
   pendingSubmission = undefined
   dialog('submit-dialog').close()

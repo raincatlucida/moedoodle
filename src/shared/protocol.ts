@@ -45,5 +45,17 @@ export type RoomEvent =
   | { type: 'board'; marks: Mark[] }
   | { type: 'error'; message: string }
   | { type: 'closed'; message: string }
+export const galleryTags = ['动漫', '水果', '素描', '游戏', '风景', '萌宠', '日常', '其他'] as const
+export type GalleryTag = (typeof galleryTags)[number]
 export type ReviewMode = 'solo' | 'multiplayer'
-export interface Review { id: number; title: string; answer: string | null; createdAt: number; featured: number; mode?: ReviewMode; author?: string | null }
+export interface Review {
+  id: number; title: string; answer: string | null; createdAt: number; featured: number;
+  mode?: ReviewMode; author?: string | null;
+  likes?: number; views?: number; tags?: string[]; liked?: boolean;
+}
+export interface UserProfile {
+  id: string; name: string; role: Role;
+  bio: string; avatarEmoji: string; avatarColor: string;
+  favoriteBrush: string; website: string; showOnline: boolean;
+  score: number; flowers: number; gamesPlayed: number; featuredCount: number;
+}

@@ -5,7 +5,7 @@ import { resolve } from 'node:path'
 import { WebSocket, WebSocketServer } from 'ws'
 import { z } from 'zod'
 import type { User } from '../shared/protocol.js'
-import { commandSchema, completedMarks, editRoomConfig, normalizeWord, presetInput, roomId, roomOptions, validatePrivateWords, wordEntry } from '../shared/validation.js'
+import { commandSchema, completedMarks, editRoomConfig, galleryTagSchema, normalizeWord, presetInput, profileUpdateSchema, roomId, roomOptions, validatePrivateWords, wordEntry } from '../shared/validation.js'
 import { Rooms, send, type Room } from './rooms.js'
 import { Store } from './store.js'
 
@@ -386,7 +386,12 @@ export function createHost(options: HostOptions) {
     const before = numericId.default(Number.MAX_SAFE_INTEGER).parse(request.query.before)
     const account = user(request)?.id
     const featured = request.query.featured === '1'
-    response.json({ reviews: store.reviews(account, before, featured), total: store.reviewCount(account, featured) })
+    const sort = z.enum(['latest', 'likes', 'views']).default('latest').parse(request.query.sort)
+    const tag = typeof request.query.tag === 'string' ? request.query.tag : undefined
+    response.json({
+      reviews: store.reviews(account, before, featured, { sort, tag, viewerId: account }),
+      total: store.reviewCount(account, featured),
+    })
   })
   app.post('/api/reviews', (request, response) => {
     const account = user(request)
@@ -404,21 +409,51 @@ export function createHost(options: HostOptions) {
   app.post('/api/reviews/submit', (request, response) => {
     const account = user(request)
     if (!account) { response.status(401).json({ error: '请先登录再投稿' }); return }
-    const { title, reason, answer, marks } = z.object({
+    const { title, reason, answer, marks, tags } = z.object({
       title: z.string().trim().min(1).max(40),
       reason: z.string().trim().min(1).max(200),
       answer: z.string().trim().min(1).max(30).nullable().default(null),
       marks: completedMarks.refine(items => new Set(items.map(item => item.id)).size === items.length),
+      tags: z.array(galleryTagSchema).max(5).default([]),
     }).parse(request.body)
     const review = store.saveReview(title, answer, marks.map(mark => ({ ...mark, owner: account.id })), [account.id], {
-      mode: 'solo', author: account.name, submissionReason: reason, submitted: 1,
+      mode: 'solo', author: account.name, submissionReason: reason, submitted: 1, tags: [...new Set(tags)],
     })
     response.status(201).json({ review })
   })
   app.get('/api/reviews/:id', (request, response) => {
-    const review = store.review(numericId.parse(request.params.id), user(request))
+    const id = numericId.parse(request.params.id)
+    const review = store.review(id, user(request))
     if (!review) { response.status(404).json({ error: '复盘不存在' }); return }
+    if (request.query.view === '1') store.incrementReviewViews(id)
     response.json({ review })
+  })
+  app.post('/api/reviews/:id/like', (request, response) => {
+    const account = user(request)
+    if (!account) { response.status(401).json({ error: '请先登录后再点赞' }); return }
+    const id = numericId.parse(request.params.id)
+    if (!store.review(id, account)) { response.status(404).json({ error: '画作不存在' }); return }
+    response.json(store.toggleReviewLike(id, account.id))
+  })
+  app.get('/api/profile', (request, response) => {
+    const account = user(request)
+    if (!account) { response.status(401).json({ error: '请先登录' }); return }
+    const profile = store.getProfile(account.id)
+    if (!profile) { response.status(404).json({ error: '用户不存在' }); return }
+    response.json({ profile })
+  })
+  app.get('/api/profile/:id', (request, response) => {
+    const profile = store.getProfile(z.uuid().parse(request.params.id))
+    if (!profile) { response.status(404).json({ error: '用户不存在' }); return }
+    response.json({ profile })
+  })
+  app.post('/api/profile', (request, response) => {
+    const account = user(request)
+    if (!account) { response.status(401).json({ error: '请先登录' }); return }
+    const patch = profileUpdateSchema.parse(request.body)
+    const profile = store.updateProfile(account.id, patch)
+    if (!profile) { response.status(404).json({ error: '用户不存在' }); return }
+    response.json({ profile })
   })
 
   app.use('/api/admin', (request, response, next) => {
