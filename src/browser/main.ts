@@ -997,7 +997,7 @@ async function showProfile() {
 bind('gallery-link', showGallery)
 bind('home-gallery', showGallery)
 bind('profile-link', showProfile)
-bind('profile-back', () => show('lobby'))
+bind('profile-back', () => { show('lobby'); void loadHome().catch(() => undefined) })
 el('profile-form').addEventListener('submit', event => {
   event.preventDefault()
   void api<{ profile: UserProfile }>('profile', 'POST', {
@@ -1009,7 +1009,7 @@ el('profile-form').addEventListener('submit', event => {
     website: input('profile-website').value.trim(),
     showOnline: input('profile-online').checked,
   }).then(({ profile }) => {
-    if (user) { user.name = profile.name; el('auth-button').textContent = profile.name }
+    if (user) { user.name = profile.name; el('account-title').textContent = `当前身份 · ${profile.name}` }
     el('profile-avatar').textContent = profile.avatarEmoji
     el('profile-avatar').style.background = profile.avatarColor
     el('profile-display-name').textContent = profile.name
