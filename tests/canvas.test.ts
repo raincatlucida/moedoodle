@@ -43,3 +43,15 @@ test('toleranceFloodFill fills anti-aliased fringe without leaking across dark b
   const rightOff = (2 * width + 3) * 4
   assert.deepEqual([data[rightOff], data[rightOff + 1], data[rightOff + 2]], [255, 255, 255])
 })
+
+import { brushes } from '../src/shared/protocol.js'
+import { penSchema } from '../src/shared/validation.js'
+import { brushWidths } from '../src/browser/brushes.js'
+
+test('all brushes are registered in protocol, validation schema, and brushWidths', () => {
+  for (const name of Object.keys(brushes)) {
+    assert.equal(typeof brushWidths[name as keyof typeof brushes], 'number')
+    const parsed = penSchema.safeParse({ brush: name, color: '#152633', width: 8 })
+    assert.equal(parsed.success, true, `penSchema should accept brush "${name}"`)
+  }
+})

@@ -29,6 +29,9 @@ const brushDefaults: Record<Pen['brush'], BrushOptions> = {
   spray: { width: 7, opacity: 0.85, pressure: true },
   glow: { width: 10, opacity: 0.9, pressure: true },
   fine: { width: 5, opacity: 1, pressure: true },
+  crayon: { width: 9, opacity: 0.9, pressure: true },
+  calligraphy: { width: 10, opacity: 1, pressure: true },
+  pixel: { width: 10, opacity: 1, pressure: false },
   eraser: { width: 16, opacity: 1, pressure: true },
   fill: { width: 1, opacity: 1, pressure: false },
 }
@@ -41,6 +44,9 @@ const brushSvgs: Record<Pen['brush'], string> = {
   spray: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7" cy="7" r="1.1" fill="currentColor" stroke="none"/><circle cx="12" cy="6" r="1.2" fill="currentColor" stroke="none"/><circle cx="16" cy="9" r="1.1" fill="currentColor" stroke="none"/><circle cx="9" cy="11" r="1.3" fill="currentColor" stroke="none"/><circle cx="14" cy="13" r="1.2" fill="currentColor" stroke="none"/><circle cx="7" cy="16" r="1.1" fill="currentColor" stroke="none"/><circle cx="12" cy="17" r="1.3" fill="currentColor" stroke="none"/><circle cx="17" cy="16" r="1" fill="currentColor" stroke="none"/></svg>',
   glow: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4L12 3z"/></svg>',
   fine: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19L19 5"/><circle cx="5" cy="19" r="1.2" fill="currentColor" stroke="none"/></svg>',
+  crayon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l2-6 9.5-9.5 4 4L10 18l-6 2z"/><path d="M13.5 6.5l4 4"/></svg>',
+  calligraphy: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 4c-4.5 1-8.5 5-11 10l-3 5 5-3c5-2.5 9-6.5 10-11z"/></svg>',
+  pixel: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="6" height="6"/><rect x="10" y="10" width="6" height="6"/><rect x="14" y="4" width="6" height="6"/><rect x="4" y="14" width="6" height="6"/></svg>',
   eraser: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 19h12"/><path d="M4.5 14.5l7.5-7.5 5.5 5.5-5 5H7l-2.5-3z"/></svg>',
   fill: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12l7-7 6 6-7 7-6-6z"/><path d="M18.5 14.5s2 2.2 2 3.5a2 2 0 1 1-4 0c0-1.3 2-3.5 2-3.5z"/></svg>',
 }
@@ -127,6 +133,9 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
   const redo = document.getElementById('redo') as HTMLButtonElement
   const quickPalette = document.getElementById('quick-palette')!
   const icons = document.getElementById('brush-icons')!
+  const moreBrushes = document.getElementById('more-brushes') as HTMLDetailsElement
+  const moreIcons = document.getElementById('more-brush-icons')!
+  const coreBrushes = new Set<Pen['brush']>(['round', 'pencil', 'marker', 'eraser', 'fill'])
 
   pick.innerHTML = toolSvgs.pick
   undo.innerHTML = toolSvgs.undo
@@ -142,9 +151,10 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
     control.innerHTML = brushSvgs[kind]
     control.setAttribute('aria-label', label)
     control.addEventListener('click', () => selectBrush(kind))
-    icons.append(control)
+    ;(coreBrushes.has(kind) ? icons : moreIcons).append(control)
     brushButtons.set(kind, control)
   }
+  if (settings.brush && !coreBrushes.has(settings.brush)) moreBrushes.open = true
 
   const panel = document.createElement('details')
   panel.className = 'advanced-drawing'

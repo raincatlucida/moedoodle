@@ -9,7 +9,7 @@ export const modeLabels = {
 
 export const brushes = {
   round: '圆笔', pencil: '铅笔', marker: '马克笔', watercolor: '水彩笔', spray: '喷枪', glow: '发光笔',
-  fine: '针管笔', eraser: '橡皮', fill: '填充',
+  fine: '针管笔', crayon: '蜡笔', calligraphy: '书法笔', pixel: '像素笔', eraser: '橡皮', fill: '填充',
 } as const
 
 export type Command = z.infer<typeof commandSchema>

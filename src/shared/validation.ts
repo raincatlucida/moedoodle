@@ -3,7 +3,7 @@ import { z } from 'zod'
 const ratio = z.number().min(0).max(1)
 export const pointSchema = z.tuple([ratio, ratio, ratio])
 export const penSchema = z.object({
-  brush: z.enum(['round', 'pencil', 'marker', 'watercolor', 'spray', 'glow', 'fine', 'eraser', 'fill']),
+  brush: z.enum(['round', 'pencil', 'marker', 'watercolor', 'spray', 'glow', 'fine', 'crayon', 'calligraphy', 'pixel', 'eraser', 'fill']),
   color: z.string().regex(/^#[0-9a-f]{6}$/i),
   width: z.number().min(1).max(80),
   opacity: z.number().min(0.05).max(1).optional(),

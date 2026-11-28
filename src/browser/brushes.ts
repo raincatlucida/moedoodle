@@ -2,7 +2,7 @@ import type { Mark, Pen } from '../shared/protocol.js'
 
 export const brushWidths: Record<Pen['brush'], number> = {
   round: 1, pencil: 0.72, marker: 1.45, watercolor: 1.75, spray: 1.85,
-  glow: 1, fine: 0.28, eraser: 1, fill: 1,
+  glow: 1, fine: 0.28, crayon: 1.15, calligraphy: 1.25, pixel: 1, eraser: 1, fill: 1,
 }
 
 interface Sample {
@@ -195,7 +195,7 @@ function graphite(samples: Sample[], radii: number[], scale: number) {
 
 function paintTexture(
   ctx: CanvasRenderingContext2D,
-  brush: 'marker' | 'watercolor' | 'spray',
+  brush: 'marker' | 'watercolor' | 'spray' | 'crayon' | 'pixel',
   samples: Sample[],
   base: number,
   opacity: number,
@@ -258,6 +258,32 @@ function paintTexture(
   } else if (brush === 'spray') {
     ctx.globalAlpha = opacity * 0.44
     ctx.fill(particles)
+  } else if (brush === 'crayon') {
+    const grain = new Path2D()
+    for (const [index, point] of samples.entries()) {
+      const radius = Math.max(1.2 * scale, base * 0.52 * (0.55 + 0.45 * point.pressure))
+      for (let g = 0; g < 6; g++) {
+        const seed = index * 6 + g
+        const angle = noise(seed, 0) * Math.PI * 2
+        const dist = noise(seed, 1) * radius
+        const dotR = Math.max(0.7 * scale, radius * (0.24 + 0.2 * noise(seed, 2)))
+        dab(grain, point.x + Math.cos(angle) * dist, point.y + Math.sin(angle) * dist, dotR)
+      }
+    }
+    ctx.globalAlpha = opacity * 0.58
+    ctx.fill(grain)
+  } else if (brush === 'pixel') {
+    const cell = Math.max(2 * scale, base * 0.85)
+    ctx.globalAlpha = opacity
+    let lastKey = ''
+    for (const point of samples) {
+      const gx = Math.floor(point.x / cell) * cell
+      const gy = Math.floor(point.y / cell) * cell
+      const key = `${gx},${gy}`
+      if (key === lastKey) continue
+      lastKey = key
+      ctx.fillRect(gx, gy, cell, cell)
+    }
   }
 }
 
@@ -297,8 +323,30 @@ export function drawStroke(ctx: CanvasRenderingContext2D, mark: Mark, logicalWid
   ctx.save()
   ctx.globalCompositeOperation = brush === 'eraser' ? 'destination-out' : 'source-over'
   ctx.fillStyle = color
-  if (brush === 'marker' || brush === 'watercolor' || brush === 'spray') {
+  if (brush === 'marker' || brush === 'watercolor' || brush === 'spray' || brush === 'crayon' || brush === 'pixel') {
     paintTexture(ctx, brush, samples, base, opacity, scale, mark.complete)
+    ctx.restore()
+    return
+  }
+  if (brush === 'calligraphy') {
+    ctx.globalAlpha = opacity
+    const nibAngle = -Math.PI / 4
+    const cosN = Math.cos(nibAngle)
+    const sinN = Math.sin(nibAngle)
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i]
+      const prev = samples[Math.max(0, i - 1)]
+      const next = samples[Math.min(samples.length - 1, i + 1)]
+      const dx = next.x - prev.x
+      const dy = next.y - prev.y
+      const len = Math.hypot(dx, dy)
+      const dirFactor = len > 0.01 ? Math.abs((dx / len) * cosN + (dy / len) * sinN) : 0.65
+      const rMajor = radii[i] * (0.55 + 0.75 * (1 - dirFactor * 0.65))
+      const rMinor = Math.max(0.45 * scale, rMajor * 0.32)
+      ctx.beginPath()
+      ctx.ellipse(s.x, s.y, rMajor, rMinor, nibAngle, 0, Math.PI * 2)
+      ctx.fill()
+    }
     ctx.restore()
     return
   }
