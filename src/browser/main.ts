@@ -3,9 +3,12 @@ import './style.css'
 import { setupAdmin } from './admin.js'
 import { renderAnnouncement } from './announcement.js'
 import { api, bind, button, dialog, el, feedback, form, initAudio, input, makeButton, readPreference, select, setSoundEnabled, showError, soundEnabled, submit, tone, writePreference } from './api.js'
+import { drawStroke } from './brushes.js'
+import { toleranceFloodFill } from './canvas-math.js'
 import { DrawingCanvas } from './canvas.js'
 import { setupDrawingTools } from './drawing-tools.js'
 import type { LocalReview } from './local-boards.js'
+import { exportReviewPdf } from './pdf-export.js'
 import { createReplayController, type ExerciseRecord } from './replay.js'
 import { modeLabels, type ChatLine, type Command, type Mark, type Review, type RoomConfig, type RoomEditableConfig, type RoomEvent, type RoomPreset, type RoomState, type RoomSummary, type User } from '../shared/protocol.js'
 
@@ -804,6 +807,11 @@ async function showGallery() {
   list.replaceChildren(...reviews.map(item => {
     const card = document.createElement('article')
     card.className = 'gallery-card'
+    const thumb = document.createElement('canvas')
+    thumb.className = 'gallery-thumb'
+    thumb.width = 480
+    thumb.height = 360
+    thumb.addEventListener('click', () => { void replay.openCloud(item.id).catch(showError) })
     const title = document.createElement('h3')
     title.textContent = item.title
     const meta = document.createElement('small')
@@ -813,13 +821,31 @@ async function showGallery() {
     actions.append(
       makeButton('播放', () => { void replay.openCloud(item.id).catch(showError) }),
       makeButton('PDF', () => {
-        void api<{ review: Review & { marks: Mark[] } }>('reviews/' + item.id).then(async ({ review }) => {
-          const { exportReviewPdf } = await import('./pdf-export.js')
+        void api<{ review: Review & { marks: Mark[] } }>('reviews/' + item.id).then(({ review }) => {
           exportReviewPdf({ title: review.title, answer: review.answer, marks: review.marks, createdAt: review.createdAt })
         }).catch(showError)
       }),
     )
-    card.append(title, meta, actions)
+    card.append(thumb, title, meta, actions)
+    void api<{ review: Review & { marks: Mark[] } }>('reviews/' + item.id).then(({ review }) => {
+      const tctx = thumb.getContext('2d', { willReadFrequently: true })
+      if (!tctx) return
+      tctx.fillStyle = '#ffffff'
+      tctx.fillRect(0, 0, thumb.width, thumb.height)
+      for (const mark of review.marks) {
+        if (!mark.points.length) continue
+        if (mark.pen.brush === 'fill' && mark.complete) {
+          const x = Math.min(thumb.width - 1, Math.floor(mark.points[0][0] * thumb.width))
+          const y = Math.min(thumb.height - 1, Math.floor(mark.points[0][1] * thumb.height))
+          const img = tctx.getImageData(0, 0, thumb.width, thumb.height)
+          if (toleranceFloodFill(img.data, thumb.width, thumb.height, x, y, mark.pen.color, mark.pen.opacity ?? 1)) {
+            tctx.putImageData(img, 0, 0)
+          }
+          continue
+        }
+        drawStroke(tctx, mark, 800)
+      }
+    }).catch(() => undefined)
     return card
   }))
 }

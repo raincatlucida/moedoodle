@@ -314,6 +314,14 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
       return
     }
     if (event.altKey) return
+    if (key === '[' || key === ']') {
+      if (width.disabled) return
+      event.preventDefault()
+      const delta = key === '[' ? -2 : 2
+      width.value = String(Math.min(80, Math.max(1, Number(width.value) + delta)))
+      updatePen()
+      return
+    }
     const keys = { b: 'round', e: 'eraser', f: 'fill' } as const
     if (key === 'i') { event.preventDefault(); pick.click(); return }
     if (!Object.hasOwn(keys, key)) return

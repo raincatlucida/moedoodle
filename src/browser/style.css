@@ -533,6 +533,15 @@ body.studio-open #connection { margin: 0; padding-block: 4px; grid-row: 2; }
   box-shadow: var(--panel-shadow);
 }
 .gallery-card h3 { margin: 0; font-size: .96rem; }
+.gallery-thumb {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: #ffffff;
+  display: block;
+  cursor: pointer;
+}
 .gallery-card small { color: var(--muted); font-size: .76rem; }
 .gallery-card .actions { justify-content: flex-start; }
 .board-heading { padding: 4px 12px; min-height: 34px; font-size: .8rem; background: var(--surface-low); border-bottom: 1px solid var(--line); }

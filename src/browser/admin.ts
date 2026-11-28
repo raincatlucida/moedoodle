@@ -126,8 +126,33 @@ export function setupAdmin(host: AdminHost) {
       const templateBtn = makeButton('下载示例 CSV（空表头）', () => {
         downloadCsv('词库示例.csv', [['分类', '题目', '同义词']])
       })
-      const batchImportToggle = makeButton('批量导入', () => { batchBox.hidden = !batchBox.hidden })
-      toolbar.append(document.createTextNode(`共 ${byCategory.size} 个分类文件 · ${managedWords.length} 条词库`), templateBtn, batchImportToggle)
+      const csvInput = document.createElement('input')
+      csvInput.type = 'file'
+      csvInput.accept = '.csv,text/csv'
+      csvInput.hidden = true
+      csvInput.addEventListener('change', () => {
+        const file = csvInput.files?.[0]
+        csvInput.value = ''
+        if (!file) return
+        void file.text().then(text => {
+          const rows = text.replace(/^\uFEFF/, '').split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+          const entries = rows.flatMap((line, idx) => {
+            const cols = line.match(/("([^"]|"")*"|[^,]*)/g)?.filter((_, i) => i % 2 === 0).map(c =>
+              c.trim().replace(/^"|"$/g, '').replace(/""/g, '"'),
+            ) ?? []
+            const [category = '', word = '', aliasesStr = ''] = cols
+            if (idx === 0 && category === '分类' && word === '题目') return []
+            if (!category || !word) return []
+            const aliases = aliasesStr ? aliasesStr.split(/[|,，]/).map(s => s.trim()).filter(Boolean) : []
+            return [{ category, word, aliases }]
+          })
+          if (!entries.length) { feedback('CSV 中未解析到有效词条'); return }
+          return manage({ type: 'word-batch-add', entries })
+        }).catch(showError)
+      })
+      const csvUploadBtn = makeButton('上传 CSV 导入', () => csvInput.click())
+      const batchImportToggle = makeButton('文本批量导入', () => { batchBox.hidden = !batchBox.hidden })
+      toolbar.append(document.createTextNode(`共 ${byCategory.size} 个分类文件 · ${managedWords.length} 条词库`), templateBtn, csvUploadBtn, csvInput, batchImportToggle)
 
       const batchBox = document.createElement('div')
       batchBox.className = 'admin-batch-box'

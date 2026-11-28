@@ -117,7 +117,9 @@ export function createHost(options: HostOptions) {
     for (const [socket, client] of clients) if (token && client.token === token) socket.close(4003, 'session ended')
   }
 
-  app.get('/healthz', (_, response) => { response.json({ status: 'ok' }) })
+  app.get('/healthz', (_, response) => {
+    response.json({ status: 'ok', uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000), activeRooms: rooms.active.size })
+  })
   app.get(['/api/me', '/api/auth/me'], (request, response) => { response.json({ user: user(request) ?? null }) })
   app.use('/api/auth', (request, response, next) => {
     if (!limit.allow(`auth:${request.ip}`, 12)) {
