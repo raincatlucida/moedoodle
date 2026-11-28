@@ -320,6 +320,51 @@ class MoewDoodleCloudServer {
   Future<void> _handleApi(HttpRequest req) async {
     final path = req.uri.path;
     try {
+      if (req.method == 'GET' && path == '/api/auth/setup-status') {
+        final countRow = _db.select('SELECT COUNT(*) AS c FROM users').first;
+        final needsSetup = (countRow['c'] as int? ?? 0) == 0;
+        await _sendJson(req.response, 200, {'needsAdminSetup': needsSetup});
+        return;
+      }
+
+      if (req.method == 'POST' && path == '/api/auth/setup-admin') {
+        final countRow = _db.select('SELECT COUNT(*) AS c FROM users').first;
+        if ((countRow['c'] as int? ?? 0) > 0) {
+          await _sendJson(req.response, 409, {'error': '管理员已初始化，无法重复初始化'});
+          return;
+        }
+        final body = await _readJsonBody(req);
+        final username = (body['username'] as String? ?? '').trim();
+        final password = (body['password'] as String? ?? '');
+        final rawNick = (body['nickname'] as String? ?? '').trim();
+        final nickname = rawNick.isEmpty ? '管理员' : rawNick;
+        if (username.length < 2 || password.length < 4) {
+          await _sendJson(req.response, 400, {
+            'error': '管理员账号至少 2 位，密码至少 4 位',
+          });
+          return;
+        }
+        final salt = _randomHex(16);
+        final hash = _hashPassword(password, salt);
+        final now = DateTime.now().millisecondsSinceEpoch;
+        _db.execute(
+          'INSERT INTO users (username, nickname, salt, password_hash, role, banned, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)',
+          [username, nickname, salt, hash, 'admin', now],
+        );
+        final token = _randomHex(24);
+        _db.execute(
+          'INSERT INTO sessions (token, username, created_at) VALUES (?, ?, ?)',
+          [token, username, now],
+        );
+        await _sendJson(req.response, 200, {
+          'token': token,
+          'username': username,
+          'nickname': nickname,
+          'role': 'admin',
+        });
+        return;
+      }
+
       if (req.method == 'POST' && path == '/api/auth/register') {
         final body = await _readJsonBody(req);
         final username = (body['username'] as String? ?? '').trim();
@@ -948,10 +993,14 @@ class MoewDoodleCloudServer {
 
 Future<void> main(List<String> args) async {
   final port = int.tryParse(Platform.environment['PORT'] ?? '') ?? 8080;
+  final dbPath =
+      Platform.environment['DB_PATH'] ?? 'server/data/moewdoodle.db';
   final server = MoewDoodleCloudServer(
-    dbPath: 'server/data/moewdoodle.db',
+    dbPath: dbPath,
     webBuildDir: Directory('build/web'),
   );
   final boundPort = await server.start(port: port);
-  stdout.writeln('☁️ MoewDoodle Cloud Server listening on http://127.0.0.1:$boundPort');
+  stdout.writeln(
+    '☁️ MoewDoodle Cloud Server listening on http://127.0.0.1:$boundPort (DB: $dbPath)',
+  );
 }

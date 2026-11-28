@@ -70,10 +70,106 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _loadHomeFeed() async {
     try {
+      final needsSetup = await widget.cloudService.needsAdminSetup();
       final feed = await widget.cloudService.fetchHomeFeed();
       if (!mounted) return;
       setState(() => _homeFeed = feed);
+      if (needsSetup && !widget.cloudService.isLoggedIn) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _showAdminSetupDialog();
+        });
+      }
     } catch (_) {}
+  }
+
+  Future<void> _showAdminSetupDialog() async {
+    WebKeepAlive.ensureActive();
+    final serverCtrl = TextEditingController(text: widget.cloudService.serverUrl);
+    final userCtrl = TextEditingController();
+    final passCtrl = TextEditingController();
+    final nickCtrl = TextEditingController();
+    String? errorText;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('首次启动 · 注册超级管理员'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  '检测到当前云端数据库尚未建立管理员账户，请先创建超级管理员用于管理后台与服务配置。',
+                  style: TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: serverCtrl,
+                  decoration: const InputDecoration(labelText: '云端服务器地址'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: userCtrl,
+                  decoration: const InputDecoration(labelText: '管理员账号（至少 2 位）'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: passCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: '管理员密码（至少 4 位）'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: nickCtrl,
+                  decoration: const InputDecoration(labelText: '管理员昵称（可选留空）'),
+                ),
+                if (errorText != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    errorText!,
+                    style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('稍后设置'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                widget.cloudService.serverUrl = serverCtrl.text.trim();
+                try {
+                  final admin = await widget.cloudService.setupAdmin(
+                    username: userCtrl.text.trim(),
+                    password: passCtrl.text,
+                    nickname: nickCtrl.text.trim(),
+                  );
+                  final next = _settings.copyWith(displayName: admin.nickname);
+                  await widget.settingsRepo.save(next);
+                  if (!mounted) return;
+                  setState(() => _settings = next);
+                  if (ctx.mounted) Navigator.of(ctx).pop();
+                } catch (e) {
+                  setDialogState(
+                    () => errorText = '$e'.replaceFirst('Exception: ', ''),
+                  );
+                }
+              },
+              child: const Text('创建管理员并进入'),
+            ),
+          ],
+        ),
+      ),
+    );
+    serverCtrl.dispose();
+    userCtrl.dispose();
+    passCtrl.dispose();
+    nickCtrl.dispose();
   }
 
   Future<void> _loadSettings() async {

@@ -158,6 +158,45 @@ class CloudMatchService {
     );
   }
 
+  Future<bool> needsAdminSetup() async {
+    try {
+      final res = await http.get(_apiUri('/api/auth/setup-status'));
+      if (res.statusCode != 200) return false;
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      return (data['needsAdminSetup'] as bool?) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<CloudUser> setupAdmin({
+    required String username,
+    required String password,
+    required String nickname,
+  }) async {
+    final res = await http.post(
+      _apiUri('/api/auth/setup-admin'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'username': username,
+        'password': password,
+        'nickname': nickname,
+      }),
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) {
+      throw Exception(data['error'] ?? '初始化管理员失败');
+    }
+    final user = CloudUser(
+      token: data['token'] as String,
+      username: data['username'] as String,
+      nickname: data['nickname'] as String,
+      role: (data['role'] as String?) ?? 'admin',
+    );
+    currentUser = user;
+    return user;
+  }
+
   Future<CloudUser> register({
     required String username,
     required String password,

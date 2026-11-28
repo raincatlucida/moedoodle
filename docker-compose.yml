@@ -1,10 +1,16 @@
 services:
   moewdoodle:
     build: .
+    container_name: moewdoodle-cloud
     ports:
       - "8080:8080"
     volumes:
-      - ./server/data:/app/server/data
+      - moewdoodle_data:/app/data
     environment:
       - PORT=8080
+      - DB_PATH=/app/data/moewdoodle.db
     restart: unless-stopped
+
+volumes:
+  moewdoodle_data:
+    name: moewdoodle_data

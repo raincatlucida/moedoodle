@@ -1,0 +1,8 @@
+.git/
+_backup_godot/
+build/
+android/
+macos/
+.dart_tool/
+server/.dart_tool/
+server/data/

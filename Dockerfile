@@ -11,6 +11,8 @@ COPY server/pubspec.yaml server/pubspec.lock ./server/
 RUN cd server && dart pub get
 COPY server/ ./server/
 COPY --from=web-builder /app/build/web ./build/web
-RUN mkdir -p /app/server/data
+RUN mkdir -p /app/data
+ENV PORT=8080
+ENV DB_PATH=/app/data/moewdoodle.db
 EXPOSE 8080
 CMD ["dart", "run", "server/bin/server.dart"]
