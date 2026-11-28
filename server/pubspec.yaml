@@ -1,0 +1,11 @@
+name: moewdoodle_server
+description: Cloud host server for MoewDoodle (SQLite Auth, Rooms, WebSocket, Static Web).
+version: 1.0.0
+publish_to: none
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  crypto: ^3.0.6
+  sqlite3: ^2.4.6

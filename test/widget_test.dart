@@ -1,0 +1,82 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:moewdoodle/data/repositories/brush_settings_repository.dart';
+import 'package:moewdoodle/data/repositories/review_history_repository.dart';
+import 'package:moewdoodle/data/repositories/word_bank_repository.dart';
+import 'package:moewdoodle/data/services/ipv4_match_service.dart';
+import 'package:moewdoodle/ui/core/app_theme.dart';
+import 'package:moewdoodle/ui/features/studio/view_models/studio_view_model.dart';
+import 'package:moewdoodle/ui/features/studio/views/studio_page.dart';
+
+void main() {
+  testWidgets('StudioPage renders 4 brushes & Dynamic Island chat',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final tempDir = Directory.systemTemp.createTempSync('moew_widget_');
+    addTearDown(() {
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    });
+
+    final vm = StudioViewModel(
+      wordBank: WordBankRepository(),
+      settingsRepo: BrushSettingsRepository(filePath: '${tempDir.path}/cfg.json'),
+      historyRepo: ReviewHistoryRepository(directoryPath: '${tempDir.path}/hist'),
+      matchService: Ipv4MatchService(),
+      mode: StudioMode.freeDraw,
+      settings: const BrushSettingsData(reduceMotion: true),
+    );
+    addTearDown(vm.dispose);
+
+    await tester.pumpWidget(MaterialApp(
+      theme: AppTheme.buildTheme(),
+      home: StudioPage(viewModel: vm),
+    ));
+    await tester.pump();
+
+    expect(find.text('自由试画'), findsOneWidget);
+    expect(find.byTooltip('圆笔'), findsOneWidget);
+    expect(find.byTooltip('铅笔'), findsOneWidget);
+    expect(find.byTooltip('发光笔'), findsOneWidget);
+    expect(find.byTooltip('针管笔'), findsOneWidget);
+    expect(find.byTooltip('橡皮'), findsNothing);
+    expect(find.byTooltip('填充'), findsOneWidget);
+    expect(find.byTooltip('自由选色'), findsOneWidget);
+    expect(find.byTooltip('返回主菜单'), findsOneWidget);
+    expect(find.byTooltip('设置'), findsOneWidget);
+    expect(find.byTooltip('吸管取色'), findsNothing);
+    expect(find.byTooltip('参考网格'), findsNothing);
+    expect(find.byTooltip('缩小'), findsNothing);
+    expect(find.byTooltip('放大'), findsNothing);
+    expect(find.text('💬 聊天'), findsOneWidget);
+
+    await tester.tap(find.text('💬 聊天'));
+    await tester.pump();
+    expect(find.text('💬 聊天与动态'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), '大家好呀');
+    await tester.tap(find.text('发送'));
+    await tester.pump();
+    expect(find.textContaining('大家好呀'), findsOneWidget);
+
+    await tester.tap(find.text('收起'));
+    await tester.pump();
+    expect(find.text('💬 聊天'), findsOneWidget);
+
+    // Verify all 4 brushes can be selected and drawn on SketchCanvas without error.
+    for (final tooltip in ['圆笔', '铅笔', '发光笔', '针管笔']) {
+      await tester.tap(find.byTooltip(tooltip));
+      await tester.pump();
+      final canvasFinder = find.byType(CustomPaint).first;
+      await tester.drag(canvasFinder, const Offset(60, 40));
+      await tester.pump();
+    }
+    expect(vm.marks.length, 4);
+  });
+}
