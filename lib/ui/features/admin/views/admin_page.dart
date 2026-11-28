@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../../../data/services/cloud_match_service.dart';
 import '../../../core/app_theme.dart';
+import '../../studio/views/review_replay_dialog.dart';
 
 class AdminPage extends StatefulWidget {
   const AdminPage({super.key, required this.cloudService});
@@ -18,19 +19,29 @@ class _AdminPageState extends State<AdminPage>
   Map<String, dynamic> _overview = const {};
   List<Map<String, dynamic>> _users = const [];
   List<Map<String, dynamic>> _words = const [];
+  List<CloudReviewItem> _reviews = const [];
+
+  int _maxSoloReviews = 20;
+  int _maxMultiReviews = 50;
+  int _maxRooms = 20;
+  bool _showPublicRooms = true;
+  bool _showFeaturedArt = true;
+  final TextEditingController _noticeCtrl = TextEditingController();
+
   bool _loading = true;
   String? _error;
 
   @override
   void initState() {
     super.initState();
-    _tabCtrl = TabController(length: 3, vsync: this);
+    _tabCtrl = TabController(length: 5, vsync: this);
     _refresh();
   }
 
   @override
   void dispose() {
     _tabCtrl.dispose();
+    _noticeCtrl.dispose();
     super.dispose();
   }
 
@@ -43,11 +54,20 @@ class _AdminPageState extends State<AdminPage>
       final overview = await widget.cloudService.fetchAdminOverview();
       final users = await widget.cloudService.fetchAdminUsers();
       final words = await widget.cloudService.fetchCloudWords();
+      final reviews = await widget.cloudService.fetchAdminReviews();
+      final settings = await widget.cloudService.fetchAdminSettings();
       if (!mounted) return;
       setState(() {
         _overview = overview;
         _users = users;
         _words = words;
+        _reviews = reviews;
+        _maxSoloReviews = (settings['maxSoloReviews'] as num?)?.toInt() ?? 20;
+        _maxMultiReviews = (settings['maxMultiReviews'] as num?)?.toInt() ?? 50;
+        _maxRooms = (settings['maxRooms'] as num?)?.toInt() ?? 20;
+        _showPublicRooms = (settings['showPublicRooms'] as bool?) ?? true;
+        _showFeaturedArt = (settings['showFeaturedArt'] as bool?) ?? true;
+        _noticeCtrl.text = (settings['notice'] as String?) ?? '';
         _loading = false;
       });
     } catch (e) {
@@ -64,7 +84,7 @@ class _AdminPageState extends State<AdminPage>
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('发送全服公告'),
+        title: const Text('发送全服即时公告'),
         content: TextField(
           controller: ctrl,
           decoration: const InputDecoration(
@@ -163,10 +183,13 @@ class _AdminPageState extends State<AdminPage>
         ],
         bottom: TabBar(
           controller: _tabCtrl,
+          isScrollable: true,
           tabs: const [
             Tab(icon: Icon(Icons.meeting_room_rounded), text: '房间与公告'),
             Tab(icon: Icon(Icons.people_rounded), text: '用户管理'),
             Tab(icon: Icon(Icons.library_books_rounded), text: '云端词库'),
+            Tab(icon: Icon(Icons.play_circle_outline_rounded), text: '复盘与精选'),
+            Tab(icon: Icon(Icons.tune_rounded), text: '服务配置'),
           ],
         ),
       ),
@@ -189,10 +212,10 @@ class _AdminPageState extends State<AdminPage>
               : Column(
                   children: [
                     Padding(
-                      padding: const EdgeInsets.all(16),
+                      padding: const EdgeInsets.all(14),
                       child: Wrap(
-                        spacing: 12,
-                        runSpacing: 12,
+                        spacing: 10,
+                        runSpacing: 10,
                         children: [
                           _MetricCard(
                             label: '在线玩家',
@@ -210,6 +233,11 @@ class _AdminPageState extends State<AdminPage>
                             icon: Icons.person_rounded,
                           ),
                           _MetricCard(
+                            label: '云端复盘',
+                            value: '${_overview['totalReviews'] ?? 0}',
+                            icon: Icons.history_rounded,
+                          ),
+                          _MetricCard(
                             label: '累计对局',
                             value: '${_overview['totalMatches'] ?? 0}',
                             icon: Icons.emoji_events_rounded,
@@ -224,6 +252,8 @@ class _AdminPageState extends State<AdminPage>
                           _buildRoomsTab(rooms),
                           _buildUsersTab(),
                           _buildWordsTab(),
+                          _buildReviewsTab(),
+                          _buildSettingsTab(),
                         ],
                       ),
                     ),
@@ -243,10 +273,12 @@ class _AdminPageState extends State<AdminPage>
       itemCount: rooms.length,
       itemBuilder: (_, i) {
         final r = rooms[i];
+        final locked = r['hasPassword'] == true;
         return Card(
           margin: const EdgeInsets.only(bottom: 10),
           child: ListTile(
-            title: Text('${r['title']}（房间码 ${r['code']}）'),
+            leading: Icon(locked ? Icons.lock_rounded : Icons.public_rounded),
+            title: Text('${r['title']}（编号 ${r['code']}）'),
             subtitle: Text(
               '房主：${r['host']} · ${r['playerCount']}/${r['maxPlayers']} 人 · ${r['category']}',
             ),
@@ -352,6 +384,155 @@ class _AdminPageState extends State<AdminPage>
       ],
     );
   }
+
+  Widget _buildReviewsTab() {
+    if (_reviews.isEmpty) {
+      return const Center(
+        child: Text(
+          '暂无云端复盘记录，完成单人练习或多人对局后会自动上传',
+          style: TextStyle(color: AppTheme.textSecondary),
+        ),
+      );
+    }
+    return ListView.builder(
+      padding: const EdgeInsets.all(16),
+      itemCount: _reviews.length,
+      itemBuilder: (_, i) {
+        final item = _reviews[i];
+        return Card(
+          margin: const EdgeInsets.only(bottom: 10),
+          child: ListTile(
+            leading: Icon(
+              item.featured ? Icons.star_rounded : Icons.brush_rounded,
+              color: item.featured ? Colors.amber : AppTheme.accent,
+            ),
+            title: Text('${item.word}（${item.mode == 'multiplayer' ? '多人' : '单人'}）'),
+            subtitle: Text('作者：${item.author}'),
+            trailing: Wrap(
+              spacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () {
+                    final marks = ReviewReplayDialog.decodeMarks(item.strokesJson);
+                    showDialog<void>(
+                      context: context,
+                      builder: (_) => ReviewReplayDialog(
+                        title: '复盘回放 · ${item.word}',
+                        subtitle: '作者：${item.author}',
+                        marks: marks,
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                  label: const Text('回放'),
+                ),
+                FilledButton.tonal(
+                  onPressed: () async {
+                    await widget.cloudService
+                        .toggleReviewFeatured(item.id, !item.featured);
+                    _refresh();
+                  },
+                  child: Text(item.featured ? '取消精选' : '设为首页精选'),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.delete_outline_rounded),
+                  onPressed: () async {
+                    await widget.cloudService.deleteCloudReview(item.id);
+                    _refresh();
+                  },
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildSettingsTab() {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  '服务端存储与容量上限',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 12),
+                Text('保存单人练习复盘上限：$_maxSoloReviews 条'),
+                Slider(
+                  value: _maxSoloReviews.toDouble(),
+                  min: 5,
+                  max: 200,
+                  divisions: 39,
+                  onChanged: (v) =>
+                      setState(() => _maxSoloReviews = v.round()),
+                ),
+                Text('保存多人对局复盘上限：$_maxMultiReviews 条'),
+                Slider(
+                  value: _maxMultiReviews.toDouble(),
+                  min: 5,
+                  max: 300,
+                  divisions: 59,
+                  onChanged: (v) =>
+                      setState(() => _maxMultiReviews = v.round()),
+                ),
+                Text('服务器最大同时在线房间数：$_maxRooms 间'),
+                Slider(
+                  value: _maxRooms.toDouble(),
+                  min: 2,
+                  max: 100,
+                  divisions: 49,
+                  onChanged: (v) => setState(() => _maxRooms = v.round()),
+                ),
+                SwitchListTile(
+                  title: const Text('主页显示当前开着的公开房间'),
+                  value: _showPublicRooms,
+                  onChanged: (v) => setState(() => _showPublicRooms = v),
+                ),
+                SwitchListTile(
+                  title: const Text('主页展示优秀画作（精选回放）'),
+                  value: _showFeaturedArt,
+                  onChanged: (v) => setState(() => _showFeaturedArt = v),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _noticeCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '主页常驻公告（留空不显示）',
+                  ),
+                ),
+                const SizedBox(height: 16),
+                FilledButton.icon(
+                  onPressed: () async {
+                    await widget.cloudService.saveAdminSettings(
+                      maxSoloReviews: _maxSoloReviews,
+                      maxMultiReviews: _maxMultiReviews,
+                      maxRooms: _maxRooms,
+                      showPublicRooms: _showPublicRooms,
+                      showFeaturedArt: _showFeaturedArt,
+                      notice: _noticeCtrl.text.trim(),
+                    );
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('服务端配置已保存生效')),
+                    );
+                  },
+                  icon: const Icon(Icons.save_rounded),
+                  label: const Text('保存服务端配置'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 class _MetricCard extends StatelessWidget {
@@ -369,7 +550,7 @@ class _MetricCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     return Container(
-      width: 150,
+      width: 140,
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: colorScheme.surfaceContainerHigh,

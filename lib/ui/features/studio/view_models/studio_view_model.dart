@@ -514,6 +514,27 @@ class StudioViewModel extends ChangeNotifier {
       currentWord: word,
       secondsLeft: 0,
     );
+    if (_marks.isNotEmpty) {
+      final drawerName = matchState.players
+              .where((p) => p.id == matchState.drawerId)
+              .map((p) => p.name)
+              .firstOrNull ??
+          settings.displayName;
+      _reviewRecords.add(ReviewRecord(
+        turn: matchState.roundNumber,
+        round: matchState.roundNumber,
+        word: word,
+        painter: drawerName,
+        marks: List<StrokeMark>.from(_marks),
+      ));
+      cloudService?.uploadReview(
+        mode: 'multiplayer',
+        word: word,
+        author: drawerName,
+        roomCode: cloudRoomCode ?? '',
+        marks: _marks.map((m) => m.toJson()).toList(),
+      );
+    }
     if (mode == StudioMode.multiplayer && isHost) {
       _sendNet({'type': 'reveal', 'word': word});
     }
@@ -720,13 +741,22 @@ class StudioViewModel extends ChangeNotifier {
 
   void _captureCurrentPracticeRecord() {
     if (matchState.currentWord.isEmpty) return;
+    final copied = List<StrokeMark>.from(_marks);
     _reviewRecords.add(ReviewRecord(
       turn: _practiceIndex,
       round: _practiceIndex,
       word: matchState.currentWord,
       painter: settings.displayName,
-      marks: List<StrokeMark>.from(_marks),
+      marks: copied,
     ));
+    if (copied.isNotEmpty) {
+      cloudService?.uploadReview(
+        mode: 'solo',
+        word: matchState.currentWord,
+        author: settings.displayName,
+        marks: copied.map((m) => m.toJson()).toList(),
+      );
+    }
   }
 
   Future<void> _saveHistory(
@@ -811,6 +841,12 @@ class StudioViewModel extends ChangeNotifier {
       islandToast = null;
       notifyListeners();
     });
+  }
+
+  void selectReviewIndex(int index) {
+    if (_reviewRecords.isEmpty) return;
+    reviewIndex = index.clamp(0, _reviewRecords.length - 1);
+    notifyListeners();
   }
 
   void openReview() {

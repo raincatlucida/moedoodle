@@ -41,11 +41,13 @@ class _CloudRoom {
     required this.rounds,
     required this.drawSeconds,
     required this.category,
+    this.password = '',
   });
 
   final String code;
   final String title;
   final String hostUsername;
+  final String password;
   int maxPlayers;
   int rounds;
   int drawSeconds;
@@ -53,6 +55,8 @@ class _CloudRoom {
   String phase = 'lobby';
   int nextPlayerId = 1;
   final List<_RoomMember> members = [];
+
+  bool get hasPassword => password.isNotEmpty;
 
   Map<String, dynamic> toSummaryJson() => {
         'code': code,
@@ -64,6 +68,7 @@ class _CloudRoom {
         'drawSeconds': drawSeconds,
         'category': category,
         'phase': phase,
+        'hasPassword': hasPassword,
       };
 
   void broadcast(Map<String, dynamic> payload, {int? excludeId}) {
@@ -114,7 +119,6 @@ class MoewDoodleCloudServer {
         created_at INTEGER NOT NULL
       );
     ''');
-    // 兼容旧版数据库字段迁移。
     final cols = _db
         .select('PRAGMA table_info(users)')
         .map((r) => r['name'] as String)
@@ -151,6 +155,66 @@ class MoewDoodleCloudServer {
         created_at INTEGER NOT NULL
       );
     ''');
+    _db.execute('''
+      CREATE TABLE IF NOT EXISTS server_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    ''');
+    _db.execute('''
+      CREATE TABLE IF NOT EXISTS cloud_reviews (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        mode TEXT NOT NULL,
+        word TEXT NOT NULL,
+        author TEXT NOT NULL,
+        room_code TEXT NOT NULL,
+        strokes_json TEXT NOT NULL,
+        featured INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+    ''');
+
+    final defaults = {
+      'max_solo_reviews': '20',
+      'max_multi_reviews': '50',
+      'max_rooms': '20',
+      'show_public_rooms': '1',
+      'show_featured_art': '1',
+      'notice': '',
+    };
+    for (final entry in defaults.entries) {
+      _db.execute(
+        'INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, ?)',
+        [entry.key, entry.value],
+      );
+    }
+  }
+
+  Map<String, dynamic> _loadSettings() {
+    final rows = _db.select('SELECT key, value FROM server_settings');
+    final map = <String, String>{};
+    for (final r in rows) {
+      map[r['key'] as String] = r['value'] as String;
+    }
+    return {
+      'maxSoloReviews': int.tryParse(map['max_solo_reviews'] ?? '') ?? 20,
+      'maxMultiReviews': int.tryParse(map['max_multi_reviews'] ?? '') ?? 50,
+      'maxRooms': int.tryParse(map['max_rooms'] ?? '') ?? 20,
+      'showPublicRooms': (map['show_public_rooms'] ?? '1') == '1',
+      'showFeaturedArt': (map['show_featured_art'] ?? '1') == '1',
+      'notice': map['notice'] ?? '',
+    };
+  }
+
+  void _trimReviewsForMode(String mode, int maxKeep) {
+    final rows = _db.select(
+      'SELECT id FROM cloud_reviews WHERE mode = ? AND featured = 0 ORDER BY id DESC',
+      [mode],
+    );
+    if (rows.length <= maxKeep) return;
+    for (var i = maxKeep; i < rows.length; i++) {
+      _db.execute('DELETE FROM cloud_reviews WHERE id = ?', [rows[i]['id']]);
+    }
   }
 
   String _randomHex(int bytes) {
@@ -276,7 +340,6 @@ class MoewDoodleCloudServer {
           await _sendJson(req.response, 409, {'error': '该用户名已存在'});
           return;
         }
-        // 首位注册用户自动成为管理员（方便开箱即用后台管控）。
         final countRow = _db.select('SELECT COUNT(*) AS c FROM users').first;
         final isFirstUser = (countRow['c'] as int? ?? 0) == 0;
         final role = isFirstUser ? 'admin' : 'user';
@@ -349,6 +412,42 @@ class MoewDoodleCloudServer {
         return;
       }
 
+      if (req.method == 'GET' && path == '/api/home-feed') {
+        final cfg = _loadSettings();
+        final showRooms = cfg['showPublicRooms'] == true;
+        final showFeatured = cfg['showFeaturedArt'] == true;
+        final rooms = showRooms
+            ? _rooms.values
+                .where((r) => r.members.isNotEmpty || r.phase == 'lobby')
+                .map((r) => r.toSummaryJson())
+                .toList()
+            : <Map<String, dynamic>>[];
+        final featuredRows = showFeatured
+            ? _db.select(
+                'SELECT id, mode, word, author, room_code, strokes_json, created_at FROM cloud_reviews WHERE featured = 1 ORDER BY id DESC LIMIT 12',
+              )
+            : <Row>[];
+        await _sendJson(req.response, 200, {
+          'notice': cfg['notice'],
+          'showPublicRooms': showRooms,
+          'showFeaturedArt': showFeatured,
+          'rooms': rooms,
+          'featuredArtworks': [
+            for (final r in featuredRows)
+              {
+                'id': r['id'],
+                'mode': r['mode'],
+                'word': r['word'],
+                'author': r['author'],
+                'roomCode': r['room_code'],
+                'strokesJson': r['strokes_json'],
+                'createdAt': r['created_at'],
+              },
+          ],
+        });
+        return;
+      }
+
       if (req.method == 'GET' && path == '/api/rooms') {
         final list = _rooms.values
             .where((r) => r.members.isNotEmpty || r.phase == 'lobby')
@@ -364,6 +463,14 @@ class MoewDoodleCloudServer {
           await _sendJson(req.response, 401, {'error': '请先登录账号再创建房间'});
           return;
         }
+        final cfg = _loadSettings();
+        final maxRooms = cfg['maxRooms'] as int;
+        if (_rooms.length >= maxRooms) {
+          await _sendJson(req.response, 429, {
+            'error': '服务器房间已满（上限 $maxRooms 间），请稍后再试',
+          });
+          return;
+        }
         final body = await _readJsonBody(req);
         var code = '';
         for (var i = 0; i < 10; i++) {
@@ -377,6 +484,7 @@ class MoewDoodleCloudServer {
           code: code,
           title: (body['title'] as String? ?? '${user['nickname']} 的画室').trim(),
           hostUsername: user['username'] as String,
+          password: (body['password'] as String? ?? '').trim(),
           maxPlayers: ((body['maxPlayers'] as num?)?.toInt() ?? 8).clamp(2, 8),
           rounds: ((body['rounds'] as num?)?.toInt() ?? 2).clamp(1, 5),
           drawSeconds:
@@ -385,6 +493,50 @@ class MoewDoodleCloudServer {
         );
         _rooms[code] = room;
         await _sendJson(req.response, 200, room.toSummaryJson());
+        return;
+      }
+
+      if (req.method == 'POST' && path == '/api/rooms/verify') {
+        final body = await _readJsonBody(req);
+        final code = (body['code'] as String? ?? '').trim();
+        final password = (body['password'] as String? ?? '').trim();
+        final room = _rooms[code];
+        if (room == null) {
+          await _sendJson(req.response, 404, {'error': '房间不存在或已解散'});
+          return;
+        }
+        if (room.hasPassword && room.password != password) {
+          await _sendJson(req.response, 403, {'error': '房间密码错误'});
+          return;
+        }
+        await _sendJson(req.response, 200, room.toSummaryJson());
+        return;
+      }
+
+      if (req.method == 'POST' && path == '/api/reviews') {
+        final body = await _readJsonBody(req);
+        final user = _authenticate(_bearerToken(req));
+        final mode = (body['mode'] as String? ?? 'solo') == 'multiplayer'
+            ? 'multiplayer'
+            : 'solo';
+        final word = (body['word'] as String? ?? '作品').trim();
+        final rawAuthor = (body['author'] as String? ?? '').trim();
+        final author = rawAuthor.isNotEmpty
+            ? rawAuthor
+            : (user?['nickname'] as String? ?? '小画家');
+        final roomCode = (body['roomCode'] as String? ?? '').trim();
+        final strokesJson = jsonEncode(body['marks'] ?? const []);
+        final now = DateTime.now().millisecondsSinceEpoch;
+        _db.execute(
+          'INSERT INTO cloud_reviews (mode, word, author, room_code, strokes_json, featured, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)',
+          [mode, word, author, roomCode, strokesJson, now],
+        );
+        final cfg = _loadSettings();
+        final cap = mode == 'multiplayer'
+            ? (cfg['maxMultiReviews'] as int)
+            : (cfg['maxSoloReviews'] as int);
+        _trimReviewsForMode(mode, cap);
+        await _sendJson(req.response, 200, {'ok': true});
         return;
       }
 
@@ -419,6 +571,10 @@ class MoewDoodleCloudServer {
       final totalMatches =
           _db.select('SELECT COUNT(*) AS c FROM match_logs').first['c'] as int? ??
               0;
+      final totalReviews =
+          _db.select('SELECT COUNT(*) AS c FROM cloud_reviews').first['c']
+                  as int? ??
+              0;
       final onlinePlayers =
           _rooms.values.fold<int>(0, (sum, r) => sum + r.members.length);
       await _sendJson(req.response, 200, {
@@ -427,9 +583,96 @@ class MoewDoodleCloudServer {
         'onlinePlayers': onlinePlayers,
         'totalWords': totalWords,
         'totalMatches': totalMatches,
+        'totalReviews': totalReviews,
         'uptimeSeconds': DateTime.now().difference(_startedAt).inSeconds,
         'rooms': _rooms.values.map((r) => r.toSummaryJson()).toList(),
       });
+      return;
+    }
+
+    if (req.method == 'GET' && path == '/api/admin/settings') {
+      await _sendJson(req.response, 200, _loadSettings());
+      return;
+    }
+
+    if (req.method == 'POST' && path == '/api/admin/settings') {
+      final body = await _readJsonBody(req);
+      final maxSolo =
+          ((body['maxSoloReviews'] as num?)?.toInt() ?? 20).clamp(1, 500);
+      final maxMulti =
+          ((body['maxMultiReviews'] as num?)?.toInt() ?? 50).clamp(1, 500);
+      final maxRooms =
+          ((body['maxRooms'] as num?)?.toInt() ?? 20).clamp(1, 200);
+      final showPublicRooms = body['showPublicRooms'] == false ? '0' : '1';
+      final showFeaturedArt = body['showFeaturedArt'] == false ? '0' : '1';
+      final notice = (body['notice'] as String? ?? '').trim();
+
+      final updates = {
+        'max_solo_reviews': '$maxSolo',
+        'max_multi_reviews': '$maxMulti',
+        'max_rooms': '$maxRooms',
+        'show_public_rooms': showPublicRooms,
+        'show_featured_art': showFeaturedArt,
+        'notice': notice,
+      };
+      for (final e in updates.entries) {
+        _db.execute(
+          'INSERT OR REPLACE INTO server_settings (key, value) VALUES (?, ?)',
+          [e.key, e.value],
+        );
+      }
+      _trimReviewsForMode('solo', maxSolo);
+      _trimReviewsForMode('multiplayer', maxMulti);
+      await _sendJson(req.response, 200, _loadSettings());
+      return;
+    }
+
+    if (req.method == 'GET' && path == '/api/admin/reviews') {
+      final rows = _db.select(
+        'SELECT id, mode, word, author, room_code, strokes_json, featured, created_at FROM cloud_reviews ORDER BY id DESC',
+      );
+      await _sendJson(req.response, 200, {
+        'reviews': [
+          for (final r in rows)
+            {
+              'id': r['id'],
+              'mode': r['mode'],
+              'word': r['word'],
+              'author': r['author'],
+              'roomCode': r['room_code'],
+              'strokesJson': r['strokes_json'],
+              'featured': (r['featured'] as int? ?? 0) != 0,
+              'createdAt': r['created_at'],
+            },
+        ],
+      });
+      return;
+    }
+
+    if (req.method == 'POST' && path == '/api/admin/reviews/feature') {
+      final body = await _readJsonBody(req);
+      final id = (body['id'] as num?)?.toInt();
+      final featured = body['featured'] == true ? 1 : 0;
+      if (id == null) {
+        await _sendJson(req.response, 400, {'error': '缺少复盘 id'});
+        return;
+      }
+      _db.execute(
+        'UPDATE cloud_reviews SET featured = ? WHERE id = ?',
+        [featured, id],
+      );
+      await _sendJson(req.response, 200, {'ok': true});
+      return;
+    }
+
+    if (req.method == 'DELETE' && path == '/api/admin/reviews') {
+      final id = int.tryParse(req.uri.queryParameters['id'] ?? '');
+      if (id == null) {
+        await _sendJson(req.response, 400, {'error': '缺少复盘 id'});
+        return;
+      }
+      _db.execute('DELETE FROM cloud_reviews WHERE id = ?', [id]);
+      await _sendJson(req.response, 200, {'ok': true});
       return;
     }
 
@@ -575,9 +818,17 @@ class MoewDoodleCloudServer {
   Future<void> _handleWebSocket(HttpRequest req) async {
     final code = (req.uri.queryParameters['room'] ?? '').trim();
     final token = req.uri.queryParameters['token'];
+    final password = (req.uri.queryParameters['password'] ?? '').trim();
     final user = _authenticate(token);
     final room = _rooms[code];
     if (user == null || room == null) {
+      req.response.statusCode = HttpStatus.forbidden;
+      await req.response.close();
+      return;
+    }
+    if (room.hasPassword &&
+        room.password != password &&
+        user['username'] != room.hostUsername) {
       req.response.statusCode = HttpStatus.forbidden;
       await req.response.close();
       return;

@@ -13,8 +13,10 @@ import '../../../../data/services/ipv4_match_service.dart';
 import '../../../../domain/models/match_state.dart';
 import '../../../../domain/models/review_session.dart';
 import '../../../core/app_theme.dart';
+import '../../../core/web_keep_alive.dart';
 import '../../admin/views/admin_page.dart';
 import '../../studio/view_models/studio_view_model.dart';
+import '../../studio/views/review_replay_dialog.dart';
 import '../../studio/views/studio_page.dart';
 
 class HomePage extends StatefulWidget {
@@ -44,18 +46,34 @@ class _HomePageState extends State<HomePage> {
   final FocusNode _keyboardFocusNode = FocusNode();
   String _debugKeyBuffer = '';
   bool _launchingDebugMatch = false;
+  CloudHomeFeed _homeFeed = const CloudHomeFeed();
 
   @override
   void initState() {
     super.initState();
     _artworkIndex = Random().nextInt(AppTheme.artworks.length);
     _loadSettings();
+    _loadHomeFeed();
     _artworkTimer = Timer.periodic(const Duration(seconds: 12), (_) {
       if (!mounted) return;
       setState(() {
         _artworkIndex = (_artworkIndex + 1) % AppTheme.artworks.length;
       });
     });
+    final sharedRoom = Uri.base.queryParameters['room']?.trim();
+    if (sharedRoom != null && sharedRoom.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _showJoinDialog(initialCode: sharedRoom);
+      });
+    }
+  }
+
+  Future<void> _loadHomeFeed() async {
+    try {
+      final feed = await widget.cloudService.fetchHomeFeed();
+      if (!mounted) return;
+      setState(() => _homeFeed = feed);
+    } catch (_) {}
   }
 
   Future<void> _loadSettings() async {
@@ -202,11 +220,12 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<bool> _showAuthDialog() async {
+    WebKeepAlive.ensureActive();
     var isRegister = false;
     final serverCtrl = TextEditingController(text: widget.cloudService.serverUrl);
     final userCtrl = TextEditingController();
     final passCtrl = TextEditingController();
-    final nickCtrl = TextEditingController(text: _settings.displayName);
+    final nickCtrl = TextEditingController(); // 注册游戏昵称默认留空
     String? errorText;
     var success = false;
 
@@ -304,6 +323,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _showHostDialog() async {
+    WebKeepAlive.ensureActive();
     if (!widget.cloudService.isLoggedIn) {
       final ok = await _showAuthDialog();
       if (!ok || !mounted) return;
@@ -311,6 +331,7 @@ class _HomePageState extends State<HomePage> {
     final titleCtrl = TextEditingController(
       text: '${_settings.displayName} 的云端画室',
     );
+    final roomPassCtrl = TextEditingController();
     int maxPlayers = 8;
     String selectedCategory = '全部';
     int drawSeconds = 75;
@@ -331,6 +352,14 @@ class _HomePageState extends State<HomePage> {
                   decoration: InputDecoration(
                     labelText: '画室名称',
                     errorText: errorText,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: roomPassCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: '房间密码（可选，留空为公开房间）',
                   ),
                 ),
                 const SizedBox(height: 12),
@@ -401,6 +430,7 @@ class _HomePageState extends State<HomePage> {
                 try {
                   await widget.cloudService.createAndJoinRoom(
                     title: titleCtrl.text.trim(),
+                    password: roomPassCtrl.text.trim(),
                     maxPlayers: maxPlayers,
                     rounds: rounds,
                     drawSeconds: drawSeconds,
@@ -418,6 +448,7 @@ class _HomePageState extends State<HomePage> {
                     ),
                   );
                   await widget.cloudService.disconnect();
+                  _loadHomeFeed();
                 } catch (e) {
                   setDialogState(() => errorText = '创建失败：$e');
                 }
@@ -429,14 +460,17 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     titleCtrl.dispose();
+    roomPassCtrl.dispose();
   }
 
-  Future<void> _showJoinDialog() async {
+  Future<void> _showJoinDialog({String initialCode = ''}) async {
+    WebKeepAlive.ensureActive();
     if (!widget.cloudService.isLoggedIn) {
       final ok = await _showAuthDialog();
       if (!ok || !mounted) return;
     }
-    final codeCtrl = TextEditingController();
+    final codeCtrl = TextEditingController(text: initialCode);
+    final passCtrl = TextEditingController();
     List<CloudRoomSummary> rooms = [];
     String? errorText;
     try {
@@ -444,13 +478,43 @@ class _HomePageState extends State<HomePage> {
     } catch (_) {}
     if (!mounted) return;
 
+    Future<void> joinWithCode(
+      BuildContext ctx,
+      void Function(void Function()) setDialogState,
+      String code,
+      String pwd,
+    ) async {
+      try {
+        final room =
+            await widget.cloudService.verifyRoomPassword(code, password: pwd);
+        await widget.cloudService.connectRoom(code, password: pwd);
+        if (!ctx.mounted) return;
+        Navigator.of(ctx).pop();
+        await _openStudio(
+          StudioMode.multiplayer,
+          matchConfig: MatchConfig(
+            maxPlayers: room.maxPlayers,
+            rounds: room.rounds,
+            drawSeconds: room.drawSeconds,
+            category: room.category,
+          ),
+        );
+        await widget.cloudService.disconnect();
+        _loadHomeFeed();
+      } catch (e) {
+        setDialogState(
+          () => errorText = '$e'.replaceFirst('Exception: ', ''),
+        );
+      }
+    }
+
     await showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
           title: const Text('加入云端画室'),
           content: SizedBox(
-            width: 380,
+            width: 390,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -458,9 +522,17 @@ class _HomePageState extends State<HomePage> {
                   controller: codeCtrl,
                   keyboardType: TextInputType.number,
                   decoration: InputDecoration(
-                    labelText: '输入 6 位房间码',
+                    labelText: '输入 6 位房间编号',
                     hintText: '如 839201',
                     errorText: errorText,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: passCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: '房间密码（公开房间留空）',
                   ),
                 ),
                 const SizedBox(height: 12),
@@ -468,7 +540,7 @@ class _HomePageState extends State<HomePage> {
                   const Padding(
                     padding: EdgeInsets.symmetric(vertical: 12),
                     child: Text(
-                      '当前暂无公开房间，可输入房间码或自己创建一个～',
+                      '当前暂无公开房间，可输入房间号或自己创建一个～',
                       style: TextStyle(fontSize: 12, color: AppTheme.textSecondary),
                     ),
                   )
@@ -482,29 +554,24 @@ class _HomePageState extends State<HomePage> {
                         final r = rooms[i];
                         return ListTile(
                           dense: true,
+                          leading: Icon(
+                            r.hasPassword ? Icons.lock_rounded : Icons.public_rounded,
+                            size: 18,
+                          ),
                           title: Text('${r.title}（${r.code}）'),
                           subtitle: Text(
                             '${r.playerCount}/${r.maxPlayers} 人 · ${r.category}',
                           ),
                           trailing: FilledButton.tonal(
-                            onPressed: () async {
-                              try {
-                                await widget.cloudService.connectRoom(r.code);
-                                if (!ctx.mounted) return;
-                                Navigator.of(ctx).pop();
-                                await _openStudio(
-                                  StudioMode.multiplayer,
-                                  matchConfig: MatchConfig(
-                                    maxPlayers: r.maxPlayers,
-                                    rounds: r.rounds,
-                                    drawSeconds: r.drawSeconds,
-                                    category: r.category,
-                                  ),
+                            onPressed: () {
+                              codeCtrl.text = r.code;
+                              if (r.hasPassword && passCtrl.text.trim().isEmpty) {
+                                setDialogState(
+                                  () => errorText = '该房间已加密，请在上方输入房间密码后再点加入',
                                 );
-                                await widget.cloudService.disconnect();
-                              } catch (e) {
-                                setDialogState(() => errorText = '$e');
+                                return;
                               }
+                              joinWithCode(ctx, setDialogState, r.code, passCtrl.text.trim());
                             },
                             child: const Text('加入'),
                           ),
@@ -521,29 +588,22 @@ class _HomePageState extends State<HomePage> {
               child: const Text('取消'),
             ),
             FilledButton(
-              onPressed: () async {
+              onPressed: () {
                 final code = codeCtrl.text.trim();
                 if (code.length < 4) {
-                  setDialogState(() => errorText = '请输入有效房间码');
+                  setDialogState(() => errorText = '请输入有效房间编号');
                   return;
                 }
-                try {
-                  await widget.cloudService.connectRoom(code);
-                  if (!ctx.mounted) return;
-                  Navigator.of(ctx).pop();
-                  await _openStudio(StudioMode.multiplayer);
-                  await widget.cloudService.disconnect();
-                } catch (e) {
-                  setDialogState(() => errorText = '加入失败：$e');
-                }
+                joinWithCode(ctx, setDialogState, code, passCtrl.text.trim());
               },
-              child: const Text('房间码加入'),
+              child: const Text('编号加入'),
             ),
           ],
         ),
       ),
     );
     codeCtrl.dispose();
+    passCtrl.dispose();
   }
 
   Future<void> _showSettingsDialog() async {
@@ -849,6 +909,76 @@ class _HomePageState extends State<HomePage> {
                   onPressed: _showAuthDialog,
                 ),
               ],
+            ),
+          ),
+          if (_homeFeed.notice.isNotEmpty)
+            Positioned(
+              top: 18,
+              left: 20,
+              child: ActionChip(
+                avatar: Icon(
+                  Icons.campaign_rounded,
+                  size: 16,
+                  color: colorScheme.primary,
+                ),
+                label: Text(_homeFeed.notice),
+                backgroundColor:
+                    colorScheme.surfaceContainerHigh.withValues(alpha: 0.85),
+                onPressed: _loadHomeFeed,
+              ),
+            ),
+          Positioned(
+            right: 20,
+            bottom: 18,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 520),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.end,
+                children: [
+                  if (_homeFeed.showPublicRooms)
+                    for (final r in _homeFeed.rooms.take(4))
+                      ActionChip(
+                        avatar: Icon(
+                          r.hasPassword ? Icons.lock_rounded : Icons.meeting_room_rounded,
+                          size: 15,
+                          color: colorScheme.primary,
+                        ),
+                        label: Text(
+                          '${r.code} · ${r.title} (${r.playerCount}/${r.maxPlayers})',
+                        ),
+                        backgroundColor:
+                            colorScheme.surfaceContainerHigh.withValues(alpha: 0.82),
+                        onPressed: () => _showJoinDialog(initialCode: r.code),
+                      ),
+                  if (_homeFeed.showFeaturedArt)
+                    for (final art in _homeFeed.featuredArtworks.take(4))
+                      ActionChip(
+                        avatar: const Icon(
+                          Icons.star_rounded,
+                          size: 16,
+                          color: Colors.amber,
+                        ),
+                        label: Text('精选：${art.word} · ${art.author}'),
+                        backgroundColor:
+                            colorScheme.surfaceContainerHigh.withValues(alpha: 0.82),
+                        onPressed: () {
+                          WebKeepAlive.ensureActive();
+                          final marks =
+                              ReviewReplayDialog.decodeMarks(art.strokesJson);
+                          showDialog<void>(
+                            context: context,
+                            builder: (_) => ReviewReplayDialog(
+                              title: '精选画作回放 · ${art.word}',
+                              subtitle: '作者：${art.author}',
+                              marks: marks,
+                            ),
+                          );
+                        },
+                      ),
+                ],
+              ),
             ),
           ),
           Positioned(

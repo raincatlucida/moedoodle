@@ -9,6 +9,7 @@ import '../../../../domain/models/stroke.dart';
 import '../../../core/app_theme.dart';
 import '../view_models/studio_view_model.dart';
 import 'dynamic_island_chat.dart';
+import 'review_replay_dialog.dart';
 import 'sketch_canvas.dart';
 
 class StudioPage extends StatelessWidget {
@@ -654,16 +655,38 @@ class StudioPage extends StatelessWidget {
                       ],
                     ),
                     const SizedBox(height: 8),
-                    if (viewModel.cloudRoomCode != null)
-                      Text(
-                        '☁️ 云端房间码：${viewModel.cloudRoomCode}',
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.bold,
-                          color: colorScheme.primary,
-                        ),
-                      )
-                    else if (viewModel.isHost)
+                    if (viewModel.cloudRoomCode != null) ...[
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '☁️ 房间编号：${viewModel.cloudRoomCode}',
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.bold,
+                                color: colorScheme.primary,
+                              ),
+                            ),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: () {
+                              final code = viewModel.cloudRoomCode!;
+                              final pwd = viewModel.cloudService?.currentRoomPassword ?? '';
+                              final link = '${Uri.base.origin}/?room=$code';
+                              final share = pwd.isNotEmpty
+                                  ? '来《喵朵朵》一起画画！房间编号：$code，密码：$pwd，直达链接：$link'
+                                  : '来《喵朵朵》一起画画！房间编号：$code，直达链接：$link';
+                              Clipboard.setData(ClipboardData(text: share));
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(content: Text('已复制房间编号与邀请链接')),
+                              );
+                            },
+                            icon: const Icon(Icons.share_rounded, size: 16),
+                            label: const Text('分享房间'),
+                          ),
+                        ],
+                      ),
+                    ] else if (viewModel.isHost)
                       Text(
                         '房主 IPv4：${viewModel.hostAddresses.join(' / ')}:${viewModel.settings.customPort}',
                         style: TextStyle(
@@ -737,68 +760,38 @@ class StudioPage extends StatelessWidget {
   Widget _buildReviewOverlay(BuildContext context) {
     final records = viewModel.reviewRecords;
     if (records.isEmpty) return const SizedBox.shrink();
-    final record = records[viewModel.reviewIndex.clamp(0, records.length - 1)];
-    final visibleMarks = viewModel.replayCount >= 0
-        ? record.marks.take(viewModel.replayCount).toList()
-        : record.marks;
+    final idx = viewModel.reviewIndex.clamp(0, records.length - 1);
+    final record = records[idx];
 
     return ColoredBox(
       color: Colors.black54,
       child: Center(
-        child: Container(
-          width: 540,
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: AppTheme.surface,
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: AppTheme.border),
-          ),
+        child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Row(
-                children: [
-                  Text(
-                    '复盘 · 第 ${record.round} 题 · ${record.word}',
-                    style: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  const Spacer(),
-                  IconButton(
-                    onPressed: viewModel.closeReview,
-                    icon: const Icon(Icons.close),
-                  ),
-                ],
+              ReviewReplayDialog(
+                key: ValueKey('${record.round}_${record.word}_$idx'),
+                title: '复盘 · 第 ${record.round} 题 · ${record.word}',
+                subtitle: '画手：${record.painter}（共 ${records.length} 题）',
+                marks: record.marks,
               ),
-              const SizedBox(height: 10),
-              SketchCanvas(
-                marks: visibleMarks,
-                activePoints: const [],
-                activeStyle: BrushStyle.round,
-                activeColor: AppTheme.textPrimary,
-                activeWidth: 7,
-                interactive: false,
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  OutlinedButton(
-                    onPressed: () => viewModel.toggleReplay(speedMultiplier: 1),
-                    child: Text(viewModel.replayCount >= 0 ? '停止回放' : '回放 1x'),
-                  ),
-                  const SizedBox(width: 8),
-                  OutlinedButton(
-                    onPressed: () => viewModel.toggleReplay(speedMultiplier: 2),
-                    child: const Text('2x 回放'),
-                  ),
-                  const Spacer(),
-                  FilledButton(
-                    onPressed: viewModel.closeReview,
-                    child: const Text('关闭'),
-                  ),
-                ],
+              if (records.length > 1)
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    for (var i = 0; i < records.length; i++)
+                      ChoiceChip(
+                        label: Text('第 ${i + 1} 题'),
+                        selected: i == idx,
+                        onSelected: (_) => viewModel.selectReviewIndex(i),
+                      ),
+                  ],
+                ),
+              const SizedBox(height: 6),
+              FilledButton.tonal(
+                onPressed: viewModel.closeReview,
+                child: const Text('返回画室'),
               ),
             ],
           ),

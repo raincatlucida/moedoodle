@@ -31,6 +31,7 @@ class CloudRoomSummary {
     required this.rounds,
     required this.drawSeconds,
     required this.category,
+    this.hasPassword = false,
   });
 
   final String code;
@@ -41,6 +42,7 @@ class CloudRoomSummary {
   final int rounds;
   final int drawSeconds;
   final String category;
+  final bool hasPassword;
 
   factory CloudRoomSummary.fromJson(Map<String, dynamic> json) {
     return CloudRoomSummary(
@@ -52,8 +54,60 @@ class CloudRoomSummary {
       rounds: (json['rounds'] as num?)?.toInt() ?? 2,
       drawSeconds: (json['drawSeconds'] as num?)?.toInt() ?? 75,
       category: (json['category'] as String?) ?? '全部',
+      hasPassword: (json['hasPassword'] as bool?) ?? false,
     );
   }
+}
+
+class CloudReviewItem {
+  const CloudReviewItem({
+    required this.id,
+    required this.mode,
+    required this.word,
+    required this.author,
+    required this.roomCode,
+    required this.strokesJson,
+    required this.featured,
+    required this.createdAt,
+  });
+
+  final int id;
+  final String mode;
+  final String word;
+  final String author;
+  final String roomCode;
+  final String strokesJson;
+  final bool featured;
+  final int createdAt;
+
+  factory CloudReviewItem.fromJson(Map<String, dynamic> json) {
+    return CloudReviewItem(
+      id: (json['id'] as num?)?.toInt() ?? 0,
+      mode: (json['mode'] as String?) ?? 'solo',
+      word: (json['word'] as String?) ?? '作品',
+      author: (json['author'] as String?) ?? '小画家',
+      roomCode: (json['roomCode'] as String?) ?? '',
+      strokesJson: (json['strokesJson'] as String?) ?? '[]',
+      featured: (json['featured'] as bool?) ?? false,
+      createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class CloudHomeFeed {
+  const CloudHomeFeed({
+    this.notice = '',
+    this.showPublicRooms = true,
+    this.showFeaturedArt = true,
+    this.rooms = const [],
+    this.featuredArtworks = const [],
+  });
+
+  final String notice;
+  final bool showPublicRooms;
+  final bool showFeaturedArt;
+  final List<CloudRoomSummary> rooms;
+  final List<CloudReviewItem> featuredArtworks;
 }
 
 /// 云端 Host 客户端：支持账号注册/登录、云端房间列表/开房及 WebSocket 实时对局同步。
@@ -90,13 +144,17 @@ class CloudMatchService {
     return base.replace(path: path, queryParameters: query);
   }
 
-  Uri _wsUri(String roomCode, String token) {
+  Uri _wsUri(String roomCode, String token, {String password = ''}) {
     final base = Uri.parse(serverUrl.trim());
     final scheme = base.scheme == 'https' ? 'wss' : 'ws';
     return base.replace(
       scheme: scheme,
       path: '/ws',
-      queryParameters: {'room': roomCode, 'token': token},
+      queryParameters: {
+        'room': roomCode,
+        'token': token,
+        if (password.isNotEmpty) 'password': password,
+      },
     );
   }
 
@@ -167,12 +225,15 @@ class CloudMatchService {
         .toList();
   }
 
+  String? currentRoomPassword;
+
   Future<CloudRoomSummary> createAndJoinRoom({
     required String title,
     required int maxPlayers,
     required int rounds,
     required int drawSeconds,
     required String category,
+    String password = '',
   }) async {
     final user = currentUser;
     if (user == null) {
@@ -186,6 +247,7 @@ class CloudMatchService {
       },
       body: jsonEncode({
         'title': title,
+        'password': password,
         'maxPlayers': maxPlayers,
         'rounds': rounds,
         'drawSeconds': drawSeconds,
@@ -197,19 +259,43 @@ class CloudMatchService {
       throw Exception(data['error'] ?? '创建房间失败');
     }
     final room = CloudRoomSummary.fromJson(data);
-    await connectRoom(room.code, asHost: true);
+    currentRoomPassword = password;
+    await connectRoom(room.code, asHost: true, password: password);
     return room;
   }
 
-  Future<void> connectRoom(String roomCode, {bool asHost = false}) async {
+  Future<CloudRoomSummary> verifyRoomPassword(
+    String roomCode, {
+    String password = '',
+  }) async {
+    final res = await http.post(
+      _apiUri('/api/rooms/verify'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({'code': roomCode, 'password': password}),
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) {
+      throw Exception(data['error'] ?? '进入房间失败');
+    }
+    return CloudRoomSummary.fromJson(data);
+  }
+
+  Future<void> connectRoom(
+    String roomCode, {
+    bool asHost = false,
+    String password = '',
+  }) async {
     final user = currentUser;
     if (user == null) {
       throw Exception('请先登录账号');
     }
     await disconnect();
     currentRoomCode = roomCode;
+    currentRoomPassword = password;
     isHost = asHost;
-    final ch = WebSocketChannel.connect(_wsUri(roomCode, user.token));
+    final ch = WebSocketChannel.connect(
+      _wsUri(roomCode, user.token, password: password),
+    );
     _channel = ch;
     _wsSub = ch.stream.listen(
       (raw) {
@@ -366,5 +452,110 @@ class CloudMatchService {
       final data = jsonDecode(res.body) as Map<String, dynamic>;
       throw Exception(data['error'] ?? '删除词条失败');
     }
+  }
+
+  Future<CloudHomeFeed> fetchHomeFeed() async {
+    final res = await http.get(_apiUri('/api/home-feed'));
+    if (res.statusCode != 200) return const CloudHomeFeed();
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    return CloudHomeFeed(
+      notice: (data['notice'] as String?) ?? '',
+      showPublicRooms: (data['showPublicRooms'] as bool?) ?? true,
+      showFeaturedArt: (data['showFeaturedArt'] as bool?) ?? true,
+      rooms: ((data['rooms'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(CloudRoomSummary.fromJson)
+          .toList(),
+      featuredArtworks: ((data['featuredArtworks'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(CloudReviewItem.fromJson)
+          .toList(),
+    );
+  }
+
+  Future<void> uploadReview({
+    required String mode,
+    required String word,
+    required String author,
+    required List<Map<String, dynamic>> marks,
+    String roomCode = '',
+  }) async {
+    if (marks.isEmpty) return;
+    await http.post(
+      _apiUri('/api/reviews'),
+      headers: _authHeaders,
+      body: jsonEncode({
+        'mode': mode,
+        'word': word,
+        'author': author,
+        'roomCode': roomCode,
+        'marks': marks,
+      }),
+    );
+  }
+
+  Future<Map<String, dynamic>> fetchAdminSettings() async {
+    final res = await http.get(
+      _apiUri('/api/admin/settings'),
+      headers: _authHeaders,
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) throw Exception(data['error'] ?? '获取配置失败');
+    return data;
+  }
+
+  Future<Map<String, dynamic>> saveAdminSettings({
+    required int maxSoloReviews,
+    required int maxMultiReviews,
+    required int maxRooms,
+    required bool showPublicRooms,
+    required bool showFeaturedArt,
+    required String notice,
+  }) async {
+    final res = await http.post(
+      _apiUri('/api/admin/settings'),
+      headers: _authHeaders,
+      body: jsonEncode({
+        'maxSoloReviews': maxSoloReviews,
+        'maxMultiReviews': maxMultiReviews,
+        'maxRooms': maxRooms,
+        'showPublicRooms': showPublicRooms,
+        'showFeaturedArt': showFeaturedArt,
+        'notice': notice,
+      }),
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) throw Exception(data['error'] ?? '保存配置失败');
+    return data;
+  }
+
+  Future<List<CloudReviewItem>> fetchAdminReviews() async {
+    final res = await http.get(
+      _apiUri('/api/admin/reviews'),
+      headers: _authHeaders,
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) throw Exception(data['error'] ?? '获取复盘失败');
+    return ((data['reviews'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(CloudReviewItem.fromJson)
+        .toList();
+  }
+
+  Future<void> toggleReviewFeatured(int id, bool featured) async {
+    final res = await http.post(
+      _apiUri('/api/admin/reviews/feature'),
+      headers: _authHeaders,
+      body: jsonEncode({'id': id, 'featured': featured}),
+    );
+    if (res.statusCode != 200) throw Exception('更新精选失败');
+  }
+
+  Future<void> deleteCloudReview(int id) async {
+    final res = await http.delete(
+      _apiUri('/api/admin/reviews', {'id': '$id'}),
+      headers: _authHeaders,
+    );
+    if (res.statusCode != 200) throw Exception('删除复盘失败');
   }
 }
