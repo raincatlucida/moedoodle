@@ -10,11 +10,15 @@ class CloudUser {
     required this.token,
     required this.username,
     required this.nickname,
+    this.role = 'user',
   });
 
   final String token;
   final String username;
   final String nickname;
+  final String role;
+
+  bool get isAdmin => role == 'admin';
 }
 
 class CloudRoomSummary {
@@ -118,6 +122,7 @@ class CloudMatchService {
       token: data['token'] as String,
       username: data['username'] as String,
       nickname: data['nickname'] as String,
+      role: (data['role'] as String?) ?? 'user',
     );
     currentUser = user;
     return user;
@@ -140,6 +145,7 @@ class CloudMatchService {
       token: data['token'] as String,
       username: data['username'] as String,
       nickname: data['nickname'] as String,
+      role: (data['role'] as String?) ?? 'user',
     );
     currentUser = user;
     return user;
@@ -247,5 +253,118 @@ class CloudMatchService {
   Future<void> dispose() async {
     await disconnect();
     await _messageController.close();
+  }
+
+  Map<String, String> get _authHeaders {
+    final token = currentUser?.token ?? '';
+    return {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer $token',
+    };
+  }
+
+  Future<Map<String, dynamic>> fetchAdminOverview() async {
+    final res = await http.get(
+      _apiUri('/api/admin/overview'),
+      headers: _authHeaders,
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) throw Exception(data['error'] ?? '获取概览失败');
+    return data;
+  }
+
+  Future<List<Map<String, dynamic>>> fetchAdminUsers() async {
+    final res = await http.get(
+      _apiUri('/api/admin/users'),
+      headers: _authHeaders,
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) throw Exception(data['error'] ?? '获取用户失败');
+    return ((data['users'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .toList();
+  }
+
+  Future<void> toggleUserBan(String username, bool banned) async {
+    final res = await http.post(
+      _apiUri('/api/admin/users/toggle-ban'),
+      headers: _authHeaders,
+      body: jsonEncode({'username': username, 'banned': banned}),
+    );
+    if (res.statusCode != 200) {
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      throw Exception(data['error'] ?? '操作失败');
+    }
+  }
+
+  Future<void> setUserRole(String username, String role) async {
+    final res = await http.post(
+      _apiUri('/api/admin/users/set-role'),
+      headers: _authHeaders,
+      body: jsonEncode({'username': username, 'role': role}),
+    );
+    if (res.statusCode != 200) {
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      throw Exception(data['error'] ?? '操作失败');
+    }
+  }
+
+  Future<void> closeRoom(String code) async {
+    final res = await http.post(
+      _apiUri('/api/admin/rooms/close'),
+      headers: _authHeaders,
+      body: jsonEncode({'code': code}),
+    );
+    if (res.statusCode != 200) {
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      throw Exception(data['error'] ?? '关闭房间失败');
+    }
+  }
+
+  Future<void> broadcastAnnouncement(String text) async {
+    final res = await http.post(
+      _apiUri('/api/admin/broadcast'),
+      headers: _authHeaders,
+      body: jsonEncode({'text': text}),
+    );
+    if (res.statusCode != 200) {
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      throw Exception(data['error'] ?? '发送公告失败');
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> fetchCloudWords() async {
+    final res = await http.get(
+      _apiUri('/api/admin/words'),
+      headers: _authHeaders,
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) throw Exception(data['error'] ?? '获取词库失败');
+    return ((data['words'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .toList();
+  }
+
+  Future<void> addCloudWord(String word, String category) async {
+    final res = await http.post(
+      _apiUri('/api/admin/words'),
+      headers: _authHeaders,
+      body: jsonEncode({'word': word, 'category': category}),
+    );
+    if (res.statusCode != 200) {
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      throw Exception(data['error'] ?? '添加词条失败');
+    }
+  }
+
+  Future<void> deleteCloudWord(int id) async {
+    final res = await http.delete(
+      _apiUri('/api/admin/words', {'id': '$id'}),
+      headers: _authHeaders,
+    );
+    if (res.statusCode != 200) {
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      throw Exception(data['error'] ?? '删除词条失败');
+    }
   }
 }

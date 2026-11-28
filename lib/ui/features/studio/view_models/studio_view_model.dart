@@ -446,6 +446,12 @@ class StudioViewModel extends ChangeNotifier {
         SoundFx.alert(enabled: settings.soundEnabled);
         pushSystemChat('⏰ 本轮答案：$word', '⏰ 答案：$word');
         notifyListeners();
+      case 'system_notice':
+        final notice = (msg['text'] as String?) ?? '';
+        if (notice.isNotEmpty) {
+          SoundFx.alert(enabled: settings.soundEnabled);
+          pushSystemChat(notice, notice);
+        }
       case 'results':
         matchState = matchState.copyWith(
           phase: MatchPhase.results,

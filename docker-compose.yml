@@ -1,0 +1,10 @@
+services:
+  moewdoodle:
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./server/data:/app/server/data
+    environment:
+      - PORT=8080
+    restart: unless-stopped

@@ -52,3 +52,4 @@ server/.dart_tool/
 server/data/*.db
 server/data/*.db-*
 _backup_godot/
+*.import

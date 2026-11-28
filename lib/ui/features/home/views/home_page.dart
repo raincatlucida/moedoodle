@@ -13,6 +13,7 @@ import '../../../../data/services/ipv4_match_service.dart';
 import '../../../../domain/models/match_state.dart';
 import '../../../../domain/models/review_session.dart';
 import '../../../core/app_theme.dart';
+import '../../admin/views/admin_page.dart';
 import '../../studio/view_models/studio_view_model.dart';
 import '../../studio/views/studio_page.dart';
 
@@ -792,28 +793,62 @@ class _HomePageState extends State<HomePage> {
           Positioned(
             top: 18,
             right: 20,
-            child: ActionChip(
-              avatar: Icon(
-                widget.cloudService.isLoggedIn
-                    ? Icons.verified_user_rounded
-                    : Icons.person_outline_rounded,
-                size: 16,
-                color: colorScheme.primary,
-              ),
-              label: Text(
-                widget.cloudService.isLoggedIn
-                    ? '${widget.cloudService.currentUser!.nickname}（切换）'
-                    : '登录 / 注册',
-                style: textTheme.labelMedium?.copyWith(
-                  color: colorScheme.onSurface,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (widget.cloudService.currentUser?.isAdmin == true) ...[
+                  ActionChip(
+                    avatar: Icon(
+                      Icons.admin_panel_settings_rounded,
+                      size: 16,
+                      color: colorScheme.primary,
+                    ),
+                    label: Text(
+                      '管理后台',
+                      style: textTheme.labelMedium?.copyWith(
+                        color: colorScheme.onSurface,
+                      ),
+                    ),
+                    backgroundColor:
+                        colorScheme.surfaceContainerHigh.withValues(alpha: 0.78),
+                    side: BorderSide(
+                      color: colorScheme.outlineVariant.withValues(alpha: 0.4),
+                    ),
+                    onPressed: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) =>
+                              AdminPage(cloudService: widget.cloudService),
+                        ),
+                      );
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                ActionChip(
+                  avatar: Icon(
+                    widget.cloudService.isLoggedIn
+                        ? Icons.verified_user_rounded
+                        : Icons.person_outline_rounded,
+                    size: 16,
+                    color: colorScheme.primary,
+                  ),
+                  label: Text(
+                    widget.cloudService.isLoggedIn
+                        ? '${widget.cloudService.currentUser!.nickname}（切换）'
+                        : '登录 / 注册',
+                    style: textTheme.labelMedium?.copyWith(
+                      color: colorScheme.onSurface,
+                    ),
+                  ),
+                  backgroundColor:
+                      colorScheme.surfaceContainerHigh.withValues(alpha: 0.78),
+                  side: BorderSide(
+                    color: colorScheme.outlineVariant.withValues(alpha: 0.4),
+                  ),
+                  onPressed: _showAuthDialog,
                 ),
-              ),
-              backgroundColor:
-                  colorScheme.surfaceContainerHigh.withValues(alpha: 0.78),
-              side: BorderSide(
-                color: colorScheme.outlineVariant.withValues(alpha: 0.4),
-              ),
-              onPressed: _showAuthDialog,
+              ],
             ),
           ),
           Positioned(

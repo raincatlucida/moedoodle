@@ -97,6 +97,7 @@ class MoewDoodleCloudServer {
   HttpServer? _server;
   final Map<String, _CloudRoom> _rooms = {};
   final Random _rng = Random.secure();
+  final DateTime _startedAt = DateTime.now();
 
   void initDb() {
     File(dbPath).parent.createSync(recursive: true);
@@ -108,13 +109,45 @@ class MoewDoodleCloudServer {
         nickname TEXT NOT NULL,
         salt TEXT NOT NULL,
         password_hash TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'user',
+        banned INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       );
     ''');
+    // 兼容旧版数据库字段迁移。
+    final cols = _db
+        .select('PRAGMA table_info(users)')
+        .map((r) => r['name'] as String)
+        .toSet();
+    if (!cols.contains('role')) {
+      _db.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'");
+    }
+    if (!cols.contains('banned')) {
+      _db.execute('ALTER TABLE users ADD COLUMN banned INTEGER NOT NULL DEFAULT 0');
+    }
+
     _db.execute('''
       CREATE TABLE IF NOT EXISTS sessions (
         token TEXT PRIMARY KEY,
         username TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+    ''');
+    _db.execute('''
+      CREATE TABLE IF NOT EXISTS word_bank (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        word TEXT NOT NULL UNIQUE,
+        category TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+    ''');
+    _db.execute('''
+      CREATE TABLE IF NOT EXISTS match_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_code TEXT NOT NULL,
+        title TEXT NOT NULL,
+        player_count INTEGER NOT NULL,
+        winner TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
     ''');
@@ -136,7 +169,7 @@ class MoewDoodleCloudServer {
     if (token == null || token.isEmpty) return null;
     final rows = _db.select(
       '''
-      SELECT u.username, u.nickname
+      SELECT u.username, u.nickname, u.role, u.banned
       FROM sessions s
       JOIN users u ON u.username = s.username
       WHERE s.token = ?
@@ -146,9 +179,11 @@ class MoewDoodleCloudServer {
     );
     if (rows.isEmpty) return null;
     final row = rows.first;
+    if ((row['banned'] as int? ?? 0) != 0) return null;
     return {
       'username': row['username'] as String,
       'nickname': row['nickname'] as String,
+      'role': row['role'] as String,
     };
   }
 
@@ -188,7 +223,7 @@ class MoewDoodleCloudServer {
 
   void _setCors(HttpResponse res) {
     res.headers.set('Access-Control-Allow-Origin', '*');
-    res.headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.headers.set('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     res.headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   }
 
@@ -241,12 +276,16 @@ class MoewDoodleCloudServer {
           await _sendJson(req.response, 409, {'error': '该用户名已存在'});
           return;
         }
+        // 首位注册用户自动成为管理员（方便开箱即用后台管控）。
+        final countRow = _db.select('SELECT COUNT(*) AS c FROM users').first;
+        final isFirstUser = (countRow['c'] as int? ?? 0) == 0;
+        final role = isFirstUser ? 'admin' : 'user';
         final salt = _randomHex(16);
         final hash = _hashPassword(password, salt);
         final now = DateTime.now().millisecondsSinceEpoch;
         _db.execute(
-          'INSERT INTO users (username, nickname, salt, password_hash, created_at) VALUES (?, ?, ?, ?, ?)',
-          [username, nickname, salt, hash, now],
+          'INSERT INTO users (username, nickname, salt, password_hash, role, banned, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)',
+          [username, nickname, salt, hash, role, now],
         );
         final token = _randomHex(24);
         _db.execute(
@@ -257,6 +296,7 @@ class MoewDoodleCloudServer {
           'token': token,
           'username': username,
           'nickname': nickname,
+          'role': role,
         });
         return;
       }
@@ -266,7 +306,7 @@ class MoewDoodleCloudServer {
         final username = (body['username'] as String? ?? '').trim();
         final password = (body['password'] as String? ?? '');
         final rows = _db.select(
-          'SELECT username, nickname, salt, password_hash FROM users WHERE username = ? LIMIT 1',
+          'SELECT username, nickname, salt, password_hash, role, banned FROM users WHERE username = ? LIMIT 1',
           [username],
         );
         if (rows.isEmpty) {
@@ -274,6 +314,10 @@ class MoewDoodleCloudServer {
           return;
         }
         final row = rows.first;
+        if ((row['banned'] as int? ?? 0) != 0) {
+          await _sendJson(req.response, 403, {'error': '该账号已被管理员封禁'});
+          return;
+        }
         final expected = row['password_hash'] as String;
         final actual = _hashPassword(password, row['salt'] as String);
         if (expected != actual) {
@@ -290,6 +334,7 @@ class MoewDoodleCloudServer {
           'token': token,
           'username': row['username'],
           'nickname': row['nickname'],
+          'role': row['role'],
         });
         return;
       }
@@ -343,10 +388,188 @@ class MoewDoodleCloudServer {
         return;
       }
 
+      if (path.startsWith('/api/admin/')) {
+        await _handleAdminApi(req, path);
+        return;
+      }
+
       await _sendJson(req.response, 404, {'error': 'Not Found'});
     } catch (e) {
       await _sendJson(req.response, 500, {'error': '服务器异常：$e'});
     }
+  }
+
+  Future<void> _handleAdminApi(HttpRequest req, String path) async {
+    final user = _authenticate(_bearerToken(req));
+    if (user == null) {
+      await _sendJson(req.response, 401, {'error': '未登录'});
+      return;
+    }
+    if (user['role'] != 'admin') {
+      await _sendJson(req.response, 403, {'error': '需要管理员权限'});
+      return;
+    }
+
+    if (req.method == 'GET' && path == '/api/admin/overview') {
+      final totalUsers =
+          _db.select('SELECT COUNT(*) AS c FROM users').first['c'] as int? ?? 0;
+      final totalWords =
+          _db.select('SELECT COUNT(*) AS c FROM word_bank').first['c'] as int? ??
+              0;
+      final totalMatches =
+          _db.select('SELECT COUNT(*) AS c FROM match_logs').first['c'] as int? ??
+              0;
+      final onlinePlayers =
+          _rooms.values.fold<int>(0, (sum, r) => sum + r.members.length);
+      await _sendJson(req.response, 200, {
+        'totalUsers': totalUsers,
+        'activeRooms': _rooms.length,
+        'onlinePlayers': onlinePlayers,
+        'totalWords': totalWords,
+        'totalMatches': totalMatches,
+        'uptimeSeconds': DateTime.now().difference(_startedAt).inSeconds,
+        'rooms': _rooms.values.map((r) => r.toSummaryJson()).toList(),
+      });
+      return;
+    }
+
+    if (req.method == 'GET' && path == '/api/admin/users') {
+      final rows = _db.select(
+        'SELECT id, username, nickname, role, banned, created_at FROM users ORDER BY id ASC',
+      );
+      await _sendJson(req.response, 200, {
+        'users': [
+          for (final r in rows)
+            {
+              'id': r['id'],
+              'username': r['username'],
+              'nickname': r['nickname'],
+              'role': r['role'],
+              'banned': (r['banned'] as int? ?? 0) != 0,
+              'createdAt': r['created_at'],
+            },
+        ],
+      });
+      return;
+    }
+
+    if (req.method == 'POST' && path == '/api/admin/users/toggle-ban') {
+      final body = await _readJsonBody(req);
+      final target = (body['username'] as String? ?? '').trim();
+      final banned = body['banned'] == true ? 1 : 0;
+      if (target == user['username']) {
+        await _sendJson(req.response, 400, {'error': '不能封禁当前管理员自己'});
+        return;
+      }
+      _db.execute('UPDATE users SET banned = ? WHERE username = ?', [banned, target]);
+      if (banned == 1) {
+        _db.execute('DELETE FROM sessions WHERE username = ?', [target]);
+        for (final room in _rooms.values) {
+          final kicked =
+              room.members.where((m) => m.username == target).toList();
+          for (final m in kicked) {
+            try {
+              m.socket.close(4003, 'Banned by admin');
+            } catch (_) {}
+            room.members.remove(m);
+          }
+          if (kicked.isNotEmpty) room.broadcastRoster();
+        }
+      }
+      await _sendJson(req.response, 200, {'ok': true});
+      return;
+    }
+
+    if (req.method == 'POST' && path == '/api/admin/users/set-role') {
+      final body = await _readJsonBody(req);
+      final target = (body['username'] as String? ?? '').trim();
+      final role = body['role'] == 'admin' ? 'admin' : 'user';
+      _db.execute('UPDATE users SET role = ? WHERE username = ?', [role, target]);
+      await _sendJson(req.response, 200, {'ok': true});
+      return;
+    }
+
+    if (req.method == 'POST' && path == '/api/admin/rooms/close') {
+      final body = await _readJsonBody(req);
+      final code = (body['code'] as String? ?? '').trim();
+      final room = _rooms.remove(code);
+      if (room != null) {
+        room.broadcast({
+          'type': 'system_notice',
+          'text': '🛑 该画室已被管理员关闭',
+        });
+        for (final m in List<_RoomMember>.from(room.members)) {
+          try {
+            await m.socket.close(4000, 'Closed by admin');
+          } catch (_) {}
+        }
+      }
+      await _sendJson(req.response, 200, {'ok': true});
+      return;
+    }
+
+    if (req.method == 'POST' && path == '/api/admin/broadcast') {
+      final body = await _readJsonBody(req);
+      final text = (body['text'] as String? ?? '').trim();
+      if (text.isEmpty) {
+        await _sendJson(req.response, 400, {'error': '公告内容不能为空'});
+        return;
+      }
+      for (final room in _rooms.values) {
+        room.broadcast({
+          'type': 'system_notice',
+          'text': '📢 管理员公告：$text',
+        });
+      }
+      await _sendJson(req.response, 200, {'ok': true, 'roomsNotified': _rooms.length});
+      return;
+    }
+
+    if (req.method == 'GET' && path == '/api/admin/words') {
+      final rows = _db.select(
+        'SELECT id, word, category, created_at FROM word_bank ORDER BY id DESC',
+      );
+      await _sendJson(req.response, 200, {
+        'words': [
+          for (final r in rows)
+            {
+              'id': r['id'],
+              'word': r['word'],
+              'category': r['category'],
+            },
+        ],
+      });
+      return;
+    }
+
+    if (req.method == 'POST' && path == '/api/admin/words') {
+      final body = await _readJsonBody(req);
+      final word = (body['word'] as String? ?? '').trim();
+      final category = (body['category'] as String? ?? '自定义').trim();
+      if (word.isEmpty) {
+        await _sendJson(req.response, 400, {'error': '词语不能为空'});
+        return;
+      }
+      _db.execute(
+        'INSERT OR REPLACE INTO word_bank (word, category, created_at) VALUES (?, ?, ?)',
+        [word, category.isEmpty ? '自定义' : category, DateTime.now().millisecondsSinceEpoch],
+      );
+      await _sendJson(req.response, 200, {'ok': true});
+      return;
+    }
+
+    if (req.method == 'DELETE' && path == '/api/admin/words') {
+      final id = int.tryParse(req.uri.queryParameters['id'] ?? '');
+      if (id == null) {
+        await _sendJson(req.response, 400, {'error': '缺少词条 id'});
+        return;
+      }
+      _db.execute('DELETE FROM word_bank WHERE id = ?', [id]);
+      await _sendJson(req.response, 200, {'ok': true});
+      return;
+    }
+
+    await _sendJson(req.response, 404, {'error': 'Not Found'});
   }
 
   Future<void> _handleWebSocket(HttpRequest req) async {
@@ -405,6 +628,20 @@ class MoewDoodleCloudServer {
                     (item['hasGuessed'] as bool?) ?? target.hasGuessed;
               }
             }
+          } else if (type == 'results' && member.isHost) {
+            final sorted = List<_RoomMember>.from(room.members)
+              ..sort((a, b) => b.score.compareTo(a.score));
+            final winner = sorted.isNotEmpty ? sorted.first.nickname : '';
+            _db.execute(
+              'INSERT INTO match_logs (room_code, title, player_count, winner, created_at) VALUES (?, ?, ?, ?, ?)',
+              [
+                room.code,
+                room.title,
+                room.members.length,
+                winner,
+                DateTime.now().millisecondsSinceEpoch,
+              ],
+            );
           }
           room.broadcast(msg, excludeId: member.id);
         } catch (_) {}
@@ -436,7 +673,7 @@ class MoewDoodleCloudServer {
       return;
     }
 
-    var rel = req.uri.path == '/' ? '/index.html' : req.uri.path;
+    final rel = req.uri.path == '/' ? '/index.html' : req.uri.path;
     final target = File('${webBuildDir.path}$rel');
     final file = target.existsSync()
         ? target
