@@ -15,9 +15,9 @@
     <nav aria-label="主导航">
       <div class="nav-pages">
         <button id="lobby-link" class="quiet">画室大厅</button>
-        <button id="review-link" class="quiet">复盘</button>
+        <button id="review-link" class="quiet">历史</button>
         <button id="leaderboard-link" class="quiet">积分榜</button>
-        <button id="admin-link" class="quiet">管理后台</button>
+        <button id="admin-link" class="quiet" hidden>管理后台</button>
       </div>
       <div class="nav-settings">
         <button id="settings-link" class="quiet">设置</button>
@@ -27,55 +27,72 @@
   </header>
   <main>
     <section id="lobby">
-      <div class="hero">
-        <div class="hero-inner">
+      <div class="hero-artwork">
+        <div class="hero-art" aria-hidden="true"></div>
+        <button id="art-credit" type="button" title="切换下一幅背景"></button>
+      </div>
+      <div class="lobby-stage">
+        <div class="lobby-hero-card">
+          <p class="eyebrow">MOEWDOODLE STUDIO</p>
           <h1>喵朵朵</h1>
-          <div class="actions">
-            <button id="create-link" class="primary">创建画室</button>
-            <button id="practice-link">自由试画</button>
-            <button id="solo-link">单人抽题</button>
-            <button id="join-link">加入好友</button>
+          <p class="hero-subtitle">联机你画我猜 · 茶绘共画 · 单人抽题练习</p>
+          <div class="hero-grid-actions">
+            <button id="create-link" class="entry-card primary">
+              <strong>创建画室</strong>
+              <span>邀请好友开房对局或共画</span>
+            </button>
+            <button id="practice-link" class="entry-card">
+              <strong>自由试画</strong>
+              <span>随时落笔创作与保存笔迹</span>
+            </button>
+            <button id="solo-link" class="entry-card">
+              <strong>单人抽题</strong>
+              <span>限时随机出题快速练习</span>
+            </button>
+            <button id="join-link" class="entry-card">
+              <strong>加入好友</strong>
+              <span>输入 6 位画室号直达房间</span>
+            </button>
           </div>
         </div>
-        <div class="hero-artwork">
-          <div class="hero-art" aria-hidden="true"></div>
-          <button id="art-credit" type="button" title="切换下一幅背景"></button>
-        </div>
-      </div>
-      <div class="lobby-content">
-        <div id="announcement" class="notice announcement" hidden></div>
-        <section id="featured-shelf" class="lobby-panel" hidden>
-          <h2>精选画作</h2>
-          <ul id="featured-cards" class="room-list"></ul>
-        </section>
-        <div class="lobby-grid">
-          <section class="lobby-panel">
+        <div class="lobby-float-col">
+          <div id="announcement" class="notice announcement" hidden></div>
+          <section id="featured-shelf" class="lobby-panel glass-panel" hidden>
+            <h2>精选画作</h2>
+            <ul id="featured-cards" class="room-list"></ul>
+          </section>
+          <section class="lobby-panel glass-panel">
             <div class="section-head">
               <h2>在线画室</h2>
               <button id="refresh-rooms" class="quiet">刷新</button>
             </div>
             <ul id="rooms" class="room-list"></ul>
           </section>
-          <dialog id="join-dialog" class="join-panel">
-            <div class="section-head"><h2>加入画室</h2><button data-close="join-dialog" class="quiet" aria-label="关闭">✕</button></div>
-            <form id="join-form">
-              <label>画室号<input name="room" required maxlength="6" pattern="[A-Za-z2-9]{6}" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="6 位画室号"></label>
-              <label>密码（可选）<input name="password" type="password" maxlength="64" autocomplete="off"></label>
-              <button type="submit" class="primary">加入画室</button>
-            </form>
-            <ul id="join-rooms" aria-label="公开画室" class="room-list"></ul>
-          </dialog>
         </div>
       </div>
+      <dialog id="join-dialog" class="join-panel">
+        <div class="section-head"><h2>加入画室</h2><button data-close="join-dialog" class="quiet" aria-label="关闭">✕</button></div>
+        <form id="join-form">
+          <label>画室号<input name="room" required maxlength="6" pattern="[A-Za-z2-9]{6}" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="6 位画室号"></label>
+          <label>密码（可选）<input name="password" type="password" maxlength="64" autocomplete="off"></label>
+          <button type="submit" class="primary">加入画室</button>
+        </form>
+        <ul id="join-rooms" aria-label="公开画室" class="room-list"></ul>
+      </dialog>
     </section>
+
     <section id="studio" hidden>
       <div id="chat-island" class="chat-island" hidden>
-        <button id="chat-toggle" class="chat-toggle" aria-controls="chat-panel" aria-expanded="false"><span aria-hidden="true">◉</span><span id="chat-summary" aria-live="polite">聊天</span><span id="chat-unread" hidden></span></button>
+        <button id="chat-toggle" class="chat-toggle" aria-controls="chat-panel" aria-expanded="false">
+          <span class="island-dot" aria-hidden="true"></span>
+          <span id="chat-summary" aria-live="polite">聊天与弹幕</span>
+          <span id="chat-unread" hidden></span>
+        </button>
         <div id="chat-panel" class="panel" hidden>
-          <div class="section-head"><h2>聊天与动态</h2><button id="chat-close" class="quiet">收起</button></div>
+          <div class="section-head"><h2 id="chat-panel-title">聊天与弹幕</h2><button id="chat-close" class="quiet">收起</button></div>
           <ol id="messages" class="chat" role="log" aria-live="polite"></ol>
           <form id="chat-form" class="chat-form">
-            <input name="message" maxlength="240" autocomplete="off" aria-label="猜答案或发消息" placeholder="猜答案或发消息" required>
+            <input name="message" maxlength="240" autocomplete="off" aria-label="猜答案或发弹幕" placeholder="猜答案或发弹幕" required>
             <button type="submit">发送</button>
           </form>
         </div>
@@ -83,7 +100,7 @@
       <div class="studio-heading">
         <div><p id="room-mode" class="eyebrow"></p><h1 id="room-title"></h1></div>
         <div class="actions">
-          <button id="studio-preferences" class="quiet" title="偏好设置" aria-label="偏好设置">⚙</button>
+          <button id="studio-preferences" class="quiet" title="设置" aria-label="设置">⚙</button>
           <button id="room-settings" class="quiet" hidden>画室设置</button>
           <button id="invite" class="quiet">复制邀请</button>
           <button id="leave" class="quiet">回大厅</button>
@@ -127,35 +144,47 @@
         </div>
         <div class="studio-sidebar">
           <section class="pen-panel panel" aria-label="画笔设置">
-            <h2>画笔</h2>
+            <div class="section-head">
+              <h2>画笔</h2>
+              <div class="pen-quick-actions">
+                <button id="pick" class="icon-btn quiet" aria-label="吸管取色" aria-pressed="false" title="吸管 (I)"></button>
+                <button id="undo" class="icon-btn quiet" aria-label="撤销" title="撤销 (Ctrl/⌘+Z)"></button>
+                <button id="redo" class="icon-btn quiet" aria-label="重做" title="重做 (Shift+Ctrl/⌘+Z)"></button>
+                <button id="solo-next" class="primary compact-btn" hidden>下一题</button>
+              </div>
+            </div>
             <div class="tools" aria-label="绘画工具">
               <div id="brush-icons" class="brush-icons" role="group" aria-label="笔刷"></div>
-              <div id="quick-palette" class="quick-palette" role="group" aria-label="常用颜色"></div>
-              <div class="tool-inline">
-                <label class="color-label" title="自定义颜色">颜色<input id="pen-color" type="color" value="#152633"></label>
-                <label class="width-label">粗细<input id="pen-width" type="range" min="1" max="80" value="7"><output id="pen-width-value">7</output></label>
+              <div class="palette-row">
+                <div id="quick-palette" class="quick-palette" role="group" aria-label="常用颜色"></div>
+                <label class="color-picker-wrap" title="自定义颜色">
+                  <input id="pen-color" type="color" value="#152633" aria-label="自定义颜色">
+                </label>
               </div>
-              <div class="tool-inline">
-                <button id="pick" class="quiet" aria-label="吸管取色" aria-pressed="false" title="吸管 (I)"></button>
-                <button id="undo" class="quiet" aria-label="撤销" title="撤销 (Ctrl/⌘+Z)"></button>
-                <button id="redo" class="quiet" aria-label="重做" title="重做 (Shift+Ctrl/⌘+Z)"></button>
-                <button id="solo-next" class="primary" hidden>下一题</button>
-              </div>
+              <label class="width-label">
+                <span>粗细</span>
+                <input id="pen-width" type="range" min="1" max="80" value="7">
+                <output id="pen-width-value">7</output>
+              </label>
               <details class="tool-overflow">
-                <summary>更多工具</summary>
+                <summary>画布与导出</summary>
                 <div class="tool-options">
-                  <button id="clear" class="quiet">清空画布</button>
-                  <button id="export" class="quiet">导出 PNG</button>
-                  <label>导出底色<select id="export-background"><option value="white">白底</option><option value="dark">暗底</option></select></label>
-                  <button id="save-review" class="quiet" hidden>保存复盘</button>
-                  <button id="import-board" class="quiet" hidden>导入笔迹</button>
-                  <input id="board-file" type="file" accept=".json,application/json" hidden>
-                  <button id="export-board" class="quiet" hidden>导出笔迹</button>
-                  <label>辅助线<select id="guides"><option value="none">关闭</option><option value="thirds">三分构图</option><option value="symmetry">中心对称</option><option value="perspective">一点透视</option></select></label>
-                  <div class="tool-inline">
+                  <div class="tool-grid-btns">
+                    <button id="clear" class="quiet">清空画布</button>
+                    <button id="export" class="quiet">导出 PNG</button>
+                    <button id="save-review" class="quiet" hidden>保存复盘</button>
+                    <button id="import-board" class="quiet" hidden>导入笔迹</button>
+                    <input id="board-file" type="file" accept=".json,application/json" hidden>
+                    <button id="export-board" class="quiet" hidden>导出笔迹</button>
+                  </div>
+                  <div class="tool-select-row">
+                    <label>底色<select id="export-background"><option value="white">白底</option><option value="dark">暗底</option></select></label>
+                    <label>辅助线<select id="guides"><option value="none">关闭</option><option value="thirds">三分构图</option><option value="symmetry">中心对称</option><option value="perspective">一点透视</option></select></label>
+                  </div>
+                  <div class="tool-zoom-row">
                     <button id="zoom-out" class="quiet" aria-label="缩小画板" title="缩小">−</button>
-                    <button id="zoom-in" class="quiet" aria-label="放大画板" title="放大">＋</button>
                     <button id="reset-view" class="quiet">复原</button>
+                    <button id="zoom-in" class="quiet" aria-label="放大画板" title="放大">＋</button>
                     <button id="hand-mode" class="quiet" aria-pressed="false">抓手</button>
                   </div>
                 </div>
@@ -164,7 +193,7 @@
           </section>
           <aside id="room-sidebar">
             <div class="panel">
-              <div class="section-head"><h2>记分板</h2></div>
+              <div class="section-head"><h2 id="scoreboard-title">记分板</h2></div>
               <ul id="players" class="players"></ul>
               <div class="room-actions">
                 <button id="toggle-host-draw" class="quiet" hidden>仅房主画</button>
@@ -178,19 +207,86 @@
         </div>
       </div>
     </section>
+
     <section id="reviews" class="page" hidden>
-      <div class="section-head"><h1>复盘历史</h1><label>来源<select id="review-source"><option value="all">全部记录</option><option value="local">本机复盘</option><option value="featured">云端精选</option></select></label></div>
+      <div class="section-head"><h1>历史记录</h1><label>来源<select id="review-source"><option value="all">全部记录</option><option value="local">本机记录</option><option value="featured">云端精选</option></select></label></div>
       <ul id="review-list" class="room-list"></ul>
       <p id="review-count" role="status"></p>
       <button id="review-more" class="quiet" hidden>加载更多</button>
     </section>
+
+    <section id="settings" class="page miuix-page" hidden>
+      <div class="miuix-header">
+        <button id="settings-back" class="miuix-back" type="button">‹ 返回</button>
+        <h1>设置</h1>
+      </div>
+      <div class="miuix-sections">
+        <section class="miuix-group" aria-label="外观与画布">
+          <h2 class="miuix-group-title">外观与画布</h2>
+          <div class="miuix-card">
+            <label class="miuix-row">
+              <span><strong>深色界面</strong><small>切换系统与面板深浅外观</small></span>
+              <input id="settings-dark" class="miuix-switch" type="checkbox">
+            </label>
+            <label class="miuix-row">
+              <span><strong>护眼暗色画纸</strong><small>仅改变本地画纸底色，不影响实际笔色</small></span>
+              <input id="dark-paper" class="miuix-switch" type="checkbox">
+            </label>
+            <label class="miuix-row">
+              <span><strong>减少动画</strong><small>关闭背景轮播与界面过渡动效</small></span>
+              <input id="reduce-motion" class="miuix-switch" type="checkbox">
+            </label>
+          </div>
+        </section>
+        <section class="miuix-group" aria-label="作画与交互">
+          <h2 class="miuix-group-title">作画与交互</h2>
+          <div class="miuix-card">
+            <label class="miuix-row">
+              <span><strong>音效反馈</strong><small>回合切换、猜中与提示音</small></span>
+              <input id="settings-sound" class="miuix-switch" type="checkbox">
+            </label>
+            <label class="miuix-row">
+              <span><strong>仅用触控笔落笔</strong><small>开启后手指触摸仅用于缩放与平移</small></span>
+              <input id="pen-only" class="miuix-switch" type="checkbox">
+            </label>
+            <label id="wake-lock-setting" class="miuix-row" hidden>
+              <span><strong>作画时保持屏幕常亮</strong><small>防止长时间绘制自动息屏</small></span>
+              <input id="wake-lock" class="miuix-switch" type="checkbox">
+            </label>
+          </div>
+        </section>
+        <section id="settings-security" class="miuix-group" aria-label="账号安全" hidden>
+          <h2 class="miuix-group-title">账号安全</h2>
+          <div class="miuix-card miuix-form-card">
+            <form id="email-form" class="miuix-form">
+              <label>绑定邮箱<input name="email" type="email" required maxlength="254" placeholder="name@example.com"></label>
+              <small id="email-status"></small>
+              <button type="submit" class="miuix-btn">保存邮箱</button>
+            </form>
+            <form id="verify-email-form" class="miuix-form" hidden>
+              <div class="miuix-form-actions">
+                <button id="request-email-code" type="button" class="miuix-btn secondary">发送验证邮件</button>
+              </div>
+              <label>邮箱验证码<input name="token" maxlength="128" autocomplete="one-time-code" required placeholder="输入收到的验证码"></label>
+              <button type="submit" class="miuix-btn">验证邮箱</button>
+            </form>
+            <form id="password-form" class="miuix-form">
+              <label>当前密码<input name="current" type="password" autocomplete="current-password" required maxlength="128"></label>
+              <label>新密码<input name="replacement" type="password" autocomplete="new-password" required minlength="8" maxlength="128"></label>
+              <button type="submit" class="miuix-btn">更换密码</button>
+            </form>
+          </div>
+        </section>
+      </div>
+    </section>
+
     <section id="admin" class="page" hidden>
       <h1>画室管理</h1>
       <nav id="admin-tabs" class="actions" aria-label="管理功能">
         <button data-admin="rooms" aria-pressed="true">房间与公告</button>
         <button data-admin="users" aria-pressed="false">用户管理</button>
         <button data-admin="words" aria-pressed="false">云端词库</button>
-        <button data-admin="reviews" aria-pressed="false">复盘与精选</button>
+        <button data-admin="reviews" aria-pressed="false">历史与精选</button>
         <button data-admin="data" aria-pressed="false">数据管理</button>
         <button data-admin="settings" aria-pressed="false">服务配置</button>
       </nav>
@@ -242,36 +338,6 @@
       <label>别名<input name="alias" maxlength="30"></label>
       <label>线索<input name="hint" maxlength="100"></label>
       <button type="submit" class="primary">提交建议</button>
-    </form>
-  </dialog>
-  <dialog id="settings-dialog">
-    <div class="section-head"><h2>画室偏好</h2><button data-close="settings-dialog" class="quiet" aria-label="关闭">✕</button></div>
-    <div class="dialog-form">
-      <label><span><input id="settings-dark" type="checkbox"> 深色界面</span></label>
-      <label><span><input id="dark-paper" type="checkbox"> 护眼暗色画纸</span></label>
-      <label><span><input id="settings-sound" type="checkbox"> 音效反馈</span></label>
-      <label><span><input id="pen-only" type="checkbox"> 仅用触控笔落笔</span></label>
-      <label><span><input id="reduce-motion" type="checkbox"> 减少动画</span></label>
-      <label id="wake-lock-setting" hidden><span><input id="wake-lock" type="checkbox"> 作画时保持屏幕常亮</span></label>
-    </div>
-    <form id="nickname-form" class="dialog-form" hidden>
-      <label>昵称<input name="name" maxlength="24" required></label>
-      <button type="submit">保存昵称</button>
-    </form>
-    <form id="email-form" class="dialog-form" hidden>
-      <label>邮箱<input name="email" type="email" required maxlength="254"></label>
-      <small id="email-status"></small>
-      <button type="submit">绑定邮箱</button>
-    </form>
-    <form id="verify-email-form" class="dialog-form" hidden>
-      <button id="request-email-code" type="button">发送验证邮件</button>
-      <label>验证码<input name="token" maxlength="128" autocomplete="one-time-code" required></label>
-      <button type="submit">验证邮箱</button>
-    </form>
-    <form id="password-form" class="dialog-form" hidden>
-      <label>当前密码<input name="current" type="password" autocomplete="current-password" required maxlength="128"></label>
-      <label>新密码<input name="replacement" type="password" autocomplete="new-password" required minlength="8" maxlength="128"></label>
-      <button type="submit">更换密码</button>
     </form>
   </dialog>
   <dialog id="leaderboard-dialog">

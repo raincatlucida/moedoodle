@@ -10,13 +10,15 @@ import { createReplayController, type ExerciseRecord } from './replay.js'
 import { modeLabels, type ChatLine, type Command, type Review, type RoomConfig, type RoomEditableConfig, type RoomEvent, type RoomPreset, type RoomState, type RoomSummary, type User } from '../shared/protocol.js'
 
 const canvas = el<HTMLCanvasElement>('drawing')
-const mainViews = ['lobby', 'studio', 'reviews', 'admin'] as const
+const mainViews = ['lobby', 'studio', 'reviews', 'admin', 'settings'] as const
 const lastRoomKey = 'moew-active-room'
 
 let user: User | null = null
+let setupAvailable = false
 let pendingLogin: (() => void) | undefined
 let state: RoomState | null = null
 let view: typeof mainViews[number] = 'lobby'
+let settingsReturn: typeof mainViews[number] = 'lobby'
 let studioMode: 'online' | 'practice' | 'solo' | 'replay' = 'online'
 let exercise: { words: string[]; index: number; seconds: number; deadline: number; records: ExerciseRecord[] } | undefined
 let finishedExercise: LocalReview | undefined
@@ -74,9 +76,14 @@ const admin = setupAdmin({
   reloadHome: () => loadHome(),
 })
 
+function updateAdminVisibility() {
+  button('admin-link').hidden = !(user?.role === 'admin' || setupAvailable)
+}
+
 function updateUser(account: User | null) {
   user = account
   button('user-link').textContent = account?.name ?? '登录'
+  updateAdminVisibility()
 }
 
 function requireUser(action: () => void) {
@@ -188,8 +195,49 @@ function setChatOpen(open: boolean) {
   }
 }
 
+function pushIslandNotice(name: string, text: string, from: string | null = null) {
+  const id = Date.now() + Math.random()
+  const line: ChatLine = { id, from, name, text }
+  if (el('chat-panel').hidden) {
+    if (from !== user?.id) unreadChat++
+    chatNotice = line
+    clearTimeout(chatNoticeTimer)
+    chatNoticeTimer = window.setTimeout(() => { chatNotice = undefined; renderMessages() }, 3500)
+  }
+  lines.set(id, line)
+  if (lines.size > 40) lines.delete(lines.keys().next().value!)
+  renderMessages()
+}
+
+function renderLocalSidebar() {
+  if (studioMode === 'online' || studioMode === 'replay') return
+  el('room-sidebar').hidden = false
+  for (const id of ['toggle-host-draw', 'hint', 'flower', 'skip', 'restart']) button(id).hidden = true
+  const players = el('players')
+  const items: HTMLLIElement[] = []
+  const me = document.createElement('li')
+  me.textContent = `${user?.name ?? '访客画师'} · ${studioMode === 'solo' ? '单人练习' : '自由试画'}`
+  items.push(me)
+  if (studioMode === 'solo' && exercise) {
+    el('scoreboard-title').textContent = '练习记分板'
+    exercise.words.forEach((_, idx) => {
+      const row = document.createElement('li')
+      const status = idx < exercise!.index ? '已完成' : idx === exercise!.index ? '作画中' : '待开始'
+      row.textContent = `第 ${idx + 1} 题 · ${status}`
+      items.push(row)
+    })
+  } else {
+    el('scoreboard-title').textContent = '画室状态'
+    const countRow = document.createElement('li')
+    countRow.textContent = `当前画布笔画：${painter.snapshot().length} 笔`
+    items.push(countRow)
+  }
+  players.replaceChildren(...items)
+}
+
 function show(next: typeof mainViews[number]) {
-  if (next !== 'studio') {
+  const keepingStudioForSettings = (view === 'studio' && next === 'settings') || (view === 'settings' && next === 'studio')
+  if (next !== 'studio' && !keepingStudioForSettings) {
     if (exercise && studioMode === 'solo') {
       painter.finishActiveStroke()
       captureExercise()
@@ -334,9 +382,9 @@ function setupStudio(mode: typeof studioMode, title: string) {
   setChatOpen(false)
   chatNotice = undefined
   clearTimeout(chatNoticeTimer)
-  el('chat-summary').textContent = '聊天'
+  el('chat-summary').textContent = mode === 'online' ? '聊天与弹幕' : title
   el('chat-unread').hidden = true
-  el('chat-island').hidden = mode !== 'online'
+  el('chat-island').hidden = mode === 'replay'
   el('messages').replaceChildren()
   el('players').replaceChildren()
   el('clock').textContent = ''
@@ -348,8 +396,8 @@ function setupStudio(mode: typeof studioMode, title: string) {
   el('connection').hidden = true
   el('room-title').textContent = title
   el('room-mode').textContent = mode === 'solo' ? '单人练习' : mode === 'practice' ? '自由绘画' : mode === 'replay' ? '画室复盘' : '多人画室'
-  el('room-sidebar').hidden = mode !== 'online'
-  el('studio-grid').classList.toggle('solo', mode !== 'online')
+  el('room-sidebar').hidden = mode === 'replay'
+  el('studio-grid').classList.toggle('solo', mode === 'replay')
   button('invite').hidden = mode !== 'online'
   button('leave').textContent = mode === 'replay' ? '返回' : '回大厅'
   button('room-settings').hidden = true
@@ -364,7 +412,9 @@ function setupStudio(mode: typeof studioMode, title: string) {
   painter.setEnabled(local)
   updateTools(local, local)
   show('studio')
+  renderLocalSidebar()
   el('round-status').textContent = mode === 'practice' ? '在画布上开始作画' : mode === 'replay' ? '正在回放' : '正在加入画室'
+  if (mode === 'practice') pushIslandNotice('喵朵朵', '自由试画已就绪，可随时发送弹幕笔记')
 }
 
 function updateTools(canDraw: boolean, canClear: boolean) {
@@ -538,6 +588,7 @@ function updateState(next: RoomState) {
   }
   if (state?.phase !== next.phase && next.phase === 'reveal') tone(660)
   state = next
+  el('scoreboard-title').textContent = '记分板'
   el('room-title').textContent = next.room.title
   el('room-mode').textContent = [
     modeLabels[next.room.mode],
@@ -948,7 +999,14 @@ bind('flower', () => { send({ type: 'flower' }) })
 bind('skip', () => { send({ type: 'vote', action: 'skip' }) })
 bind('restart', () => { send({ type: 'vote', action: 'restart' }) })
 submit('chat-form', fields => {
-  if (send({ type: 'chat', text: String(fields.get('message')) })) form('chat-form').reset()
+  const text = String(fields.get('message')).trim()
+  if (!text) return
+  if (studioMode !== 'online') {
+    pushIslandNotice(user?.name ?? '我', text, user?.id ?? 'local-user')
+    form('chat-form').reset()
+    return
+  }
+  if (send({ type: 'chat', text })) form('chat-form').reset()
   else feedback('画室连接暂不可用')
 })
 
@@ -1031,7 +1089,10 @@ function nextExercise() {
   }
   exercise.deadline = Date.now() + exercise.seconds * 1000
   painter.accept({ type: 'board', marks: [] })
-  el('round-status').textContent = '第 ' + (exercise.index + 1) + '/' + exercise.words.length + ' 题 · ' + exercise.words[exercise.index]
+  const statusText = '第 ' + (exercise.index + 1) + '/' + exercise.words.length + ' 题 · ' + exercise.words[exercise.index]
+  el('round-status').textContent = statusText
+  renderLocalSidebar()
+  pushIslandNotice('喵朵朵', statusText)
 }
 
 bind('solo-link', () => dialog('solo-dialog').showModal())
@@ -1044,7 +1105,10 @@ submit('solo-form', async fields => {
   setInvite()
   setupStudio('solo', '单人练习')
   exercise = { words, index: 0, seconds, deadline: Date.now() + seconds * 1000, records: [] }
-  el('round-status').textContent = '第 1/' + words.length + ' 题 · ' + words[0]
+  const statusText = '第 1/' + words.length + ' 题 · ' + words[0]
+  el('round-status').textContent = statusText
+  renderLocalSidebar()
+  pushIslandNotice('喵朵朵', statusText)
 })
 
 bind('zoom-in', () => painter.zoomBy(1.2))
@@ -1161,26 +1225,18 @@ function setEmailStatus(profile: { email: string | null; verified: boolean }) {
 
 async function openPreferences() {
   setNavigation(false)
-  form('nickname-form').hidden = false
+  settingsReturn = view === 'settings' ? settingsReturn : view
+  const hasAccount = Boolean(user && user.role !== 'guest')
+  el('settings-security').hidden = !hasAccount
   form('verify-email-form').hidden = true
-  form('email-form').hidden = !user || user.role === 'guest'
-  form('password-form').hidden = form('email-form').hidden
-  ;(form('nickname-form').elements.namedItem('name') as HTMLInputElement).value = user?.name ?? readPreference('moew-display-name') ?? ''
-  dialog('settings-dialog').showModal()
-  if (!form('email-form').hidden) setEmailStatus(await api('user/profile'))
+  show('settings')
+  if (hasAccount) setEmailStatus(await api('user/profile'))
 }
 
 bind('settings-link', openPreferences)
 bind('studio-preferences', openPreferences)
-submit('nickname-form', async fields => {
-  const name = String(fields.get('name') ?? '').trim()
-  if (!name) throw new Error('请输入昵称')
-  if (user) {
-    const result = await api<{ user: User }>('user/profile', 'POST', { name })
-    updateUser(result.user)
-  }
-  writePreference('moew-display-name', name)
-  feedback('昵称已更新')
+bind('settings-back', () => {
+  show(settingsReturn === 'settings' ? 'lobby' : settingsReturn)
 })
 submit('email-form', async fields => {
   setEmailStatus(await api('user/bind-email', 'POST', { email: fields.get('email') }))
@@ -1244,12 +1300,17 @@ void Promise.all([
       else if (view === 'lobby') openJoin(invite!)
     }
   }),
+  api<{ available: boolean; initialized: boolean }>('auth/setup-status').then(status => {
+    setupAvailable = status.available
+    updateAdminVisibility()
+  }),
   loadRooms(),
   loadHome(),
 ]).catch(showError)
 
 submit('setup-form', async fields => {
   const result = await api<{ user: User }>('auth/setup-admin', 'POST', Object.fromEntries(fields))
+  setupAvailable = false
   updateUser(result.user)
   form('setup-form').reset()
   dialog('setup-dialog').close()

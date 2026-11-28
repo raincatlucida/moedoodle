@@ -154,10 +154,18 @@ function noise(index: number, channel: number) {
   return ((value ^ (value >>> 16)) >>> 0) / 4294967296
 }
 
+function paperTooth(gx: number, gy: number) {
+  let value = Math.imul(gx | 0, 1597334677) ^ Math.imul(gy | 0, 3812015801)
+  value = Math.imul(value ^ (value >>> 15), 2246822519)
+  return ((value ^ (value >>> 13)) >>> 0) / 4294967296
+}
+
 function graphite(samples: Sample[], radii: number[], scale: number) {
-  const specks = [new Path2D(), new Path2D(), new Path2D()]
+  const specks = [new Path2D(), new Path2D(), new Path2D(), new Path2D()]
   const total = samples.at(-1)!.distance
-  const spacing = Math.max(1.6 * scale, total / 1399)
+  // 固定步长保证已落笔的铅笔颗粒坐标恒定，不会随笔画变长而整体抖动。
+  const spacing = 1.45 * scale
+  const maxGrains = 4200
   let grain = 0
   let segment = 0
   do {
@@ -168,18 +176,21 @@ function graphite(samples: Sample[], radii: number[], scale: number) {
     const t = end.distance > start.distance ? (distance - start.distance) / (end.distance - start.distance) : 0
     const point = interpolate(start, end, t)
     const radius = radii[segment] + ((radii[segment + 1] ?? radii[segment]) - radii[segment]) * t
-    for (let particle = 0; particle < 3; particle++) {
-      const seed = grain * 3 + particle
-      if (particle > 0 && noise(seed, 0) > 0.30 + point.pressure * 0.65) continue
+    const particlesPerStep = Math.max(2, Math.min(5, Math.ceil(radius / (1.8 * scale))))
+    for (let particle = 0; particle < particlesPerStep; particle++) {
+      const seed = grain * 5 + particle
       const angle = noise(seed, 1) * 2 * Math.PI
-      const distanceFromCenter = radius * Math.sqrt(noise(seed, 2))
-      const size = (0.32 + 0.49 * noise(seed, 3)) * scale
-      const shade = Math.floor(point.pressure * 2 + noise(seed, 4))
-      specks[shade].rect(point.x + Math.cos(angle) * distanceFromCenter - size,
-        point.y + Math.sin(angle) * distanceFromCenter - size, size * 2, size * 2)
+      const radial = Math.sqrt(noise(seed, 2)) * radius
+      const px = point.x + Math.cos(angle) * radial
+      const py = point.y + Math.sin(angle) * radial
+      const tooth = paperTooth(Math.round(px / (1.6 * scale)), Math.round(py / (1.6 * scale)))
+      if (tooth > 0.34 + point.pressure * 0.56) continue
+      const size = (0.28 + 0.44 * noise(seed, 3)) * scale
+      const shade = Math.min(3, Math.floor(point.pressure * 2.5 + (1 - tooth) * 1.4))
+      specks[shade].rect(px - size, py - size, size * 2, size * 2)
     }
     grain++
-  } while (grain * spacing <= total && grain < 1400)
+  } while (grain * spacing <= total && grain < maxGrains)
   return specks
 }
 
@@ -294,11 +305,11 @@ export function drawStroke(ctx: CanvasRenderingContext2D, mark: Mark, logicalWid
   }
   const body = inkPath(samples, radii)
   if (brush === 'pencil') {
-    ctx.globalAlpha = opacity * 0.24
+    ctx.globalAlpha = opacity * 0.14
     ctx.fill(body)
     const layers = graphite(samples, radii, scale)
     for (const [index, layer] of layers.entries()) {
-      ctx.globalAlpha = opacity * [0.22, 0.47, 0.81][index]
+      ctx.globalAlpha = opacity * [0.16, 0.34, 0.56, 0.82][index]
       ctx.fill(layer)
     }
   } else if (brush === 'glow') {

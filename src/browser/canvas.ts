@@ -181,12 +181,14 @@ export class DrawingCanvas {
       this.cancelPendingTouch()
       this.finishGesture(true)
     }
+    this.updateCursorClass()
     this.schedule(false)
   }
 
   setPen(pen: Pen) {
     this.pen = { ...pen }
     this.clearPicker()
+    this.updateCursorClass()
     this.schedule(false)
   }
 
@@ -211,7 +213,13 @@ export class DrawingCanvas {
     this.hand = enabled
     if (!enabled && this.pan) this.finishPan(this.pan.pointer)
     this.canvas.classList.toggle('is-hand', enabled)
+    this.updateCursorClass()
     this.schedule(false)
+  }
+
+  private updateCursorClass() {
+    const brushCursor = this.enabled && !this.hand && !this.picker && this.pen.brush !== 'fill'
+    this.canvas.classList.toggle('is-brush-cursor', brushCursor)
   }
 
   zoomBy(factor: number) {
@@ -241,6 +249,7 @@ export class DrawingCanvas {
     }
     this.picker = callback
     this.canvas.classList.add('is-picking')
+    this.updateCursorClass()
     this.schedule(false)
   }
 
@@ -248,6 +257,7 @@ export class DrawingCanvas {
     if (!this.picker) return
     this.picker = undefined
     this.canvas.classList.remove('is-picking')
+    this.updateCursorClass()
   }
 
   accept(event: RoomEvent) {
@@ -425,14 +435,24 @@ export class DrawingCanvas {
     this.display.restore()
 
     if (this.hover && this.enabled && !this.hand && !this.spaceHeld && !this.pan && !this.picker && this.pen.brush !== 'fill') {
-      const radius = Math.min(60, Math.max(2, this.pen.width * brushWidths[this.pen.brush] * this.zoom / 2)) * renderScale
+      const radius = Math.max(1.5, this.pen.width * brushWidths[this.pen.brush] * this.zoom / 2) * renderScale
+      const cx = this.hover.x * renderScale
+      const cy = this.hover.y * renderScale
       this.display.save()
       this.display.beginPath()
-      this.display.arc(this.hover.x * renderScale, this.hover.y * renderScale, radius, 0, Math.PI * 2)
-      this.display.lineWidth = 1.2 * renderScale
-      this.display.strokeStyle = this.pen.brush === 'eraser' ? '#8d98ad' : this.pen.color
-      this.display.globalAlpha = 0.65
+      this.display.arc(cx, cy, radius, 0, Math.PI * 2)
+      this.display.lineWidth = 2.2 * renderScale
+      this.display.strokeStyle = '#ffffffcc'
       this.display.stroke()
+      this.display.beginPath()
+      this.display.arc(cx, cy, radius, 0, Math.PI * 2)
+      this.display.lineWidth = 1.1 * renderScale
+      this.display.strokeStyle = this.pen.brush === 'eraser' ? '#5a6477' : '#121826cc'
+      this.display.stroke()
+      this.display.beginPath()
+      this.display.arc(cx, cy, 1.4 * renderScale, 0, Math.PI * 2)
+      this.display.fillStyle = this.pen.brush === 'eraser' ? '#5a6477' : this.pen.color
+      this.display.fill()
       this.display.restore()
     }
   }
