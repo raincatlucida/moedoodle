@@ -76,6 +76,9 @@ class StudioPage extends StatelessWidget {
                                           zoom: viewModel.zoom,
                                           panOffset: viewModel.panOffset,
                                           panMode: viewModel.panMode,
+                                          eyedropperMode:
+                                              viewModel.eyedropperMode,
+                                          guideMode: viewModel.guideMode,
                                           stylusOnly:
                                               viewModel.settings.stylusOnly,
                                           onStrokeStart: (pt, p) => viewModel
@@ -88,6 +91,18 @@ class StudioPage extends StatelessWidget {
                                               viewModel.cancelActiveStroke,
                                           onViewportChanged:
                                               viewModel.updateViewport,
+                                          onColorPicked:
+                                              viewModel.pickColorFromCanvas,
+                                          onSelectBrush: () => viewModel
+                                              .selectBrush(BrushStyle.round),
+                                          onSelectEraser: () => viewModel
+                                              .selectBrush(BrushStyle.eraser),
+                                          onSelectFill: () => viewModel
+                                              .selectBrush(BrushStyle.fill),
+                                          onToggleEyedropper:
+                                              viewModel.toggleEyedropper,
+                                          onUndo: viewModel.undo,
+                                          onRedo: viewModel.redo,
                                         ),
                                         if (viewModel.zoom != 1.0 ||
                                             viewModel.panOffset != Offset.zero ||
@@ -319,12 +334,45 @@ class StudioPage extends StatelessWidget {
             onPressed: viewModel.voteSkipTurn,
           ),
         ],
-        if (viewModel.isCloudMode)
+        if (viewModel.isCloudMode) ...[
+          if (viewModel.cloudRoomCode != null)
+            IconButton(
+              tooltip: '复制邀请链接',
+              icon: const Icon(Icons.link_rounded, size: 20),
+              onPressed: () async {
+                final code = viewModel.cloudRoomCode!;
+                final link = '${Uri.base.origin}/?room=$code';
+                await Clipboard.setData(ClipboardData(text: link));
+                if (!context.mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('已复制邀请链接（房号 $code）')),
+                );
+              },
+            ),
+          if (viewModel.isHost)
+            IconButton(
+              tooltip: viewModel.hostOnlyDraw ? '关闭仅房主画' : '开启仅房主画',
+              icon: Icon(
+                Icons.cast_for_education_rounded,
+                size: 20,
+                color: viewModel.hostOnlyDraw
+                    ? AppTheme.accentOf(context)
+                    : null,
+              ),
+              onPressed: viewModel.toggleHostOnlyDraw,
+            ),
+          if (!viewModel.isTeaMode)
+            IconButton(
+              tooltip: '投票重开本局',
+              icon: const Icon(Icons.restart_alt_rounded, size: 20),
+              onPressed: viewModel.voteRestartMatch,
+            ),
           IconButton(
             tooltip: '给画师送小红花',
             icon: const Icon(Icons.local_florist_rounded, size: 20),
             onPressed: viewModel.sendFlower,
           ),
+        ],
         PopupMenuButton<bool>(
           enabled: viewModel.marks.isNotEmpty,
           tooltip: '导出高清 PNG',
@@ -424,10 +472,23 @@ class StudioPage extends StatelessWidget {
                 onTap: () => viewModel.selectBrush(BrushStyle.fill),
               ),
               _ToolIconButton(
-                tooltip: '橡皮',
+                tooltip: '橡皮（快捷键 E）',
                 icon: Icons.cleaning_services_rounded,
-                selected: viewModel.brushStyle == BrushStyle.eraser,
+                selected: viewModel.brushStyle == BrushStyle.eraser &&
+                    !viewModel.eyedropperMode,
                 onTap: () => viewModel.selectBrush(BrushStyle.eraser),
+              ),
+              _ToolIconButton(
+                tooltip: '吸管取色（快捷键 I）',
+                icon: Icons.colorize_rounded,
+                selected: viewModel.eyedropperMode,
+                onTap: viewModel.toggleEyedropper,
+              ),
+              _ToolIconButton(
+                tooltip: '辅助线：${viewModel.guideMode.label}',
+                icon: Icons.grid_on_rounded,
+                selected: viewModel.guideMode != CanvasGuideMode.none,
+                onTap: viewModel.cycleGuideMode,
               ),
             ],
           ),
@@ -557,14 +618,14 @@ class StudioPage extends StatelessWidget {
             const SizedBox(height: 14),
             const Text('实时记分榜', style: TextStyle(fontWeight: FontWeight.bold)),
             const SizedBox(height: 6),
-            ..._buildScoreboardRows(),
+            ..._buildScoreboardRows(context),
           ],
         ],
       ),
     );
   }
 
-  List<Widget> _buildScoreboardRows() {
+  List<Widget> _buildScoreboardRows(BuildContext context) {
     final sorted = List<PlayerInfo>.from(viewModel.matchState.players)
       ..sort((a, b) => b.score.compareTo(a.score));
     return [
@@ -616,6 +677,39 @@ class StudioPage extends StatelessWidget {
                   color: AppTheme.accent,
                 ),
               ),
+              if (viewModel.isCloudMode &&
+                  p.name != viewModel.settings.displayName) ...[
+                const SizedBox(width: 2),
+                InkWell(
+                  onTap: () => viewModel.toggleMuteSender(p.name),
+                  child: Tooltip(
+                    message: viewModel.mutedSenders.contains(p.name)
+                        ? '取消屏蔽发言'
+                        : '屏蔽发言',
+                    child: Icon(
+                      viewModel.mutedSenders.contains(p.name)
+                          ? Icons.volume_off_rounded
+                          : Icons.volume_up_rounded,
+                      size: 14,
+                      color: viewModel.mutedSenders.contains(p.name)
+                          ? Colors.orangeAccent
+                          : AppTheme.textSecondaryOf(context),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                InkWell(
+                  onTap: () => viewModel.voteKickPlayer(p.id),
+                  child: Tooltip(
+                    message: '投票踢出',
+                    child: Icon(
+                      Icons.person_remove_rounded,
+                      size: 14,
+                      color: AppTheme.textSecondaryOf(context),
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
         ),
@@ -652,6 +746,18 @@ class StudioPage extends StatelessWidget {
                     '即将进入下一位画手…',
                     style: TextStyle(fontSize: 12, color: AppTheme.textSecondary),
                   ),
+                  if (viewModel.isCloudMode &&
+                      viewModel.matchState.currentWord.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    TextButton.icon(
+                      onPressed: () => _showSuggestWordDialog(
+                        context,
+                        viewModel.matchState.currentWord,
+                      ),
+                      icon: const Icon(Icons.edit_note_rounded, size: 16),
+                      label: const Text('为本题补充别名 / 提示'),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -659,6 +765,58 @@ class StudioPage extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  Future<void> _showSuggestWordDialog(BuildContext context, String word) async {
+    final aliasCtrl = TextEditingController();
+    final hintCtrl = TextEditingController();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('为「$word」补充词条建议'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: aliasCtrl,
+              decoration: const InputDecoration(labelText: '补充同义别名（可选）'),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: hintCtrl,
+              decoration: const InputDecoration(labelText: '补充小猫提示（可选）'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () async {
+              final alias = aliasCtrl.text.trim();
+              final hint = hintCtrl.text.trim();
+              if (alias.isEmpty && hint.isEmpty) return;
+              await viewModel.cloudService?.suggestWord(
+                word: word,
+                alias: alias,
+                hint: hint,
+              );
+              if (ctx.mounted) Navigator.of(ctx).pop();
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('已提交词条建议，感谢共建！')),
+                );
+              }
+            },
+            child: const Text('提交'),
+          ),
+        ],
+      ),
+    );
+    aliasCtrl.dispose();
+    hintCtrl.dispose();
   }
 
   Widget _buildResultsOverlay(BuildContext context) {

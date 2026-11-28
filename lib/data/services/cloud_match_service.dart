@@ -31,6 +31,7 @@ class CloudRoomSummary {
     required this.title,
     required this.host,
     this.roomMode = 'classic',
+    this.hostOnlyDraw = false,
     required this.playerCount,
     required this.maxPlayers,
     required this.rounds,
@@ -43,6 +44,7 @@ class CloudRoomSummary {
   final String title;
   final String host;
   final String roomMode;
+  final bool hostOnlyDraw;
   final int playerCount;
   final int maxPlayers;
   final int rounds;
@@ -56,6 +58,7 @@ class CloudRoomSummary {
       title: (json['title'] as String?) ?? '画室',
       host: (json['host'] as String?) ?? '',
       roomMode: (json['roomMode'] as String?) ?? 'classic',
+      hostOnlyDraw: (json['hostOnlyDraw'] as bool?) ?? false,
       playerCount: (json['playerCount'] as num?)?.toInt() ?? 0,
       maxPlayers: (json['maxPlayers'] as num?)?.toInt() ?? 8,
       rounds: (json['rounds'] as num?)?.toInt() ?? 2,
@@ -315,6 +318,7 @@ class CloudMatchService {
 
   String? currentRoomPassword;
   String currentRoomMode = 'classic';
+  bool currentHostOnlyDraw = false;
 
   Future<CloudRoomSummary> createAndJoinRoom({
     required String title,
@@ -323,6 +327,7 @@ class CloudMatchService {
     required int drawSeconds,
     required String category,
     String roomMode = 'classic',
+    bool hostOnlyDraw = false,
     String password = '',
   }) async {
     final user = currentUser;
@@ -338,6 +343,7 @@ class CloudMatchService {
       body: jsonEncode({
         'title': title,
         'roomMode': roomMode,
+        'hostOnlyDraw': hostOnlyDraw,
         'password': password,
         'maxPlayers': maxPlayers,
         'rounds': rounds,
@@ -352,6 +358,7 @@ class CloudMatchService {
     final room = CloudRoomSummary.fromJson(data);
     currentRoomPassword = password;
     currentRoomMode = room.roomMode;
+    currentHostOnlyDraw = room.hostOnlyDraw;
     await connectRoom(
       room.code,
       asHost: true,
@@ -406,6 +413,11 @@ class CloudMatchService {
               isHost = (decoded['isHost'] as bool?) ?? isHost;
               currentRoomMode =
                   (decoded['roomMode'] as String?) ?? currentRoomMode;
+              currentHostOnlyDraw =
+                  (decoded['hostOnlyDraw'] as bool?) ?? currentHostOnlyDraw;
+            } else if (decoded['type'] == 'host_only_draw') {
+              currentHostOnlyDraw =
+                  (decoded['enabled'] as bool?) ?? currentHostOnlyDraw;
             }
             _messageController.add(decoded);
           }
@@ -754,5 +766,19 @@ class CloudMatchService {
     );
     final data = jsonDecode(res.body) as Map<String, dynamic>;
     if (res.statusCode != 200) throw Exception(data['error'] ?? '删除用户失败');
+  }
+
+  Future<void> suggestWord({
+    required String word,
+    String alias = '',
+    String hint = '',
+  }) async {
+    final res = await http.post(
+      _apiUri('/api/words/suggest'),
+      headers: _authHeaders,
+      body: jsonEncode({'word': word, 'alias': alias, 'hint': hint}),
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) throw Exception(data['error'] ?? '提交建议失败');
   }
 }

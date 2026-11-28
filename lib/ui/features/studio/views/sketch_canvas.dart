@@ -26,6 +26,8 @@ class SketchCanvas extends StatefulWidget {
     this.zoom = 1.0,
     this.panOffset = Offset.zero,
     this.panMode = false,
+    this.eyedropperMode = false,
+    this.guideMode = CanvasGuideMode.none,
     this.stylusOnly = false,
     this.interactive = true,
     this.onStrokeStart,
@@ -33,6 +35,13 @@ class SketchCanvas extends StatefulWidget {
     this.onStrokeEnd,
     this.onStrokeCancel,
     this.onViewportChanged,
+    this.onColorPicked,
+    this.onSelectBrush,
+    this.onSelectEraser,
+    this.onSelectFill,
+    this.onToggleEyedropper,
+    this.onUndo,
+    this.onRedo,
   });
 
   final List<StrokeMark> marks;
@@ -45,6 +54,8 @@ class SketchCanvas extends StatefulWidget {
   final double zoom;
   final Offset panOffset;
   final bool panMode;
+  final bool eyedropperMode;
+  final CanvasGuideMode guideMode;
   final bool stylusOnly;
   final bool interactive;
   final StrokePointCallback? onStrokeStart;
@@ -52,6 +63,13 @@ class SketchCanvas extends StatefulWidget {
   final VoidCallback? onStrokeEnd;
   final VoidCallback? onStrokeCancel;
   final ViewportCallback? onViewportChanged;
+  final ValueChanged<Color>? onColorPicked;
+  final VoidCallback? onSelectBrush;
+  final VoidCallback? onSelectEraser;
+  final VoidCallback? onSelectFill;
+  final VoidCallback? onToggleEyedropper;
+  final VoidCallback? onUndo;
+  final VoidCallback? onRedo;
 
   @override
   State<SketchCanvas> createState() => _SketchCanvasState();
@@ -107,6 +125,35 @@ class _SketchCanvasState extends State<SketchCanvas> {
     _cachedKey = key;
     _cachedSize = size;
     return _cachedPicture!;
+  }
+
+  Future<void> _sampleColorAt(
+    Offset normalizedPoint,
+    Size size,
+    Color fallbackBg,
+  ) async {
+    final pic = _cachedPicture;
+    if (pic == null || size.width <= 0 || size.height <= 0) {
+      widget.onColorPicked?.call(fallbackBg);
+      return;
+    }
+    final w = size.width.round().clamp(1, 1600);
+    final h = size.height.round().clamp(1, 1200);
+    final img = await pic.toImage(w, h);
+    final data = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
+    img.dispose();
+    if (data == null) {
+      widget.onColorPicked?.call(fallbackBg);
+      return;
+    }
+    final px = (normalizedPoint.dx * (w - 1)).round().clamp(0, w - 1);
+    final py = (normalizedPoint.dy * (h - 1)).round().clamp(0, h - 1);
+    final offset = (py * w + px) * 4;
+    final r = data.getUint8(offset);
+    final g = data.getUint8(offset + 1);
+    final b = data.getUint8(offset + 2);
+    final a = data.getUint8(offset + 3);
+    widget.onColorPicked?.call(Color.fromARGB(a, r, g, b));
   }
 
   double _extractPressure(PointerEvent event) {
@@ -180,6 +227,35 @@ class _SketchCanvasState extends State<SketchCanvas> {
                   widget.onViewportChanged!(widget.zoom, widget.panOffset + delta);
                   return KeyEventResult.handled;
                 }
+                final hw = HardwareKeyboard.instance;
+                final isCtrlOrMeta = hw.isControlPressed || hw.isMetaPressed;
+                if (isCtrlOrMeta && event.logicalKey == LogicalKeyboardKey.keyZ) {
+                  if (hw.isShiftPressed) {
+                    widget.onRedo?.call();
+                  } else {
+                    widget.onUndo?.call();
+                  }
+                  return KeyEventResult.handled;
+                }
+                if (isCtrlOrMeta && event.logicalKey == LogicalKeyboardKey.keyY) {
+                  widget.onRedo?.call();
+                  return KeyEventResult.handled;
+                }
+                if (!isCtrlOrMeta && !hw.isAltPressed) {
+                  if (event.logicalKey == LogicalKeyboardKey.keyB) {
+                    widget.onSelectBrush?.call();
+                    return KeyEventResult.handled;
+                  } else if (event.logicalKey == LogicalKeyboardKey.keyE) {
+                    widget.onSelectEraser?.call();
+                    return KeyEventResult.handled;
+                  } else if (event.logicalKey == LogicalKeyboardKey.keyF) {
+                    widget.onSelectFill?.call();
+                    return KeyEventResult.handled;
+                  } else if (event.logicalKey == LogicalKeyboardKey.keyI) {
+                    widget.onToggleEyedropper?.call();
+                    return KeyEventResult.handled;
+                  }
+                }
               }
               return KeyEventResult.ignored;
             },
@@ -203,7 +279,9 @@ class _SketchCanvasState extends State<SketchCanvas> {
                       ? SystemMouseCursors.grabbing
                       : (isGrabActive
                           ? SystemMouseCursors.grab
-                          : MouseCursor.defer),
+                          : (widget.eyedropperMode
+                              ? SystemMouseCursors.precise
+                              : MouseCursor.defer)),
                   onHover: widget.interactive
                       ? (e) => setState(() => _hoverPos = e.localPosition)
                       : null,
@@ -253,6 +331,14 @@ class _SketchCanvasState extends State<SketchCanvas> {
                       if ((isSecondaryOrMiddle || isGrabActive) &&
                           _panPointer == null) {
                         setState(() => _panPointer = event.pointer);
+                        return;
+                      }
+                      if (widget.eyedropperMode) {
+                        _sampleColorAt(
+                          normalize(event.localPosition),
+                          size,
+                          canvasBg,
+                        );
                         return;
                       }
                       if (!_acceptsPointer(event)) return;
@@ -354,6 +440,7 @@ class _SketchCanvasState extends State<SketchCanvas> {
                       panOffset: widget.panOffset,
                       hoverPos: _hoverPos,
                       backgroundColor: canvasBg,
+                      guideMode: widget.guideMode,
                     ),
                   ),
                 ),
@@ -400,6 +487,7 @@ class _VectorSketchPainter extends CustomPainter {
     required this.panOffset,
     required this.hoverPos,
     required this.backgroundColor,
+    required this.guideMode,
   });
 
   final ui.Picture cachedPicture;
@@ -414,6 +502,7 @@ class _VectorSketchPainter extends CustomPainter {
   final Offset panOffset;
   final Offset? hoverPos;
   final Color backgroundColor;
+  final CanvasGuideMode guideMode;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -441,6 +530,9 @@ class _VectorSketchPainter extends CustomPainter {
         backgroundColor: backgroundColor,
       );
     }
+    if (guideMode != CanvasGuideMode.none) {
+      _drawGuides(canvas, size, guideMode, backgroundColor);
+    }
     canvas.restore();
 
     if (hoverPos != null && activeStyle != BrushStyle.fill) {
@@ -456,6 +548,52 @@ class _VectorSketchPainter extends CustomPainter {
           ..style = PaintingStyle.stroke
           ..strokeWidth = 1.2,
       );
+    }
+  }
+
+  static void _drawGuides(
+    Canvas canvas,
+    Size size,
+    CanvasGuideMode mode,
+    Color bg,
+  ) {
+    final guideColor = (bg.computeLuminance() > 0.5
+            ? Colors.blueGrey
+            : Colors.cyanAccent)
+        .withValues(alpha: 0.28);
+    final p = Paint()
+      ..color = guideColor
+      ..strokeWidth = 1.0
+      ..style = PaintingStyle.stroke;
+    final w = size.width;
+    final h = size.height;
+    switch (mode) {
+      case CanvasGuideMode.none:
+        break;
+      case CanvasGuideMode.perspective:
+        final center = Offset(w / 2, h / 2);
+        canvas.drawLine(Offset(0, h / 2), Offset(w, h / 2), p);
+        canvas.drawLine(Offset(w / 2, 0), Offset(w / 2, h), p);
+        for (final pt in [
+          Offset.zero,
+          Offset(w, 0),
+          Offset(0, h),
+          Offset(w, h),
+          Offset(w * 0.25, 0),
+          Offset(w * 0.75, 0),
+          Offset(w * 0.25, h),
+          Offset(w * 0.75, h),
+        ]) {
+          canvas.drawLine(center, pt, p);
+        }
+      case CanvasGuideMode.symmetry:
+        canvas.drawLine(Offset(w / 2, 0), Offset(w / 2, h), p);
+        canvas.drawLine(Offset(0, h / 2), Offset(w, h / 2), p);
+      case CanvasGuideMode.thirds:
+        canvas.drawLine(Offset(w / 3, 0), Offset(w / 3, h), p);
+        canvas.drawLine(Offset(w * 2 / 3, 0), Offset(w * 2 / 3, h), p);
+        canvas.drawLine(Offset(0, h / 3), Offset(w, h / 3), p);
+        canvas.drawLine(Offset(0, h * 2 / 3), Offset(w, h * 2 / 3), p);
     }
   }
 

@@ -1,5 +1,15 @@
 import 'package:flutter/material.dart';
 
+enum CanvasGuideMode {
+  none('无辅助线'),
+  perspective('一点透视'),
+  symmetry('中心对称'),
+  thirds('三分构图');
+
+  const CanvasGuideMode(this.label);
+  final String label;
+}
+
 class ArtworkItem {
   const ArtworkItem(this.assetPath, this.credit);
 

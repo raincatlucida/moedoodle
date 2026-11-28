@@ -48,7 +48,9 @@ void main() {
     expect(find.byTooltip('铅笔'), findsOneWidget);
     expect(find.byTooltip('发光笔'), findsOneWidget);
     expect(find.byTooltip('针管笔'), findsOneWidget);
-    expect(find.byTooltip('橡皮'), findsOneWidget);
+    expect(find.byTooltip('橡皮（快捷键 E）'), findsOneWidget);
+    expect(find.byTooltip('吸管取色（快捷键 I）'), findsOneWidget);
+    expect(find.byTooltip('辅助线：无辅助线'), findsOneWidget);
     expect(find.byTooltip('填充'), findsOneWidget);
     expect(find.byTooltip('自由选色'), findsOneWidget);
     expect(find.byTooltip('返回主菜单'), findsOneWidget);
@@ -137,5 +139,33 @@ void main() {
     expect(find.textContaining('欢迎来到喵朵朵'), findsOneWidget);
     expect(find.textContaining('Markdown'), findsOneWidget);
     expect(find.textContaining('开心画画'), findsOneWidget);
+  });
+
+  test('StudioViewModel supports eyedropper, guide modes, and mute filtering', () {
+    final vm = StudioViewModel(
+      mode: StudioMode.freeDraw,
+      wordBank: WordBankRepository(),
+      settingsRepo: BrushSettingsRepository(),
+      historyRepo: ReviewHistoryRepository(),
+      matchService: Ipv4MatchService(),
+      settings: const BrushSettingsData(),
+    );
+    vm.toggleEyedropper();
+    expect(vm.eyedropperMode, isTrue);
+    vm.pickColorFromCanvas(const Color(0xFFFF0000));
+    expect(vm.eyedropperMode, isFalse);
+    expect(vm.brushColor, const Color(0xFFFF0000));
+
+    expect(vm.guideMode, CanvasGuideMode.none);
+    vm.cycleGuideMode();
+    expect(vm.guideMode, CanvasGuideMode.perspective);
+    vm.cycleGuideMode();
+    expect(vm.guideMode, CanvasGuideMode.symmetry);
+
+    vm.toggleMuteSender('吵闹玩家');
+    expect(vm.mutedSenders.contains('吵闹玩家'), isTrue);
+    vm.toggleMuteSender('吵闹玩家');
+    expect(vm.mutedSenders.contains('吵闹玩家'), isFalse);
+    vm.dispose();
   });
 }

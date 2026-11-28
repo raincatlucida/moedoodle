@@ -84,6 +84,9 @@ class StudioViewModel extends ChangeNotifier {
   double zoom = 1.0;
   Offset panOffset = Offset.zero;
   bool panMode = false;
+  bool eyedropperMode = false;
+  CanvasGuideMode guideMode = CanvasGuideMode.none;
+  final Set<String> mutedSenders = {};
 
   // 练习与对局状态
   MatchState matchState = const MatchState();
@@ -114,6 +117,10 @@ class StudioViewModel extends ChangeNotifier {
   int get practiceIndex => _practiceIndex;
   bool get isCloudMode => cloudService?.isConnected ?? false;
   bool get isTeaMode => isCloudMode && cloudService?.currentRoomMode == 'tea';
+  bool get hostOnlyDraw =>
+      isCloudMode && (cloudService?.currentHostOnlyDraw ?? false);
+  bool get canDrawOnCanvas =>
+      mode != StudioMode.multiplayer || !hostOnlyDraw || isHost;
   String? get cloudRoomCode => cloudService?.currentRoomCode;
   bool get isHost =>
       isCloudMode ? (cloudService?.isHost ?? false) : matchService.isHosting;
@@ -134,9 +141,58 @@ class StudioViewModel extends ChangeNotifier {
   void selectBrush(BrushStyle style) {
     HapticFeedback.selectionClick();
     SoundFx.click(enabled: settings.soundEnabled);
+    eyedropperMode = false;
     brushStyle = style;
     settingsRepo.save(settings.copyWith(brushStyleId: style.id));
     notifyListeners();
+  }
+
+  void toggleEyedropper() {
+    HapticFeedback.selectionClick();
+    eyedropperMode = !eyedropperMode;
+    notifyListeners();
+  }
+
+  void pickColorFromCanvas(Color color) {
+    HapticFeedback.selectionClick();
+    SoundFx.click(enabled: settings.soundEnabled);
+    brushColor = color;
+    eyedropperMode = false;
+    if (brushStyle == BrushStyle.eraser) {
+      brushStyle = BrushStyle.round;
+    }
+    notifyListeners();
+  }
+
+  void cycleGuideMode() {
+    HapticFeedback.selectionClick();
+    final values = CanvasGuideMode.values;
+    guideMode = values[(guideMode.index + 1) % values.length];
+    notifyListeners();
+  }
+
+  void toggleMuteSender(String senderName) {
+    if (senderName.isEmpty) return;
+    if (!mutedSenders.add(senderName)) {
+      mutedSenders.remove(senderName);
+    }
+    notifyListeners();
+  }
+
+  void toggleHostOnlyDraw() {
+    if (!isCloudMode || !isHost) return;
+    _sendNet({'type': 'toggle_host_only_draw', 'enabled': !hostOnlyDraw});
+  }
+
+  void voteRestartMatch() {
+    if (!isCloudMode) return;
+    _sendNet({'type': 'vote_restart'});
+    pushSystemChat('🔄 你已投票重开本局', '🔄 已投票重开');
+  }
+
+  void voteKickPlayer(int targetId) {
+    if (!isCloudMode) return;
+    _sendNet({'type': 'vote_kick', 'targetId': targetId});
   }
 
   void selectColor(Color color) {
@@ -217,6 +273,7 @@ class StudioViewModel extends ChangeNotifier {
   }
 
   void startStroke(Offset normalizedPoint, {double pressure = 1.0}) {
+    if (!canDrawOnCanvas) return;
     final clamped = Offset(
       normalizedPoint.dx.clamp(0.0, 1.0),
       normalizedPoint.dy.clamp(0.0, 1.0),
@@ -482,6 +539,13 @@ class StudioViewModel extends ChangeNotifier {
           pushSystemChat('🗳️ 多数玩家投票跳过本轮！', '🗳️ 投票跳过本轮');
           _enterRevealPhase(matchState.currentWord);
         }
+      case 'restart_approved':
+        if (isHost) {
+          pushSystemChat('🔄 多数玩家同意重开本局！', '🔄 重新开局');
+          rematchMultiplayer();
+        }
+      case 'host_only_draw':
+        notifyListeners();
       case 'system_notice':
         final notice = (msg['text'] as String?) ?? '';
         if (notice.isNotEmpty) {
@@ -501,8 +565,10 @@ class StudioViewModel extends ChangeNotifier {
         final text = (msg['text'] as String?) ?? '';
         final senderId = (msg['senderId'] as num?)?.toInt() ?? 0;
         if (text.isNotEmpty) {
-          chatMessages.add(ChatMessageItem(sender: sender, text: text));
-          islandToast = '$sender: $text';
+          if (!mutedSenders.contains(sender)) {
+            chatMessages.add(ChatMessageItem(sender: sender, text: text));
+            islandToast = '$sender: $text';
+          }
           if (isHost &&
               matchState.phase == MatchPhase.drawing &&
               senderId != matchState.drawerId &&

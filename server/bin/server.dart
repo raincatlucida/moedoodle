@@ -42,6 +42,7 @@ class _CloudRoom {
     required this.drawSeconds,
     required this.category,
     this.roomMode = 'classic',
+    this.hostOnlyDraw = false,
     this.password = '',
   });
 
@@ -49,6 +50,7 @@ class _CloudRoom {
   final String title;
   final String hostUsername;
   final String roomMode;
+  bool hostOnlyDraw;
   final String password;
   int maxPlayers;
   int rounds;
@@ -60,6 +62,8 @@ class _CloudRoom {
   final List<Map<String, dynamic>> currentMarks = [];
   final Map<String, int> scoreSnapshots = {};
   final Set<int> skipVotes = {};
+  final Set<int> restartVotes = {};
+  final Map<int, Set<int>> kickVotes = {};
 
   bool get hasPassword => password.isNotEmpty;
 
@@ -68,6 +72,7 @@ class _CloudRoom {
         'title': title,
         'host': hostUsername,
         'roomMode': roomMode,
+        'hostOnlyDraw': hostOnlyDraw,
         'playerCount': members.length,
         'maxPlayers': maxPlayers,
         'rounds': rounds,
@@ -186,6 +191,16 @@ class MoewDoodleCloudServer {
         room_code TEXT NOT NULL,
         strokes_json TEXT NOT NULL,
         featured INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+    ''');
+    _db.execute('''
+      CREATE TABLE IF NOT EXISTS word_suggestions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        word TEXT NOT NULL,
+        alias TEXT NOT NULL DEFAULT '',
+        hint TEXT NOT NULL DEFAULT '',
+        author TEXT NOT NULL DEFAULT '',
         created_at INTEGER NOT NULL
       );
     ''');
@@ -671,6 +686,30 @@ class MoewDoodleCloudServer {
         return;
       }
 
+      if (req.method == 'POST' && path == '/api/words/suggest') {
+        final user = _authenticate(_bearerToken(req));
+        final body = await _readJsonBody(req);
+        final word = (body['word'] as String? ?? '').trim();
+        final alias = (body['alias'] as String? ?? '').trim();
+        final hint = (body['hint'] as String? ?? '').trim();
+        if (word.isEmpty || (alias.isEmpty && hint.isEmpty)) {
+          await _sendJson(req.response, 400, {'error': '请填写别名或小猫提示内容'});
+          return;
+        }
+        _db.execute(
+          'INSERT INTO word_suggestions (word, alias, hint, author, created_at) VALUES (?, ?, ?, ?, ?)',
+          [
+            word,
+            alias,
+            hint,
+            (user?['nickname'] as String?) ?? '匿名画家',
+            DateTime.now().millisecondsSinceEpoch,
+          ],
+        );
+        await _sendJson(req.response, 200, {'ok': true});
+        return;
+      }
+
       if (req.method == 'GET' && path == '/api/leaderboard') {
         final rows = _db.select(
           'SELECT username, nickname, total_score, flowers_received FROM users WHERE is_banned = 0 ORDER BY total_score DESC, flowers_received DESC LIMIT 20',
@@ -728,6 +767,7 @@ class MoewDoodleCloudServer {
           roomMode: (body['roomMode'] as String? ?? 'classic') == 'tea'
               ? 'tea'
               : 'classic',
+          hostOnlyDraw: body['hostOnlyDraw'] == true,
           password: (body['password'] as String? ?? '').trim(),
           maxPlayers: ((body['maxPlayers'] as num?)?.toInt() ?? 8).clamp(2, 8),
           rounds: ((body['rounds'] as num?)?.toInt() ?? 2).clamp(1, 5),
@@ -1213,6 +1253,7 @@ class MoewDoodleCloudServer {
       'isHost': isHost,
       'roomCode': code,
       'roomMode': room.roomMode,
+      'hostOnlyDraw': room.hostOnlyDraw,
     }));
     if (room.currentMarks.isNotEmpty) {
       ws.add(jsonEncode({
@@ -1240,7 +1281,62 @@ class MoewDoodleCloudServer {
           } else if (type == 'choosing' || type == 'start_match') {
             room.currentMarks.clear();
             room.skipVotes.clear();
+            room.restartVotes.clear();
             room.phase = type == 'choosing' ? 'choosing' : 'drawing';
+          } else if (type == 'toggle_host_only_draw' && member.isHost) {
+            room.hostOnlyDraw = msg['enabled'] == true;
+            room.broadcast({
+              'type': 'host_only_draw',
+              'enabled': room.hostOnlyDraw,
+            });
+            room.broadcast({
+              'type': 'system_notice',
+              'text': room.hostOnlyDraw
+                  ? '🎨 房主开启了「仅房主可画」模式'
+                  : '🎨 房主关闭了「仅房主可画」模式',
+            });
+            return;
+          } else if (type == 'vote_restart') {
+            room.restartVotes.add(member.id);
+            final needed = (room.members.length / 2).ceil().clamp(1, 8);
+            if (room.restartVotes.length >= needed) {
+              room.restartVotes.clear();
+              room.broadcast({'type': 'restart_approved'});
+            } else {
+              room.broadcast({
+                'type': 'system_notice',
+                'text': '🔄 ${member.nickname} 投票重开本局（${room.restartVotes.length}/$needed）',
+              });
+            }
+            return;
+          } else if (type == 'vote_kick') {
+            final targetId = (msg['targetId'] as num?)?.toInt();
+            if (targetId == null || targetId == member.id) return;
+            final target =
+                room.members.where((m) => m.id == targetId).firstOrNull;
+            if (target == null || target.isHost) return;
+            final votes = room.kickVotes.putIfAbsent(targetId, () => <int>{});
+            votes.add(member.id);
+            final eligible = (room.members.length - 1).clamp(1, 8);
+            final needed = (eligible * 0.7).ceil().clamp(1, 8);
+            if (votes.length >= needed) {
+              room.kickVotes.remove(targetId);
+              room.members.remove(target);
+              try {
+                target.socket.close(4004, 'Voted out');
+              } catch (_) {}
+              room.broadcast({
+                'type': 'system_notice',
+                'text': '🚪 ${target.nickname} 已被投票移出房间',
+              });
+              room.broadcastRoster();
+            } else {
+              room.broadcast({
+                'type': 'system_notice',
+                'text': '⚠️ ${member.nickname} 发起投票踢出 ${target.nickname}（${votes.length}/$needed）',
+              });
+            }
+            return;
           } else if (type == 'vote_skip') {
             room.skipVotes.add(member.id);
             final needed = ((room.members.length - 1) / 2).ceil().clamp(1, 8);

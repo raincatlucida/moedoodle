@@ -423,6 +423,7 @@ class _HomePageState extends State<HomePage> {
     );
     final roomPassCtrl = TextEditingController();
     String roomMode = 'classic';
+    bool hostOnlyDraw = false;
     int maxPlayers = 8;
     String selectedCategory = '全部';
     int drawSeconds = 75;
@@ -518,6 +519,12 @@ class _HomePageState extends State<HomePage> {
                     ),
                   ],
                 ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('仅房主可画（直播 / 教学模式）'),
+                  value: hostOnlyDraw,
+                  onChanged: (v) => setDialogState(() => hostOnlyDraw = v),
+                ),
               ],
             ),
           ),
@@ -532,6 +539,7 @@ class _HomePageState extends State<HomePage> {
                   await widget.cloudService.createAndJoinRoom(
                     title: titleCtrl.text.trim(),
                     roomMode: roomMode,
+                    hostOnlyDraw: hostOnlyDraw,
                     password: roomPassCtrl.text.trim(),
                     maxPlayers: maxPlayers,
                     rounds: rounds,
