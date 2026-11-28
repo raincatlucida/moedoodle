@@ -12,6 +12,7 @@ import '../../../../data/services/ipv4_match_service.dart';
 import '../../../../domain/models/match_state.dart';
 import '../../../../domain/models/review_session.dart';
 import '../../../core/app_theme.dart';
+import '../../../core/moew_motion.dart';
 import '../../../core/simple_markdown_view.dart';
 import '../../../core/web_keep_alive.dart';
 import '../../admin/views/admin_page.dart';
@@ -211,28 +212,9 @@ class _HomePageState extends State<HomePage> {
       savedReview: savedReview,
     );
     await Navigator.of(context).push(
-      PageRouteBuilder<void>(
-        transitionDuration: _settings.reduceMotion
-            ? Duration.zero
-            : const Duration(milliseconds: 320),
-        reverseTransitionDuration: _settings.reduceMotion
-            ? Duration.zero
-            : const Duration(milliseconds: 240),
-        pageBuilder: (_, _, _) => StudioPage(viewModel: vm),
-        transitionsBuilder: (_, animation, _, child) {
-          if (_settings.reduceMotion) return child;
-          final curved = CurvedAnimation(
-            parent: animation,
-            curve: Curves.easeOutCubic,
-          );
-          return FadeTransition(
-            opacity: curved,
-            child: ScaleTransition(
-              scale: Tween<double>(begin: 0.96, end: 1.0).animate(curved),
-              child: child,
-            ),
-          );
-        },
+      MoewMotion.route<void>(
+        StudioPage(viewModel: vm),
+        reduceMotion: _settings.reduceMotion,
       ),
     );
   }
@@ -1049,9 +1031,9 @@ class _HomePageState extends State<HomePage> {
                     ),
                     onPressed: () {
                       Navigator.of(context).push(
-                        MaterialPageRoute<void>(
-                          builder: (_) =>
-                              AdminPage(cloudService: widget.cloudService),
+                        MoewMotion.route<void>(
+                          AdminPage(cloudService: widget.cloudService),
+                          reduceMotion: _settings.reduceMotion,
                         ),
                       );
                     },

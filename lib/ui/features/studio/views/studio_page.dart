@@ -8,6 +8,7 @@ import '../../../../domain/models/match_state.dart';
 import '../../../../domain/models/stroke.dart';
 import '../../../core/app_theme.dart';
 import '../../../core/image_exporter.dart';
+import '../../../core/moew_motion.dart';
 import '../view_models/studio_view_model.dart';
 import 'dynamic_island_chat.dart';
 import 'review_replay_dialog.dart';
@@ -219,9 +220,11 @@ class StudioPage extends StatelessWidget {
                   reduceMotion: viewModel.settings.reduceMotion,
                 ),
                 AnimatedSwitcher(
-                  duration: viewModel.settings.reduceMotion
-                      ? Duration.zero
-                      : const Duration(milliseconds: 260),
+                  duration: MoewMotion.resolve(
+                    const Duration(milliseconds: 260),
+                    reduceMotion: viewModel.settings.reduceMotion,
+                  ),
+                  transitionBuilder: MoewMotion.overlayTransition,
                   child: switch (viewModel.mode == StudioMode.multiplayer
                       ? viewModel.matchState.phase
                       : null) {
@@ -233,9 +236,11 @@ class StudioPage extends StatelessWidget {
                   },
                 ),
                 AnimatedSwitcher(
-                  duration: viewModel.settings.reduceMotion
-                      ? Duration.zero
-                      : const Duration(milliseconds: 260),
+                  duration: MoewMotion.resolve(
+                    const Duration(milliseconds: 260),
+                    reduceMotion: viewModel.settings.reduceMotion,
+                  ),
+                  transitionBuilder: MoewMotion.overlayTransition,
                   child: viewModel.reviewOpen
                       ? _buildReviewOverlay(context)
                       : const SizedBox.shrink(),
@@ -1467,7 +1472,8 @@ class _ToolIconButton extends StatelessWidget {
           onTap: onTap,
           borderRadius: BorderRadius.circular(14),
           child: AnimatedContainer(
-            duration: const Duration(milliseconds: 160),
+            duration: const Duration(milliseconds: 180),
+            curve: MoewMotion.silk,
             width: 44,
             height: 44,
             decoration: BoxDecoration(

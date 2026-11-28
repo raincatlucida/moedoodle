@@ -9,6 +9,7 @@ import 'package:moewdoodle/data/services/ipv4_match_service.dart';
 import 'package:moewdoodle/domain/models/stroke.dart';
 import 'package:moewdoodle/ui/core/app_theme.dart';
 import 'package:moewdoodle/ui/core/image_exporter.dart';
+import 'package:moewdoodle/ui/core/moew_motion.dart';
 import 'package:moewdoodle/ui/core/simple_markdown_view.dart';
 import 'package:moewdoodle/ui/features/studio/view_models/studio_view_model.dart';
 import 'package:moewdoodle/ui/features/studio/views/studio_page.dart';
@@ -167,5 +168,11 @@ void main() {
     vm.toggleMuteSender('吵闹玩家');
     expect(vm.mutedSenders.contains('吵闹玩家'), isFalse);
     vm.dispose();
+  });
+
+  test('MoewSpringCurve starts at 0 and settles near 1', () {
+    final spring = MoewSpringCurve();
+    expect(spring.transform(0.0), closeTo(0.0, 0.01));
+    expect(spring.transform(1.0), closeTo(1.0, 0.02));
   });
 }

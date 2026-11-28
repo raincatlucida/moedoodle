@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../../core/app_theme.dart';
+import '../../../core/moew_motion.dart';
 import '../view_models/studio_view_model.dart';
 
 class DynamicIslandChat extends StatefulWidget {
@@ -36,9 +37,10 @@ class _DynamicIslandChatState extends State<DynamicIslandChat> {
   @override
   Widget build(BuildContext context) {
     final vm = widget.viewModel;
-    final duration = widget.reduceMotion
-        ? Duration.zero
-        : const Duration(milliseconds: 220);
+    final duration = MoewMotion.resolve(
+      const Duration(milliseconds: 280),
+      reduceMotion: widget.reduceMotion,
+    );
 
     if (!vm.chatOpen) {
       final hasToast = vm.islandToast != null && vm.islandToast!.isNotEmpty;
@@ -50,7 +52,7 @@ class _DynamicIslandChatState extends State<DynamicIslandChat> {
             onTap: () => vm.toggleChat(true),
             child: AnimatedContainer(
               duration: duration,
-              curve: Curves.easeOutCubic,
+              curve: MoewMotion.spring,
               constraints: BoxConstraints(
                 minWidth: 132,
                 maxWidth: hasToast ? 360 : 160,
