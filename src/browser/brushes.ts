@@ -74,7 +74,7 @@ function strokeSamples(mark: Mark, width: number, height: number, dense: boolean
     const start = index === 1 ? previous : interpolate(previous, control, 0.5)
     const end = interpolate(control, next, 0.5)
     const curvature = Math.hypot((start.x + end.x) / 2 - control.x, (start.y + end.y) / 2 - control.y)
-    const steps = Math.min(8, Math.max(smoothing === 1 ? 1 : 2, Math.ceil(Math.sqrt(curvature / 1.2))))
+    const steps = curvature < 0.2 ? 2 : Math.min(16, Math.max(4, Math.ceil(Math.sqrt(curvature * 2.5))))
     for (let step = 1; step <= steps; step++) {
       const t = step / steps
       const smooth = interpolate(interpolate(start, control, t), interpolate(control, end, t), t)
@@ -202,8 +202,10 @@ function paintTexture(
   scale: number,
 ) {
   const length = samples.at(-1)!.distance
-  const spacing = Math.max(length / 799, 2 * scale, base * (brush === 'spray' ? 0.45 : 0.28))
-  const steps = Math.min(800, Math.max(1, Math.ceil(length / spacing) + 1))
+  const spacingFactor = brush === 'spray' ? 0.42 : brush === 'marker' ? 0.09 : 0.12
+  const maxSteps = brush === 'spray' ? 800 : 1400
+  const spacing = Math.max(length / (maxSteps - 1), 1.4 * scale, base * spacingFactor)
+  const steps = Math.min(maxSteps, Math.max(1, Math.ceil(length / spacing) + 1))
   const particles = new Path2D()
   const pigment = new Path2D()
   let segment = 0
