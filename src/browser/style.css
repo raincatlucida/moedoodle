@@ -499,7 +499,7 @@ body.studio-open #connection { margin: 0; padding-block: 4px; grid-row: 2; }
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
   gap: 8px;
   padding: 8px 12px;
-  max-height: 155px;
+  max-height: 195px;
   overflow-y: auto;
   border-top: 1px solid var(--line);
   background: var(--surface-low);
