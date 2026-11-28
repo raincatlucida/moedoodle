@@ -202,9 +202,9 @@ function paintTexture(
   scale: number,
 ) {
   const length = samples.at(-1)!.distance
-  const spacingFactor = brush === 'spray' ? 0.42 : brush === 'marker' ? 0.09 : 0.12
-  const maxSteps = brush === 'spray' ? 800 : 1400
-  const spacing = Math.max(length / (maxSteps - 1), 1.4 * scale, base * spacingFactor)
+  const spacingFactor = brush === 'spray' ? 0.36 : brush === 'marker' ? 0.065 : 0.095
+  const maxSteps = brush === 'spray' ? 900 : 1800
+  const spacing = Math.max(length / (maxSteps - 1), 1.2 * scale, base * spacingFactor)
   const steps = Math.min(maxSteps, Math.max(1, Math.ceil(length / spacing) + 1))
   const particles = new Path2D()
   const pigment = new Path2D()
@@ -224,11 +224,11 @@ function paintTexture(
       ctx.rotate(-Math.PI / 6)
       ctx.beginPath()
       ctx.roundRect(-width * 0.5, -width * 0.24, width, width * 0.48, Math.min(width * 0.18, 2 * scale))
-      ctx.globalAlpha = opacity * 0.18
+      ctx.globalAlpha = opacity * 0.13
       ctx.fill()
       ctx.restore()
     } else if (brush === 'watercolor') {
-      const jitter = (noise(index, 0) - 0.5) * width * 0.14
+      const jitter = (noise(index, 0) - 0.5) * width * 0.12
       const radius = Math.max(1.25 * scale, width * 0.56)
       dab(particles, point.x + jitter, point.y - jitter * 0.6, radius)
       if (index % 2 === 0) dab(pigment, point.x, point.y, radius * 0.78)
@@ -244,15 +244,15 @@ function paintTexture(
     }
   }
   if (brush === 'watercolor') {
-    ctx.shadowBlur = Math.min(12 * scale, base * 0.22)
+    ctx.shadowBlur = Math.min(14 * scale, base * 0.26)
     ctx.shadowColor = ctx.fillStyle as string
-    ctx.globalAlpha = opacity * 0.24
+    ctx.globalAlpha = opacity * 0.28
     ctx.fill(particles)
     ctx.shadowBlur = 0
-    ctx.globalAlpha = opacity * 0.15
+    ctx.globalAlpha = opacity * 0.18
     ctx.fill(pigment)
   } else if (brush === 'spray') {
-    ctx.globalAlpha = opacity * 0.4
+    ctx.globalAlpha = opacity * 0.44
     ctx.fill(particles)
   }
 }

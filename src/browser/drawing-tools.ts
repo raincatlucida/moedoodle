@@ -14,14 +14,19 @@ interface Settings {
 
 const storageKey = 'moew-drawing-tools'
 const colorPattern = /^#[0-9a-f]{6}$/i
-const defaultPalette = ['#152633', '#ffffff', '#d84543', '#f4943c', '#f1cb47', '#379355', '#2783be', '#7652a8']
+const defaultPalette = [
+  '#152633', '#4b5563', '#9ca3af', '#ffffff',
+  '#d84543', '#f4943c', '#f1cb47', '#84cc16',
+  '#379355', '#14b8a6', '#2783be', '#3b82f6',
+  '#6366f1', '#7652a8', '#ec4899', '#8b5a2b',
+]
 const brushDefaults: Record<Pen['brush'], BrushOptions> = {
   round: { width: 7, opacity: 1, pressure: true },
   pencil: { width: 6, opacity: 0.65, pressure: true },
-  marker: { width: 7, opacity: 1, pressure: true },
-  watercolor: { width: 7, opacity: 1, pressure: true },
-  spray: { width: 7, opacity: 1, pressure: true },
-  glow: { width: 10, opacity: 1, pressure: true },
+  marker: { width: 7, opacity: 0.78, pressure: true },
+  watercolor: { width: 7, opacity: 0.72, pressure: true },
+  spray: { width: 7, opacity: 0.85, pressure: true },
+  glow: { width: 10, opacity: 0.9, pressure: true },
   fine: { width: 5, opacity: 1, pressure: true },
   eraser: { width: 16, opacity: 1, pressure: true },
   fill: { width: 1, opacity: 1, pressure: false },
@@ -84,7 +89,7 @@ function readSettings(): Settings {
     if (typeof parsed.color === 'string' && colorPattern.test(parsed.color)) initial.color = parsed.color
     if (typeof parsed.shortcuts === 'boolean') initial.shortcuts = parsed.shortcuts
     if (Array.isArray(parsed.palette)) {
-      const clean = parsed.palette.filter(color => typeof color === 'string' && colorPattern.test(color)).slice(0, 16)
+      const clean = parsed.palette.filter(color => typeof color === 'string' && colorPattern.test(color)).slice(0, 24)
       if (clean.length) initial.palette = clean
     }
     for (const name of Object.keys(brushes) as Pen['brush'][]) {
@@ -147,26 +152,16 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
         <figcaption data-brush-caption></figcaption>
       </figure>
       <div class="drawing-tool-row">
-        <span>笔号</span>
-        <button type="button" data-width="3" title="3 px">S</button>
-        <button type="button" data-width="7" title="7 px">M</button>
-        <button type="button" data-width="15" title="15 px">L</button>
-        <button type="button" data-width="28" title="28 px">XL</button>
         <button type="button" data-save-color>收藏当前色</button>
         <button type="button" data-remove-color>移除当前色</button>
       </div>
-    </fieldset>
-    <div class="drawing-tool-row">
-      <label><input data-shortcuts type="checkbox"> 键盘快捷键</label>
-      <small>B 圆笔 · E 橡皮 · F 填充 · I 吸管 · Ctrl/⌘+Z 撤销 · Shift+Ctrl/⌘+Z 重做 · 空格拖拽</small>
-    </div>`
+    </fieldset>`
   icons.closest('.tools')!.after(panel)
 
   const opacity = panel.querySelector<HTMLInputElement>('[data-opacity]')!
   const opacityValue = panel.querySelector<HTMLOutputElement>('[data-opacity-value]')!
   const smoothing = panel.querySelector<HTMLInputElement>('[data-smoothing]')!
   const pressure = panel.querySelector<HTMLInputElement>('[data-pressure]')!
-  const shortcuts = panel.querySelector<HTMLInputElement>('[data-shortcuts]')!
   const saveColor = panel.querySelector<HTMLButtonElement>('[data-save-color]')!
   const removeColor = panel.querySelector<HTMLButtonElement>('[data-remove-color]')!
   const fieldset = panel.querySelector('fieldset')!
@@ -218,7 +213,7 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
       swatch.setAttribute('aria-pressed', String(swatch.value.toLowerCase() === current))
     }
     const exists = settings.palette.some(item => item.toLowerCase() === current)
-    saveColor.disabled = settings.palette.length >= 16 || exists
+    saveColor.disabled = settings.palette.length >= 24 || exists
     removeColor.disabled = settings.palette.length <= 1 || !exists
   }
 
@@ -273,7 +268,6 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
   }
 
   color.value = settings.color ?? color.value
-  shortcuts.checked = settings.shortcuts
   painter.setShortcutsEnabled(settings.shortcuts)
   drawPalette()
   selectBrush(selected)
@@ -292,18 +286,10 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
       else updatePen()
     })
   })
-  for (const button of panel.querySelectorAll<HTMLButtonElement>('[data-width]')) {
-    button.addEventListener('click', () => { if (!width.disabled) { width.value = button.dataset.width!; updatePen() } })
-  }
   saveColor.addEventListener('click', () => { settings.palette.push(color.value); drawPalette(); save() })
   removeColor.addEventListener('click', () => {
     settings.palette = settings.palette.filter(swatch => swatch.toLowerCase() !== color.value.toLowerCase())
     drawPalette()
-    save()
-  })
-  shortcuts.addEventListener('change', () => {
-    settings.shortcuts = shortcuts.checked
-    painter.setShortcutsEnabled(settings.shortcuts)
     save()
   })
   canvas.addEventListener('keydown', event => {
@@ -325,6 +311,12 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
   })
 
   return {
+    getShortcutsEnabled: () => settings.shortcuts,
+    setShortcutsEnabled(enabled: boolean) {
+      settings.shortcuts = enabled
+      painter.setShortcutsEnabled(enabled)
+      save()
+    },
     setEnabled(enabled: boolean) {
       fieldset.disabled = !enabled
       for (const control of brushButtons.values()) control.disabled = !enabled

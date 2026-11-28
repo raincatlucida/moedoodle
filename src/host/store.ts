@@ -124,10 +124,11 @@ export class Store {
   async createUser(name: string, username?: string, password?: string, role: Role = 'member', firstAdmin = false): Promise<User> {
     const id = randomUUID()
     const passwordRecord = password === undefined ? null : await derivePasswordRecord(password)
+    const now = Date.now()
     const result = this.db.prepare(`
-      INSERT INTO accounts(id, name, username, password, role)
-      SELECT ?, ?, ?, ?, ? WHERE ? = 0 OR NOT EXISTS (SELECT 1 FROM accounts WHERE role = 'admin')
-    `).run(id, name, username ?? null, passwordRecord, role, Number(firstAdmin))
+      INSERT INTO accounts(id, name, username, password, role, createdAt, lastLoginAt, gamesPlayed)
+      SELECT ?, ?, ?, ?, ?, ?, ?, 0 WHERE ? = 0 OR NOT EXISTS (SELECT 1 FROM accounts WHERE role = 'admin')
+    `).run(id, name, username ?? null, passwordRecord, role, now, now, Number(firstAdmin))
     if (!result.changes) throw new Error('管理员已经初始化')
     return { id, name, role }
   }
@@ -255,6 +256,9 @@ export class Store {
     // A concurrent credential change can invalidate the password while scrypt runs.
     const current = this.db.prepare('SELECT id, name, role FROM accounts WHERE id = ? AND password = ? AND banned = 0')
       .get(account.id, expected)
+    if (current) {
+      this.db.prepare('UPDATE accounts SET lastLoginAt = ? WHERE id = ?').run(Date.now(), account.id)
+    }
     return current ? current as unknown as User : null
   }
 
@@ -301,6 +305,16 @@ export class Store {
       }
       if (!logColumns.some(column => column.name === 'roomCode')) {
         this.db.exec('ALTER TABLE match_logs ADD COLUMN roomCode TEXT')
+      }
+      const accountColumns = this.db.prepare('PRAGMA table_info(accounts)').all()
+      if (!accountColumns.some(column => column.name === 'createdAt')) {
+        this.db.exec('ALTER TABLE accounts ADD COLUMN createdAt INTEGER')
+      }
+      if (!accountColumns.some(column => column.name === 'lastLoginAt')) {
+        this.db.exec('ALTER TABLE accounts ADD COLUMN lastLoginAt INTEGER')
+      }
+      if (!accountColumns.some(column => column.name === 'gamesPlayed')) {
+        this.db.exec('ALTER TABLE accounts ADD COLUMN gamesPlayed INTEGER NOT NULL DEFAULT 0')
       }
       const marker = this.db.prepare("SELECT 1 FROM web_settings WHERE key = 'default_words_v1'").get()
       if (!marker) {
@@ -518,10 +532,24 @@ export class Store {
     }
   }
 
+  incrementGamesPlayed(ids: Iterable<string>) {
+    const stmt = this.db.prepare('UPDATE accounts SET gamesPlayed = gamesPlayed + 1 WHERE id = ?')
+    for (const id of ids) stmt.run(id)
+  }
+
   adminOverview() {
     return {
-      users: this.db.prepare('SELECT id, name, username, role, banned, email, verified FROM accounts LEFT JOIN account_emails ON id = account ORDER BY accounts.rowid DESC LIMIT 100').all(),
-      reviews: this.db.prepare('SELECT id, title, answer, createdAt, featured, mode, author, roomCode FROM web_reviews ORDER BY id DESC LIMIT 100').all(),
+      users: this.db.prepare(`
+        SELECT accounts.id, accounts.name, accounts.username, accounts.role, accounts.banned,
+          accounts.createdAt, accounts.lastLoginAt, accounts.gamesPlayed,
+          account_emails.email, account_emails.verified,
+          coalesce(rankings.score, 0) AS score, coalesce(rankings.flowers, 0) AS flowers
+        FROM accounts
+        LEFT JOIN account_emails ON accounts.id = account_emails.account
+        LEFT JOIN rankings ON accounts.id = rankings.account
+        ORDER BY accounts.rowid DESC LIMIT 500
+      `).all(),
+      reviews: this.db.prepare('SELECT id, title, answer, createdAt, featured, mode, author, roomCode FROM web_reviews ORDER BY id DESC LIMIT 200').all(),
       words: this.words('全部'),
     }
   }
@@ -554,5 +582,49 @@ export class Store {
   }
 
   removeWord(id: number) { this.db.prepare('DELETE FROM custom_words WHERE id = ?').run(id) }
+
+  batchRemoveWords(ids: number[]) {
+    const stmt = this.db.prepare('DELETE FROM custom_words WHERE id = ?')
+    let removed = 0
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const id of ids) removed += Number(stmt.run(id).changes)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+    return removed
+  }
+
+  batchAddWords(entries: { word: string; category: string; aliases: string[] }[]) {
+    let added = 0
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const entry of entries) {
+        if (this.addWord(entry.word, entry.category, entry.aliases)) added++
+      }
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+    return added
+  }
+
+  batchRemoveReviews(ids: number[]) {
+    const stmt = this.db.prepare('DELETE FROM web_reviews WHERE id = ?')
+    let removed = 0
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const id of ids) removed += Number(stmt.run(id).changes)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+    return removed
+  }
+
   close() { this.db.close() }
 }

@@ -10,7 +10,7 @@ import { createReplayController, type ExerciseRecord } from './replay.js'
 import { modeLabels, type ChatLine, type Command, type Review, type RoomConfig, type RoomEditableConfig, type RoomEvent, type RoomPreset, type RoomState, type RoomSummary, type User } from '../shared/protocol.js'
 
 const canvas = el<HTMLCanvasElement>('drawing')
-const mainViews = ['lobby', 'studio', 'reviews', 'admin', 'settings'] as const
+const mainViews = ['lobby', 'studio', 'reviews', 'leaderboard', 'admin', 'settings'] as const
 const lastRoomKey = 'moew-active-room'
 
 let user: User | null = null
@@ -19,6 +19,7 @@ let pendingLogin: (() => void) | undefined
 let state: RoomState | null = null
 let view: typeof mainViews[number] = 'lobby'
 let settingsReturn: typeof mainViews[number] = 'lobby'
+let leaderboardReturn: typeof mainViews[number] = 'lobby'
 let studioMode: 'online' | 'practice' | 'solo' | 'replay' = 'online'
 let exercise: { words: string[]; index: number; seconds: number; deadline: number; records: ExerciseRecord[] } | undefined
 let finishedExercise: LocalReview | undefined
@@ -432,8 +433,8 @@ function setupStudio(mode: typeof studioMode, title: string) {
   button('save-review').hidden = mode !== 'practice'
   el('replay-controls').hidden = mode !== 'replay'
   const local = mode === 'practice' || mode === 'solo'
-  for (const id of ['import-board', 'export-board']) button(id).hidden = !local
   button('solo-next').hidden = mode !== 'solo'
+  button('export').hidden = true
   painter.setLocal(local)
   painter.resetView()
   painter.accept({ type: 'board', marks: [] })
@@ -629,6 +630,7 @@ function updateState(next: RoomState) {
   button('room-settings').hidden = next.host !== user?.id || !['lobby', 'finished'].includes(next.phase)
   painter.setEnabled(next.canDraw)
   updateTools(next.canDraw, next.canDraw && (next.host === user?.id || next.artist === user?.id))
+  button('export').hidden = next.room.mode !== 'guess' || !['reveal', 'finished'].includes(next.phase)
   button('save-review').hidden = next.room.mode === 'guess' || !next.canDraw
   button('toggle-host-draw').hidden = next.room.mode === 'guess' || next.host !== user?.id
   button('toggle-host-draw').textContent = next.room.mode === 'host' ? '开放共画' : '仅房主画'
@@ -1049,23 +1051,6 @@ bind('save-review', async () => {
   const { saveLocalReview } = await import('./local-boards.js')
   feedback(saveLocalReview('自由试画', null, painter.snapshot(), maxLocalReviews) ? '本机复盘已保存' : '先画一点再保存')
 })
-bind('import-board', () => input('board-file').click())
-input('board-file').addEventListener('change', () => {
-  const file = input('board-file').files?.[0]
-  input('board-file').value = ''
-  if (!file) return
-  const mode = studioMode
-  void import('./local-boards.js').then(module => module.importBoard(file)).then(marks => {
-    if (view === 'studio' && studioMode === mode && (mode === 'practice' || mode === 'solo')) {
-      painter.accept({ type: 'board', marks })
-      feedback('笔迹已导入')
-    }
-  }).catch(showError)
-})
-bind('export-board', async () => {
-  const { exportBoard } = await import('./local-boards.js')
-  exportBoard(painter.snapshot())
-})
 
 function captureExercise() {
   if (!exercise) return
@@ -1100,6 +1085,7 @@ function displayExerciseFinish() {
   el('round-results').hidden = true
   button('phase-start').hidden = true
   button('suggest-link').hidden = true
+  button('export').hidden = false
   button('phase-review').hidden = !finishedExercise?.records?.some(record => record.marks.length)
 }
 
@@ -1141,45 +1127,58 @@ submit('solo-form', async fields => {
   pushIslandNotice('喵朵朵', statusText)
 })
 
-bind('zoom-in', () => painter.zoomBy(1.2))
-bind('zoom-out', () => painter.zoomBy(1 / 1.2))
-bind('reset-view', () => painter.resetView())
-bind('hand-mode', () => {
-  const control = button('hand-mode')
-  const enabled = control.getAttribute('aria-pressed') !== 'true'
-  control.setAttribute('aria-pressed', String(enabled))
-  painter.setHandMode(enabled)
+canvas.addEventListener('zoomchange', event => {
+  const zoom = (event as CustomEvent<{ zoom: number }>).detail.zoom
+  const badge = button('zoom-badge')
+  badge.hidden = zoom <= 1.01
+  badge.textContent = Math.round(zoom * 100) + '%'
 })
+bind('zoom-badge', () => painter.resetView())
 select('guides').addEventListener('change', () => {
   painter.setGuide(select('guides').value as 'none' | 'thirds' | 'symmetry' | 'perspective')
 })
 
 bind('leaderboard-link', async () => {
   setNavigation(false)
+  leaderboardReturn = view === 'leaderboard' ? leaderboardReturn : view
   const container = el('leaderboard-content')
   container.textContent = '正在加载…'
-  dialog('leaderboard-dialog').showModal()
+  show('leaderboard')
   type Entry = { name: string; score: number; flowers: number }
   const ranking = await api<{ score: Entry[]; flowers: Entry[] }>('leaderboard')
   container.replaceChildren()
   for (const key of ['score', 'flowers'] as const) {
-    const section = document.createElement('section')
+    const group = document.createElement('section')
+    group.className = 'miuix-group'
     const heading = document.createElement('h2')
-    heading.textContent = key === 'score' ? '积分' : '小红花'
-    const list = document.createElement('ol')
+    heading.className = 'miuix-group-title'
+    heading.textContent = key === 'score' ? '积分榜' : '小红花榜'
+    const card = document.createElement('div')
+    card.className = 'miuix-card'
     ranking[key].forEach((entry, index) => {
-      const item = document.createElement('li')
-      item.textContent = (index + 1) + '. ' + entry.name + ' · ' + entry[key]
-      list.append(item)
+      const row = document.createElement('div')
+      row.className = 'miuix-row miuix-static-row'
+      const left = document.createElement('span')
+      const title = document.createElement('strong')
+      title.textContent = `${index + 1}. ${entry.name}`
+      left.append(title)
+      const val = document.createElement('strong')
+      val.textContent = `${entry[key]} ${key === 'score' ? '分' : '朵'}`
+      row.append(left, val)
+      card.append(row)
     })
     if (!ranking[key].length) {
-      const item = document.createElement('li')
-      item.textContent = '暂无记录'
-      list.append(item)
+      const row = document.createElement('div')
+      row.className = 'miuix-row miuix-static-row'
+      row.textContent = '暂无上榜记录'
+      card.append(row)
     }
-    section.append(heading, list)
-    container.append(section)
+    group.append(heading, card)
+    container.append(group)
   }
+})
+bind('leaderboard-back', () => {
+  show(leaderboardReturn === 'leaderboard' ? 'lobby' : leaderboardReturn)
 })
 
 bind('join-link', () => openJoin())
@@ -1220,6 +1219,11 @@ async function updateWakeLock() {
   } catch { /* 系统或浏览器可能不允许保持屏幕常亮。 */ }
   finally { requestingWakeLock = false }
 }
+
+input('settings-shortcuts').checked = drawingTools.getShortcutsEnabled()
+input('settings-shortcuts').addEventListener('change', () => {
+  drawingTools.setShortcutsEnabled(input('settings-shortcuts').checked)
+})
 
 let keepAliveAudio: HTMLAudioElement | undefined
 function updateKeepAliveAudio() {

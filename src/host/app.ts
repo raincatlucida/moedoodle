@@ -473,6 +473,9 @@ export function createHost(options: HostOptions) {
       wordEntry.extend({ type: z.literal('word-add'), category }),
       wordEntry.extend({ type: z.literal('word-update'), id: numericId, category }),
       z.object({ type: z.literal('word-remove'), id: numericId }),
+      z.object({ type: z.literal('word-batch-remove'), ids: z.array(numericId).min(1).max(500) }),
+      z.object({ type: z.literal('word-batch-add'), entries: z.array(wordEntry.extend({ category })).min(1).max(500) }),
+      z.object({ type: z.literal('review-batch-remove'), ids: z.array(numericId).min(1).max(500) }),
       z.object({ type: z.literal('room-close'), id: z.string().regex(/^[A-Z2-9]{6}$/) }),
     ]).parse(request.body)
     if (action.type === 'word-add' || action.type === 'word-update') {
@@ -503,6 +506,9 @@ export function createHost(options: HostOptions) {
         }
         break
       case 'word-remove': store.removeWord(action.id); break
+      case 'word-batch-remove': store.batchRemoveWords(action.ids); break
+      case 'word-batch-add': store.batchAddWords(action.entries); break
+      case 'review-batch-remove': store.batchRemoveReviews(action.ids); break
       case 'room-close': rooms.close(action.id); break
       case 'email-verify': store.setEmailVerification(action.id, action.enabled); break
       case 'account-role':

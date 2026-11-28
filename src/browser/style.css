@@ -449,7 +449,48 @@ body.studio-open #connection { margin: 0; padding-block: 4px; grid-row: 2; }
   align-items: stretch;
   min-height: 0;
 }
+.studio-grid.solo {
+  grid-template-columns: minmax(0, 1fr);
+}
+.studio-grid.solo .studio-sidebar { display: none; }
 .workbench { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.zoom-badge {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 4;
+  min-height: 28px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid #ffffff2b;
+  background: #0c111dcc;
+  color: #f4f7ff;
+  font-size: .74rem;
+  font-variant-numeric: tabular-nums;
+  backdrop-filter: blur(12px);
+}
+#replay-controls {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-low);
+}
+#replay-controls label {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  font-size: .78rem;
+}
+#replay-controls button, #replay-controls select {
+  min-height: 30px;
+  padding: 3px 10px;
+  font-size: .76rem;
+}
+#replay-pdf { margin-inline-start: auto; }
 .board-heading { padding: 4px 12px; min-height: 34px; font-size: .8rem; background: var(--surface-low); border-bottom: 1px solid var(--line); }
 #round-progress { width: clamp(46px, 10vw, 110px); height: 8px; margin-inline-start: auto; accent-color: var(--accent); }
 #round-progress.urgent { accent-color: #e05b72; }
@@ -745,8 +786,86 @@ dialog {
 dialog::backdrop { background: #0d13278c; backdrop-filter: blur(4px); }
 dialog .actions { margin-top: 12px; }
 dialog [data-close] { min-height: 34px; padding-inline: 12px; }
-#room-advanced > summary { cursor: pointer; font-weight: 650; padding: 10px 12px; border-radius: var(--radius-small); background: var(--surface-high); }
-#room-advanced fieldset { border: 1px solid var(--line); border-radius: var(--radius-medium); min-inline-size: 0; margin: 0; }
+.miuix-dialog {
+  width: min(520px, 100% - 24px);
+  background: var(--paper);
+}
+.miuix-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.miuix-textarea-field { margin-top: 6px; padding: 0 4px; }
+.miuix-submit { justify-self: end; min-height: 38px; padding: 6px 22px; }
+.miuix-row select, .miuix-row input[type="text"], .miuix-row input[type="number"], .miuix-row input[type="password"], .miuix-row input:not([type]) {
+  max-width: 190px;
+  min-height: 34px;
+  padding: 4px 10px;
+  font-size: .84rem;
+}
+.admin-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 12px 0 8px;
+}
+.admin-toolbar-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.admin-table-wrap {
+  width: 100%;
+  max-height: 52dvh;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+}
+.admin-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: .82rem;
+}
+.admin-table th, .admin-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  border-right: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+  text-align: left;
+  vertical-align: middle;
+}
+.admin-table th:last-child, .admin-table td:last-child { border-right: 0; }
+.admin-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--surface-low);
+  font-weight: 700;
+  white-space: nowrap;
+}
+.admin-table tbody tr:hover { background: color-mix(in srgb, var(--surface-high) 55%, transparent); }
+.admin-table td button { min-height: 28px; padding: 2px 9px; font-size: .74rem; }
+.admin-table-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.member-detail-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px 16px;
+  margin: 14px 0 0;
+  font-size: .88rem;
+}
+.member-detail-grid dt { color: var(--muted); font-weight: 600; }
+.member-detail-grid dd { margin: 0; word-break: break-all; }
+.admin-batch-box {
+  margin: 10px 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface-low);
+  display: grid;
+  gap: 8px;
+}
+#room-advanced > summary { cursor: pointer; font-weight: 650; padding: 10px 14px; border-radius: 14px; background: var(--surface-high); }
+.miuix-dialog #room-advanced > summary { background: var(--panel); border: 1px solid var(--line); }
 #room-advanced textarea { width: 100%; }
 #room-advanced small { color: var(--muted); font-weight: 400; }
 #room-advanced .form-grid > label { flex: 1 1 120px; min-width: 0; }

@@ -1,11 +1,26 @@
 import type { Review, RoomSummary, User } from '../shared/protocol.js'
 import { api, bind, button, dialog, el, feedback, form, input, makeButton, showError, submit } from './api.js'
 
+interface AdminUser {
+  id: string
+  name: string
+  username?: string | null
+  role: string
+  banned: number
+  createdAt?: number | null
+  lastLoginAt?: number | null
+  gamesPlayed?: number
+  email?: string | null
+  verified?: number
+  score?: number
+  flowers?: number
+}
+
 interface AdminOverview {
   rooms: RoomSummary[]
-  users: { id: string; name: string; role: string; banned: number; email?: string; verified?: number }[]
+  users: AdminUser[]
   words: { id: number; category: string; word: string; aliases: string[] }[]
-  reviews: Review[]
+  reviews: (Review & { author?: string | null; roomCode?: string | null })[]
 }
 
 interface WordSuggestion {
@@ -23,9 +38,19 @@ interface AdminHost {
   reloadHome: () => Promise<void>
 }
 
+function formatTime(ms?: number | null) {
+  if (!ms) return '—'
+  return new Date(ms).toLocaleString('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+  })
+}
+
 export function setupAdmin(host: AdminHost) {
   let adminTab = 'rooms'
   let managedWords: AdminOverview['words'] = []
+  let managedUsers: AdminUser[] = []
+  let userSearch = ''
+  let userRoleFilter = 'all'
   let editingWord: number | undefined
   let editingSuggestion: number | undefined
 
@@ -47,36 +72,284 @@ export function setupAdmin(host: AdminHost) {
     ;(wordForm.elements.namedItem('word') as HTMLInputElement).focus()
   }
 
+  function openMemberDetail(account: AdminUser) {
+    const roleLabel = ({ admin: '管理员', guest: '游客', member: '正式成员' }[account.role] ?? account.role)
+    const entries: [string, string][] = [
+      ['用户 ID', account.id],
+      ['昵称', account.name],
+      ['用户名', account.username ?? '—'],
+      ['身份角色', roleLabel],
+      ['账号状态', account.banned ? '已封禁' : '正常'],
+      ['累计积分', String(account.score ?? 0)],
+      ['小红花', String(account.flowers ?? 0)],
+      ['对局次数', String(account.gamesPlayed ?? 0)],
+      ['绑定邮箱', account.email ? `${account.email}（${account.verified ? '已验证' : '待验证'}）` : '未绑定'],
+      ['注册时间', formatTime(account.createdAt)],
+      ['上次登录', formatTime(account.lastLoginAt)],
+    ]
+    const body = el('member-detail-body')
+    body.replaceChildren(...entries.flatMap(([k, v]) => {
+      const dt = document.createElement('dt')
+      dt.textContent = k
+      const dd = document.createElement('dd')
+      dd.textContent = v
+      return [dt, dd]
+    }))
+    dialog('member-detail-dialog').showModal()
+  }
+
   function renderManagedWords() {
     const area = document.getElementById('managed-words')
     if (!area) return
     const query = input('word-filter').value.trim().toLocaleLowerCase()
-    const list = document.createElement('ul')
-    list.className = 'room-list'
     const words = managedWords.filter(word => !query ||
       [word.category, word.word, ...(word.aliases ?? [])].some(value => value.toLocaleLowerCase().includes(query)),
     )
+
+    const selectedIds = new Set<number>()
+    const toolbar = document.createElement('div')
+    toolbar.className = 'admin-toolbar'
+    const leftGroup = document.createElement('div')
+    leftGroup.className = 'admin-toolbar-group'
+    const rightGroup = document.createElement('div')
+    rightGroup.className = 'admin-toolbar-group'
+
+    const countBadge = document.createElement('span')
+    countBadge.textContent = `共 ${words.length} 条（总计 ${managedWords.length}）`
+    const batchDeleteBtn = makeButton('批量删除所选', () => {
+      if (!selectedIds.size) return
+      if (!window.confirm(`确认删除选中的 ${selectedIds.size} 条题目？`)) return
+      void manage({ type: 'word-batch-remove', ids: [...selectedIds] }).catch(showError)
+    })
+    batchDeleteBtn.disabled = true
+
+    const batchImportToggle = makeButton('批量导入', () => {
+      batchBox.hidden = !batchBox.hidden
+    })
+    const exportCsvBtn = makeButton('导出表格 (CSV)', () => {
+      const lines = ['分类,题目,同义词', ...words.map(w =>
+        [w.category, w.word, (w.aliases ?? []).join('|')].map(v => `"${v.replace(/"/g, '""')}"`).join(','),
+      )]
+      const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'moewdoodle-words.csv'
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    })
+
+    leftGroup.append(countBadge)
+    rightGroup.append(batchDeleteBtn, batchImportToggle, exportCsvBtn)
+    toolbar.append(leftGroup, rightGroup)
+
+    const batchBox = document.createElement('div')
+    batchBox.className = 'admin-batch-box'
+    batchBox.hidden = true
+    const batchTip = document.createElement('small')
+    batchTip.textContent = '每行一条，格式：分类 | 题目 | 同义词1,同义词2（同义词可省略）'
+    const batchText = document.createElement('textarea')
+    batchText.rows = 5
+    batchText.placeholder = '动物 | 小猫 | 猫咪,喵星人\n食物 | 汉堡 | 汉堡包'
+    const batchSubmit = makeButton('确认导入', () => {
+      const entries = batchText.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(line => {
+        const [category = '', word = '', aliasesStr = ''] = line.split('|').map(s => s.trim())
+        const aliases = aliasesStr ? aliasesStr.split(/[,，]/).map(s => s.trim()).filter(Boolean) : []
+        return { category, word, aliases }
+      }).filter(entry => entry.category && entry.word)
+      if (!entries.length) { feedback('未解析到有效词条'); return }
+      void manage({ type: 'word-batch-add', entries }).catch(showError)
+    })
+    batchSubmit.className = 'primary'
+    batchBox.append(batchTip, batchText, batchSubmit)
+
+    const tableWrap = document.createElement('div')
+    tableWrap.className = 'admin-table-wrap'
+    const table = document.createElement('table')
+    table.className = 'admin-table'
+    const thead = document.createElement('thead')
+    const headRow = document.createElement('tr')
+    const checkAll = document.createElement('input')
+    checkAll.type = 'checkbox'
+    checkAll.setAttribute('aria-label', '全选题目')
+
+    const syncSelection = () => {
+      batchDeleteBtn.disabled = !selectedIds.size
+      batchDeleteBtn.textContent = selectedIds.size ? `批量删除 (${selectedIds.size})` : '批量删除所选'
+    }
+
+    const rowChecks: HTMLInputElement[] = []
+    checkAll.addEventListener('change', () => {
+      selectedIds.clear()
+      for (const cb of rowChecks) {
+        cb.checked = checkAll.checked
+        if (cb.checked) selectedIds.add(Number(cb.value))
+      }
+      syncSelection()
+    })
+
+    const thCheck = document.createElement('th')
+    thCheck.append(checkAll)
+    headRow.append(thCheck)
+    for (const col of ['分类', '题目', '同义词（均算答对）', '操作']) {
+      const th = document.createElement('th')
+      th.textContent = col
+      headRow.append(th)
+    }
+    thead.append(headRow)
+
+    const tbody = document.createElement('tbody')
     for (const word of words) {
-      const row = document.createElement('li')
-      const caption = document.createElement('span')
-      caption.textContent = [word.category, word.word, ...(word.aliases ?? [])].join(' · ')
-      const controls = document.createElement('div')
-      controls.className = 'actions'
-      controls.append(
-        makeButton('编辑', () => editWord(word), '编辑 ' + word.word),
-        makeButton('移除', () => { void manage({ type: 'word-remove', id: word.id }).catch(showError) }, '移除 ' + word.word),
+      const tr = document.createElement('tr')
+      const tdCheck = document.createElement('td')
+      const cb = document.createElement('input')
+      cb.type = 'checkbox'
+      cb.value = String(word.id)
+      cb.addEventListener('change', () => {
+        if (cb.checked) selectedIds.add(word.id)
+        else selectedIds.delete(word.id)
+        checkAll.checked = rowChecks.length > 0 && selectedIds.size === rowChecks.length
+        syncSelection()
+      })
+      rowChecks.push(cb)
+      tdCheck.append(cb)
+
+      const tdCat = document.createElement('td')
+      tdCat.textContent = word.category
+      const tdWord = document.createElement('td')
+      tdWord.textContent = word.word
+      const tdAliases = document.createElement('td')
+      tdAliases.textContent = (word.aliases ?? []).join('、') || '—'
+      const tdAct = document.createElement('td')
+      const actWrap = document.createElement('div')
+      actWrap.className = 'admin-table-actions'
+      actWrap.append(
+        makeButton('编辑', () => editWord(word)),
+        makeButton('删除', () => { void manage({ type: 'word-remove', id: word.id }).catch(showError) }),
       )
-      row.append(caption, controls)
-      list.append(row)
+      tdAct.append(actWrap)
+      tr.append(tdCheck, tdCat, tdWord, tdAliases, tdAct)
+      tbody.append(tr)
     }
     if (!words.length) {
-      const empty = document.createElement('li')
-      empty.textContent = '没有匹配的题目'
-      list.append(empty)
+      const tr = document.createElement('tr')
+      const td = document.createElement('td')
+      td.colSpan = 5
+      td.textContent = '没有匹配的题目'
+      tr.append(td)
+      tbody.append(tr)
     }
+    table.append(thead, tbody)
+    tableWrap.append(table)
+
     const heading = document.createElement('h2')
-    heading.textContent = '全站默认题库'
-    area.replaceChildren(heading, list)
+    heading.textContent = '全站默认题库（批量表格管理）'
+    area.replaceChildren(heading, toolbar, batchBox, tableWrap)
+  }
+
+  function renderUsersTable(container: HTMLElement) {
+    const q = userSearch.trim().toLocaleLowerCase()
+    const filtered = managedUsers.filter(u => {
+      if (userRoleFilter === 'banned' && !u.banned) return false
+      if (['admin', 'member', 'guest'].includes(userRoleFilter) && u.role !== userRoleFilter) return false
+      if (!q) return true
+      return [u.name, u.username ?? '', u.email ?? '', u.id].some(v => v.toLocaleLowerCase().includes(q))
+    })
+
+    const toolbar = document.createElement('div')
+    toolbar.className = 'admin-toolbar'
+    const searchInput = document.createElement('input')
+    searchInput.type = 'search'
+    searchInput.placeholder = '筛选昵称、用户名、邮箱或 ID'
+    searchInput.value = userSearch
+    searchInput.addEventListener('input', () => { userSearch = searchInput.value; renderUsersTable(container) })
+
+    const roleSelect = document.createElement('select')
+    for (const [val, label] of [['all', '全部身份'], ['admin', '管理员'], ['member', '正式成员'], ['guest', '游客'], ['banned', '已封禁']]) {
+      roleSelect.add(new Option(label, val))
+    }
+    roleSelect.value = userRoleFilter
+    roleSelect.addEventListener('change', () => { userRoleFilter = roleSelect.value; renderUsersTable(container) })
+
+    const countSpan = document.createElement('span')
+    countSpan.textContent = `显示 ${filtered.length} / ${managedUsers.length} 位成员`
+    toolbar.append(searchInput, roleSelect, countSpan)
+
+    const tableWrap = document.createElement('div')
+    tableWrap.className = 'admin-table-wrap'
+    const table = document.createElement('table')
+    table.className = 'admin-table'
+    const thead = document.createElement('thead')
+    const headRow = document.createElement('tr')
+    for (const col of ['昵称', '用户名', '身份', '积分 / 花', '对局数', '注册时间', '上次登录', '状态', '操作']) {
+      const th = document.createElement('th')
+      th.textContent = col
+      headRow.append(th)
+    }
+    thead.append(headRow)
+
+    const currentUser = host.getUser()
+    const tbody = document.createElement('tbody')
+    for (const account of filtered) {
+      const tr = document.createElement('tr')
+      const tdName = document.createElement('td')
+      tdName.textContent = account.name
+      const tdUser = document.createElement('td')
+      tdUser.textContent = account.username ?? '—'
+      const tdRole = document.createElement('td')
+      tdRole.textContent = ({ admin: '管理员', guest: '游客', member: '成员' }[account.role] ?? account.role)
+      const tdScore = document.createElement('td')
+      tdScore.textContent = `${account.score ?? 0} / ${account.flowers ?? 0}`
+      const tdGames = document.createElement('td')
+      tdGames.textContent = String(account.gamesPlayed ?? 0)
+      const tdCreated = document.createElement('td')
+      tdCreated.textContent = formatTime(account.createdAt)
+      const tdLogin = document.createElement('td')
+      tdLogin.textContent = formatTime(account.lastLoginAt)
+      const tdStatus = document.createElement('td')
+      tdStatus.textContent = account.banned ? '已封禁' : '正常'
+
+      const tdAct = document.createElement('td')
+      const actWrap = document.createElement('div')
+      actWrap.className = 'admin-table-actions'
+      actWrap.append(makeButton('详情', () => openMemberDetail(account)))
+      if (account.role !== 'admin') {
+        actWrap.append(makeButton(account.banned ? '解封' : '封禁', () => {
+          void manage({ type: 'ban', id: account.id, enabled: !account.banned }).catch(showError)
+        }))
+        actWrap.append(makeButton('注销', () => {
+          if (window.confirm(`永久注销 ${account.name}？`)) void manage({ type: 'account-remove', id: account.id }).catch(showError)
+        }))
+      }
+      if (account.id !== currentUser?.id && account.role !== 'guest' && !account.banned) {
+        actWrap.append(makeButton(account.role === 'admin' ? '降为成员' : '设为管理', () => {
+          if (window.confirm('确认修改管理权限？')) {
+            void manage({ type: 'account-role', id: account.id, role: account.role === 'admin' ? 'member' : 'admin' }).catch(showError)
+          }
+        }))
+      }
+      tdAct.append(actWrap)
+      tr.append(tdName, tdUser, tdRole, tdScore, tdGames, tdCreated, tdLogin, tdStatus, tdAct)
+      tbody.append(tr)
+    }
+    if (!filtered.length) {
+      const tr = document.createElement('tr')
+      const td = document.createElement('td')
+      td.colSpan = 9
+      td.textContent = '暂无匹配成员'
+      tr.append(td)
+      tbody.append(tr)
+    }
+    table.append(thead, tbody)
+    tableWrap.append(table)
+
+    const heading = document.createElement('h2')
+    heading.textContent = '成员列表'
+    container.replaceChildren(heading, toolbar, tableWrap)
+    if (q && document.activeElement !== searchInput) {
+      searchInput.focus()
+      searchInput.setSelectionRange(q.length, q.length)
+    }
   }
 
   async function manage(action: Record<string, unknown>) {
@@ -135,14 +408,14 @@ export function setupAdmin(host: AdminHost) {
       api<AdminOverview>('admin'),
       api<{ announcement: string }>('home'),
       tab === 'words' ? api<{ suggestions: WordSuggestion[] }>('admin/suggestions') : Promise.resolve({ suggestions: [] as WordSuggestion[] }),
-      tab === 'rooms' ? api<{ totalUsers: number; activeRooms: number; onlinePlayers: number; uptimeSeconds: number }>('admin/overview') : Promise.resolve(undefined),
+      tab === 'rooms' ? api<{ totalUsers: number; activeRooms: number; onlinePlayers: number; uptimeSeconds: number; totalWords: number; totalMatches: number; totalReviews: number }>('admin/overview') : Promise.resolve(undefined),
     ])
     if (host.getView() !== 'admin' || adminTab !== tab) return
 
     const notice = form('notice-form').elements.namedItem('value') as HTMLTextAreaElement
     if (document.activeElement !== notice) notice.value = home.announcement
 
-    function section(title: string, rows: { caption: string; label?: string; action?: Record<string, unknown>; review?: number; extra?: HTMLButtonElement[] }[]) {
+    function section(title: string, rows: { caption: string; label?: string; action?: Record<string, unknown>; extra?: HTMLButtonElement[] }[]) {
       const heading = document.createElement('h2')
       heading.textContent = title
       const list = document.createElement('ul')
@@ -150,12 +423,6 @@ export function setupAdmin(host: AdminHost) {
       for (const row of rows) {
         const item = document.createElement('li')
         item.textContent = row.caption
-        if (row.review) item.append(
-          makeButton('预览', () => { void host.openReplay(row.review!).catch(showError) }),
-          makeButton('删除', () => {
-            if (window.confirm('删除这条云端复盘？')) void manage({ type: 'review-remove', id: row.review }).catch(showError)
-          }),
-        )
         if (row.action && row.label) item.append(makeButton(row.label, () => {
           void manage(row.action!).catch(showError)
         }, `${row.label} ${row.caption}`))
@@ -175,7 +442,9 @@ export function setupAdmin(host: AdminHost) {
       metricList.className = 'data-counts'
       for (const [name, value] of [
         ['注册与游客账号', overview.totalUsers], ['活跃画室', overview.activeRooms],
-        ['当前在线', overview.onlinePlayers], ['运行时间', Math.floor(overview.uptimeSeconds / 60) + ' 分钟'],
+        ['当前在线', overview.onlinePlayers], ['题库词条', overview.totalWords],
+        ['对局记录', overview.totalMatches], ['云端复盘', overview.totalReviews],
+        ['运行时间', Math.floor(overview.uptimeSeconds / 60) + ' 分钟'],
       ]) {
         const tile = document.createElement('div')
         const term = document.createElement('dt')
@@ -189,38 +458,111 @@ export function setupAdmin(host: AdminHost) {
     }
 
     if (tab === 'rooms') section('在线画室', data.rooms.map(room => ({
-      caption: room.title + (room.visibility === 'invite' ? ' · 仅邀请' : ''),
-      label: '关闭',
+      caption: `${room.title} · ${room.id} · ${room.count}/${room.capacity}` + (room.visibility === 'invite' ? ' · 仅邀请' : ''),
+      label: '关闭画室',
       action: { type: 'room-close', id: room.id },
     })))
 
-    const currentUser = host.getUser()
-    if (tab === 'users') section('成员', data.users.map(account => ({
-      caption: account.name + ' · ' + ({ admin: '管理员', guest: '游客', member: '成员' }[account.role] ?? account.role) +
-        (account.email ? ' · ' + account.email + (account.verified ? '（已验证）' : '（待验证）') : ''),
-      extra: [
-        ...(account.email ? [makeButton(account.verified ? '取消验证' : '标记已验证', () => {
-          void manage({ type: 'email-verify', id: account.id, enabled: !account.verified }).catch(showError)
-        })] : []),
-        ...(account.id !== currentUser?.id && account.role !== 'guest' && !account.banned ? [makeButton(account.role === 'admin' ? '取消管理员' : '设为管理员', () => {
-          if (window.confirm('确认修改此账号的管理权限？')) {
-            void manage({ type: 'account-role', id: account.id, role: account.role === 'admin' ? 'member' : 'admin' }).catch(showError)
-          }
-        })] : []),
-        ...(account.role !== 'admin' ? [makeButton('注销', () => {
-          if (window.confirm('永久注销此账号？')) void manage({ type: 'account-remove', id: account.id }).catch(showError)
-        })] : []),
-      ],
-      label: account.role === 'admin' ? undefined : account.banned ? '解除封禁' : '封禁',
-      action: { type: 'ban', id: account.id, enabled: !account.banned },
-    })))
+    if (tab === 'users') {
+      managedUsers = data.users
+      const wrap = document.createElement('div')
+      area.append(wrap)
+      renderUsersTable(wrap)
+      return
+    }
 
-    if (tab === 'reviews') section('复盘', data.reviews.map(review => ({
-      caption: review.title,
-      review: review.id,
-      label: review.featured ? '取消精选' : '设为精选',
-      action: { type: 'feature', id: review.id, enabled: !review.featured },
-    })))
+    if (tab === 'reviews') {
+      const selectedIds = new Set<number>()
+      const toolbar = document.createElement('div')
+      toolbar.className = 'admin-toolbar'
+      const batchDeleteBtn = makeButton('批量删除所选', () => {
+        if (!selectedIds.size) return
+        if (!window.confirm(`确认删除选中的 ${selectedIds.size} 条云端复盘？`)) return
+        void manage({ type: 'review-batch-remove', ids: [...selectedIds] }).catch(showError)
+      })
+      batchDeleteBtn.disabled = true
+      toolbar.append(document.createTextNode(`共 ${data.reviews.length} 条云端复盘`), batchDeleteBtn)
+
+      const tableWrap = document.createElement('div')
+      tableWrap.className = 'admin-table-wrap'
+      const table = document.createElement('table')
+      table.className = 'admin-table'
+      const thead = document.createElement('thead')
+      const headRow = document.createElement('tr')
+      const checkAll = document.createElement('input')
+      checkAll.type = 'checkbox'
+      const rowChecks: HTMLInputElement[] = []
+      const syncSel = () => {
+        batchDeleteBtn.disabled = !selectedIds.size
+        batchDeleteBtn.textContent = selectedIds.size ? `批量删除 (${selectedIds.size})` : '批量删除所选'
+      }
+      checkAll.addEventListener('change', () => {
+        selectedIds.clear()
+        for (const cb of rowChecks) {
+          cb.checked = checkAll.checked
+          if (cb.checked) selectedIds.add(Number(cb.value))
+        }
+        syncSel()
+      })
+      const thCheck = document.createElement('th')
+      thCheck.append(checkAll)
+      headRow.append(thCheck)
+      for (const col of ['标题', '答案', '模式', '画家', '时间', '操作']) {
+        const th = document.createElement('th')
+        th.textContent = col
+        headRow.append(th)
+      }
+      thead.append(headRow)
+
+      const tbody = document.createElement('tbody')
+      for (const review of data.reviews) {
+        const tr = document.createElement('tr')
+        const tdCheck = document.createElement('td')
+        const cb = document.createElement('input')
+        cb.type = 'checkbox'
+        cb.value = String(review.id)
+        cb.addEventListener('change', () => {
+          if (cb.checked) selectedIds.add(review.id)
+          else selectedIds.delete(review.id)
+          checkAll.checked = rowChecks.length > 0 && selectedIds.size === rowChecks.length
+          syncSel()
+        })
+        rowChecks.push(cb)
+        tdCheck.append(cb)
+
+        const tdTitle = document.createElement('td')
+        tdTitle.textContent = review.title + (review.featured ? ' ★' : '')
+        const tdAns = document.createElement('td')
+        tdAns.textContent = review.answer ?? '共画'
+        const tdMode = document.createElement('td')
+        tdMode.textContent = review.mode === 'solo' ? '单人' : '多人'
+        const tdAuthor = document.createElement('td')
+        tdAuthor.textContent = review.author ?? '—'
+        const tdTime = document.createElement('td')
+        tdTime.textContent = formatTime(review.createdAt)
+        const tdAct = document.createElement('td')
+        const actWrap = document.createElement('div')
+        actWrap.className = 'admin-table-actions'
+        actWrap.append(
+          makeButton('预览', () => { void host.openReplay(review.id).catch(showError) }),
+          makeButton(review.featured ? '取消精选' : '设为精选', () => {
+            void manage({ type: 'feature', id: review.id, enabled: !review.featured }).catch(showError)
+          }),
+          makeButton('删除', () => {
+            if (window.confirm('删除这条云端复盘？')) void manage({ type: 'review-remove', id: review.id }).catch(showError)
+          }),
+        )
+        tdAct.append(actWrap)
+        tr.append(tdCheck, tdTitle, tdAns, tdMode, tdAuthor, tdTime, tdAct)
+        tbody.append(tr)
+      }
+      table.append(thead, tbody)
+      tableWrap.append(table)
+      const heading = document.createElement('h2')
+      heading.textContent = '历史与精选（批量表格管理）'
+      area.append(heading, toolbar, tableWrap)
+      return
+    }
 
     if (tab !== 'words') return
     const words = document.createElement('div')

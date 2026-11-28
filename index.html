@@ -119,6 +119,7 @@
             <div class="drawing-box">
               <canvas id="drawing" tabindex="0" width="1600" height="1200" aria-label="画板"></canvas>
             </div>
+            <button id="zoom-badge" class="zoom-badge" type="button" hidden title="点击复原 100%">100%</button>
             <section id="round-overlay" class="phase-overlay" aria-label="对局状态" hidden>
               <div class="phase-card">
                 <h2 id="phase-heading"></h2>
@@ -137,12 +138,6 @@
           </div>
           <div id="board-dock" class="board-dock" aria-label="画布控制">
             <div class="dock-group">
-              <button id="zoom-out" class="quiet has-tip" data-tip="缩小画布" aria-label="缩小画板">−</button>
-              <button id="reset-view" class="quiet has-tip" data-tip="复原视图">100%</button>
-              <button id="zoom-in" class="quiet has-tip" data-tip="放大画布" aria-label="放大画板">＋</button>
-              <button id="hand-mode" class="quiet has-tip" data-tip="抓手平移" aria-pressed="false">抓手</button>
-            </div>
-            <div class="dock-group">
               <select id="guides" aria-label="辅助线" title="辅助线">
                 <option value="none">无辅助线</option>
                 <option value="thirds">三分构图</option>
@@ -150,17 +145,14 @@
                 <option value="perspective">一点透视</option>
               </select>
               <button id="clear" class="quiet">清空</button>
-            </div>
-            <div class="dock-group">
-              <button id="save-review" class="quiet" hidden>保存复盘</button>
               <select id="export-background" aria-label="导出底色" title="导出底色">
                 <option value="white">白底</option>
                 <option value="dark">暗底</option>
               </select>
-              <button id="export" class="quiet">导出 PNG</button>
-              <button id="import-board" class="quiet" hidden>导入笔迹</button>
-              <input id="board-file" type="file" accept=".json,application/json" hidden>
-              <button id="export-board" class="quiet" hidden>导出笔迹</button>
+            </div>
+            <div class="dock-group">
+              <button id="save-review" class="quiet" hidden>保存复盘</button>
+              <button id="export" class="quiet" hidden>导出 PNG</button>
             </div>
           </div>
           <div id="replay-controls" class="tools" hidden>
@@ -257,6 +249,10 @@
               <input id="pen-only" class="miuix-switch" type="checkbox">
             </label>
             <label class="miuix-row">
+              <span><strong>键盘快捷键</strong><small>B 圆笔 · E 橡皮 · F 填充 · I 吸管 · Ctrl/⌘+Z 撤销 · 空格拖拽</small></span>
+              <input id="settings-shortcuts" class="miuix-switch" type="checkbox">
+            </label>
+            <label class="miuix-row">
               <span><strong>后台防掉线</strong><small>循环播放静音空白音频，防止切后台或息屏断连</small></span>
               <input id="keep-alive-audio" class="miuix-switch" type="checkbox">
             </label>
@@ -301,6 +297,14 @@
           </div>
         </section>
       </div>
+    </section>
+
+    <section id="leaderboard" class="page miuix-page" hidden>
+      <div class="miuix-header">
+        <button id="leaderboard-back" class="miuix-back" type="button">‹ 返回</button>
+        <h1>全站榜单</h1>
+      </div>
+      <div id="leaderboard-content" class="miuix-sections"></div>
     </section>
 
     <section id="admin" class="page" hidden>
@@ -363,18 +367,20 @@
       <button type="submit" class="primary">提交建议</button>
     </form>
   </dialog>
-  <dialog id="leaderboard-dialog">
-    <div class="section-head"><h2>全站榜单</h2><button data-close="leaderboard-dialog" class="quiet" aria-label="关闭">✕</button></div>
-    <div id="leaderboard-content" class="leaderboard-grid"></div>
+  <dialog id="member-detail-dialog">
+    <div class="section-head"><h2>成员详情</h2><button data-close="member-detail-dialog" class="quiet" aria-label="关闭">✕</button></div>
+    <dl id="member-detail-body" class="member-detail-grid"></dl>
   </dialog>
-  <dialog id="solo-dialog">
+  <dialog id="solo-dialog" class="miuix-dialog">
     <div class="section-head"><h2>单人练习</h2><button data-close="solo-dialog" class="quiet" aria-label="关闭">✕</button></div>
     <form id="solo-form" class="dialog-form">
-      <label>题库分类<select name="category" id="solo-categories"><option>全部</option></select></label>
-      <label>题数<input type="number" name="rounds" min="1" max="12" value="5" required></label>
-      <label>每题秒数<input type="number" name="seconds" min="30" max="180" value="60" required></label>
-      <label><span><input type="checkbox" name="untimed"> 不限时，手动换题</span></label>
-      <button class="primary" type="submit">开始练习</button>
+      <div class="miuix-card">
+        <label class="miuix-row"><span><strong>题库分类</strong></span><select name="category" id="solo-categories"><option>全部</option></select></label>
+        <label class="miuix-row"><span><strong>练习题数</strong><small>1 ~ 12 题</small></span><input type="number" name="rounds" min="1" max="12" value="5" required></label>
+        <label class="miuix-row"><span><strong>每题秒数</strong><small>30 ~ 180 秒</small></span><input type="number" name="seconds" min="30" max="180" value="60" required></label>
+        <label class="miuix-row"><span><strong>不限时模式</strong><small>关闭倒计时，手动切换下一题</small></span><input type="checkbox" class="miuix-switch" name="untimed"></label>
+      </div>
+      <button class="primary miuix-submit" type="submit">开始练习</button>
     </form>
   </dialog>
   <dialog id="setup-dialog">
@@ -400,46 +406,53 @@
     </form>
     <button id="logout" class="quiet" hidden>退出当前账号</button>
   </dialog>
-  <dialog id="create-dialog">
+  <dialog id="create-dialog" class="miuix-dialog">
     <div class="section-head"><h2 id="room-form-heading">创建画室</h2><button type="button" class="quiet" data-close="create-dialog" aria-label="关闭">✕</button></div>
     <form id="create-form" class="dialog-form">
-      <label>画室名称<input name="title" maxlength="40" required></label>
-      <label>模式<select name="mode" id="room-mode-select"></select></label>
+      <div class="miuix-card">
+        <label class="miuix-row"><span><strong>画室名称</strong></span><input name="title" maxlength="40" required></label>
+        <label class="miuix-row"><span><strong>画室模式</strong></span><select name="mode" id="room-mode-select"></select></label>
+      </div>
       <details id="room-advanced">
-        <summary>高级设置</summary>
+        <summary>高级规则与密码</summary>
         <div class="dialog-form">
-          <div class="form-grid">
-            <label>可见性<select name="visibility"><option value="public">公开大厅</option><option value="invite">仅邀请</option></select></label>
-            <label>人数上限<input name="capacity" type="number" min="2" max="8" value="8" required></label>
+          <div class="miuix-card">
+            <label class="miuix-row"><span><strong>可见性</strong><small>公开大厅或仅通过邀请加入</small></span><select name="visibility"><option value="public">公开大厅</option><option value="invite">仅邀请</option></select></label>
+            <label class="miuix-row"><span><strong>人数上限</strong><small>2 ~ 8 人</small></span><input name="capacity" type="number" min="2" max="8" value="8" required></label>
+            <label class="miuix-row"><span><strong>画室密码</strong><small>留空则不设密码</small></span><input name="password" type="password" maxlength="64" autocomplete="new-password" placeholder="可选"></label>
+            <label id="clear-room-password" class="miuix-row" hidden><span><strong>取消现有密码</strong></span><input name="clearPassword" class="miuix-switch" type="checkbox"></label>
           </div>
-          <label>画室密码（可选）<input name="password" type="password" maxlength="64" autocomplete="new-password"></label>
-          <label id="clear-room-password" hidden><span><input name="clearPassword" type="checkbox">取消现有密码</span></label>
-          <fieldset id="guess-fields" class="dialog-form">
-            <legend>猜画规则</legend>
-            <div class="form-grid">
-              <label>作画顺序<select name="artistOrder"><option value="rotate">轮流作画</option><option value="host">固定房主</option></select></label>
-              <label><span><input name="chooseWord" type="checkbox" checked> 画师选词</span></label>
-              <label>提示<select name="hints"><option value="automatic">自动和手动</option><option value="manual">仅手动</option><option value="off">关闭</option></select></label>
-              <label>回合数<input name="rounds" type="number" min="1" max="12" value="6" required></label>
-              <label>每轮秒数<input name="seconds" type="number" min="30" max="180" value="75" required></label>
+          <fieldset id="guess-fields" class="miuix-fieldset">
+            <legend class="miuix-group-title">猜画规则</legend>
+            <div class="miuix-card">
+              <label class="miuix-row"><span><strong>作画顺序</strong></span><select name="artistOrder"><option value="rotate">轮流作画</option><option value="host">固定房主</option></select></label>
+              <label class="miuix-row"><span><strong>画师选词</strong><small>每轮由画师从 3 个候选题中挑选</small></span><input name="chooseWord" class="miuix-switch" type="checkbox" checked></label>
+              <label class="miuix-row"><span><strong>提示机制</strong></span><select name="hints"><option value="automatic">自动和手动</option><option value="manual">仅手动</option><option value="off">关闭</option></select></label>
+              <label class="miuix-row"><span><strong>回合数</strong><small>1 ~ 12 轮</small></span><input name="rounds" type="number" min="1" max="12" value="6" required></label>
+              <label class="miuix-row"><span><strong>每轮秒数</strong><small>30 ~ 180 秒</small></span><input name="seconds" type="number" min="30" max="180" value="75" required></label>
+              <label class="miuix-row"><span><strong>题目来源</strong></span><select name="wordSource"><option value="default">全站词库</option><option value="private">仅私有词库</option><option value="mixed">全站与私有混合</option></select></label>
+              <label class="miuix-row"><span><strong>全站分类</strong></span><select name="category" id="categories"><option>全部</option></select></label>
             </div>
-            <label>题目来源<select name="wordSource"><option value="default">全站词库</option><option value="private">仅私有词库</option><option value="mixed">全站与私有混合</option></select></label>
-            <label>全站分类<select name="category" id="categories"><option>全部</option></select></label>
-            <label id="private-word-field" hidden>私有题目<textarea name="privateWords" rows="5" aria-describedby="private-word-help"></textarea><small id="private-word-help">每行一题。用竖线分隔答案与同义答案，例如 小猫 | 猫咪。</small></label>
+            <label id="private-word-field" class="miuix-textarea-field" hidden>私有题目<textarea name="privateWords" rows="4" aria-describedby="private-word-help"></textarea><small id="private-word-help">每行一题。用竖线分隔答案与同义答案，例如 小猫 | 猫咪。</small></label>
           </fieldset>
-          <fieldset id="room-presets" class="dialog-form" hidden>
-            <legend>账号预设</legend>
-            <label>预设<select id="preset-select"><option value="">新建预设</option></select></label>
-            <label>预设名称<input id="preset-name" maxlength="40"></label>
-            <div class="actions">
-              <button id="preset-apply" type="button">加载</button>
-              <button id="preset-save" type="button">保存</button>
-              <button id="preset-delete" type="button">删除</button>
+          <fieldset id="room-presets" class="miuix-fieldset" hidden>
+            <legend class="miuix-group-title">账号预设</legend>
+            <div class="miuix-card">
+              <label class="miuix-row"><span><strong>选择预设</strong></span><select id="preset-select"><option value="">新建预设</option></select></label>
+              <label class="miuix-row"><span><strong>预设名称</strong></span><input id="preset-name" maxlength="40" placeholder="输入预设名"></label>
+              <div class="miuix-row miuix-static-row">
+                <span><strong>预设操作</strong></span>
+                <div class="miuix-inline-actions">
+                  <button id="preset-apply" type="button" class="miuix-btn secondary">加载</button>
+                  <button id="preset-save" type="button" class="miuix-btn">保存</button>
+                  <button id="preset-delete" type="button" class="miuix-btn danger">删除</button>
+                </div>
+              </div>
             </div>
           </fieldset>
         </div>
       </details>
-      <button id="room-submit" type="submit" class="primary">开画</button>
+      <button id="room-submit" type="submit" class="primary miuix-submit">开画</button>
     </form>
   </dialog>
   <script type="module" src="/src/browser/main.ts"></script>

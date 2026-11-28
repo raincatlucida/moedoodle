@@ -78,9 +78,8 @@ async function openSocket(t: TestContext, origin: string, cookie: string) {
   }
 }
 
-function expectGuessPoints(points: number | undefined, maxSeconds = 75) {
-  assert(points !== undefined && points > 100 && points <= 100 + maxSeconds * 2)
-  assert.equal(points % 2, 0)
+function expectGuessPoints(points: number | undefined) {
+  assert.equal(points, 5)
 }
 
 test('serves the browser and authenticated HTTP from one host, and keeps accounts across restarts', { timeout: 7000 }, async t => {
@@ -220,7 +219,7 @@ test('keeps the answer with the artist until reveal and scopes reviews to partic
   const reveal = await guesser.event('state', event => event.state.phase === 'reveal')
   assert.equal(reveal.state.prompt, answer)
   expectGuessPoints(reveal.state.players.find(player => player.id === bob.user.id)?.score)
-  assert.equal(reveal.state.players.find(player => player.id === alice.user.id)?.score, 40)
+  assert.equal(reveal.state.players.find(player => player.id === alice.user.id)?.score, 3)
 
   const privateList = await request<{ reviews: Review[] }>(host.origin, '/api/reviews', { cookie: bob.cookie })
   assert.equal(privateList.data.reviews.length, 1)
@@ -583,7 +582,7 @@ test('keeps word choices private and persists scores and a single flower per rou
   )).data
   assert.equal(ranking.score.length, 2)
   expectGuessPoints(ranking.score[0].score)
-  assert.equal(ranking.score[1].score, 40)
+  assert.equal(ranking.score[1].score, 3)
   assert.equal(ranking.flowers[0].flowers, 1)
 })
 

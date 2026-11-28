@@ -58,6 +58,7 @@ export class Room {
   private word: Question | null = null
   private choices: Question[] = []
   private flowers = new Set<string>()
+  private halfGuessed = new Set<string>()
   private gameWords: Question[] = []
   private fixedArtist: string | null = null
   private hintLevel = 0
@@ -357,15 +358,36 @@ export class Room {
     return this.options.mode === 'guess' && this.phase !== 'lobby' && !this.roundPlayers.includes(id)
   }
 
+  private isCloseMatch(guess: string, candidate: string) {
+    if (guess === candidate) return true
+    const g = [...guess]
+    const c = [...candidate]
+    if (c.length < 3 || Math.abs(g.length - c.length) > 1) return false
+    // 允许长词差 1 个字（插入/删除/替换）也视为同义相近词命中。
+    let i = 0
+    let j = 0
+    let diffs = 0
+    while (i < g.length && j < c.length) {
+      if (g[i] === c[j]) { i++; j++; continue }
+      if (++diffs > 1) return false
+      if (g.length > c.length) i++
+      else if (c.length > g.length) j++
+      else { i++; j++ }
+    }
+    return diffs + (g.length - i) + (c.length - j) <= 1
+  }
+
   private chat(member: Member, text: string) {
     if (this.phase === 'drawing' && this.word) {
       if (member.id === this.artist || member.guessed) throw new Error('本轮已知答案，揭晓后可以发言')
       const answer = normalizeWord(text)
-      if ([this.word.word, ...this.word.aliases].some(word => normalizeWord(word) === answer)) {
+      const candidates = [this.word.word, ...this.word.aliases].map(normalizeWord)
+      if (candidates.some(candidate => this.isCloseMatch(answer, candidate))) {
         if (this.isSpectator(member.id)) throw new Error('本局为观战状态，下一局可参与猜词')
-        const secondsLeft = Math.max(0, Math.ceil(((this.deadline ?? Date.now()) - Date.now()) / 1000))
-        const points = 100 + secondsLeft * 2
-        const artistPoints = 40
+        const fullScore = 5
+        const alreadyHalf = this.halfGuessed.has(member.id)
+        const points = alreadyHalf ? fullScore - 2 : fullScore
+        const artistPoints = 3
         member.guessed = true
         member.score += points
         const artist = this.artist && this.members.get(this.artist)
@@ -374,7 +396,7 @@ export class Room {
           this.recordRanking(artist.id, artistPoints, 0)
         }
         this.recordRanking(member.id, points, 0)
-        this.say(`${member.name} 猜中了！+${points} 分（画师 +${artistPoints} 分）`)
+        this.say(`${member.name} 猜中了！+${points} 分${alreadyHalf ? '（补全满分 5 分）' : ''}（画师 +${artistPoints} 分）`)
         if ([...this.members.values()].filter(player => player.online && player.id !== this.artist && !this.isSpectator(player.id))
           .every(player => player.guessed)) {
           this.reveal()
@@ -383,10 +405,26 @@ export class Room {
       }
       if (answer && member.socket && !this.isSpectator(member.id)) {
         const guessed = new Set(answer)
-        const target = [...normalizeWord(this.word.word)]
-        const matchedChars = [...new Set(target)].filter(character => guessed.has(character)).length
-        const feedback: RoomEvent = matchedChars
-          ? { type: 'guess-feedback', feedback: 'close', matchedChars, sameLength: [...answer].length === target.length }
+        let bestMatched = 0
+        let bestTargetLen = [...normalizeWord(this.word.word)].length
+        for (const candidate of candidates) {
+          const target = [...candidate]
+          const matched = [...new Set(target)].filter(character => guessed.has(character)).length
+          if (matched > bestMatched) {
+            bestMatched = matched
+            bestTargetLen = target.length
+          }
+        }
+        const halfThreshold = Math.max(1, Math.ceil(bestTargetLen / 2))
+        if (bestMatched >= halfThreshold && bestTargetLen >= 2 && !this.halfGuessed.has(member.id)) {
+          this.halfGuessed.add(member.id)
+          member.score += 2
+          this.recordRanking(member.id, 2, 0)
+          this.say(`${member.name} 猜出了一半线索！+2 分`)
+          this.broadcastStates()
+        }
+        const feedback: RoomEvent = bestMatched
+          ? { type: 'guess-feedback', feedback: 'close', matchedChars: bestMatched, sameLength: [...answer].length === bestTargetLen }
           : { type: 'guess-feedback', feedback: 'wrong' }
         send(member.socket, feedback)
       }
@@ -457,7 +495,10 @@ export class Room {
       }
       this.waitingForReconnect = false
       const winner = [...this.members.values()].sort((left, right) => right.score - left.score)[0]?.name ?? null
-      try { this.store.logMatch(this.options.title, this.roundPlayers.length, this.round, this.id, winner) }
+      try {
+        this.store.logMatch(this.options.title, this.roundPlayers.length, this.round, this.id, winner)
+        this.store.incrementGamesPlayed(this.roundPlayers)
+      }
       catch (error) { console.error('保存对局日志失败', error) }
       this.phase = 'finished'
       this.artist = null
@@ -480,6 +521,7 @@ export class Room {
     this.hintLevel = 0
     this.votes.clear()
     this.flowers.clear()
+    this.halfGuessed.clear()
     for (const member of this.members.values()) member.guessed = false
     this.resetBoard()
     if (this.choices.length < 2) { this.beginDrawing(0, now); return }

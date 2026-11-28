@@ -482,6 +482,7 @@ export class DrawingCanvas {
     const clamped = clampView(x, y, this.zoom, boardWidth, boardHeight)
     this.viewX = clamped.x
     this.viewY = clamped.y
+    this.canvas.dispatchEvent(new CustomEvent('zoomchange', { detail: { zoom: this.zoom } }))
     this.schedule(false)
   }
 
