@@ -59,18 +59,11 @@ class _DynamicIslandChatState extends State<DynamicIslandChat> {
               ),
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
               decoration: BoxDecoration(
-                color: AppTheme.surfaceOf(context).withValues(alpha: 0.94),
-                borderRadius: BorderRadius.circular(20),
+                color: AppTheme.surfaceOf(context).withValues(alpha: 0.96),
+                borderRadius: BorderRadius.circular(2),
                 border: Border.all(
-                  color: AppTheme.accentOf(context).withValues(alpha: 0.65),
+                  color: AppTheme.accentOf(context).withValues(alpha: 0.8),
                 ),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Colors.black26,
-                    blurRadius: 12,
-                    offset: Offset(0, 4),
-                  ),
-                ],
               ),
               child: Text(
                 hasToast ? vm.islandToast! : '💬 聊天',
@@ -99,18 +92,11 @@ class _DynamicIslandChatState extends State<DynamicIslandChat> {
           height: 310,
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
-            color: AppTheme.surfaceOf(context).withValues(alpha: 0.96),
-            borderRadius: BorderRadius.circular(16),
+            color: AppTheme.surfaceOf(context).withValues(alpha: 0.98),
+            borderRadius: BorderRadius.circular(2),
             border: Border.all(
-              color: AppTheme.accentOf(context).withValues(alpha: 0.55),
+              color: AppTheme.accentOf(context).withValues(alpha: 0.75),
             ),
-            boxShadow: const [
-              BoxShadow(
-                color: Colors.black26,
-                blurRadius: 18,
-                offset: Offset(0, 8),
-              ),
-            ],
           ),
           child: Column(
             children: [

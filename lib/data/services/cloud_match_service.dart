@@ -149,6 +149,9 @@ class CloudMatchService {
   bool get isLoggedIn => currentUser != null;
   bool get isConnected => _channel != null;
 
+  Map<String, dynamic> _decodeJson(http.Response res) =>
+      jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+
   Uri _apiUri(String path, [Map<String, String>? query]) {
     final base = Uri.parse(serverUrl.trim());
     return base.replace(path: path, queryParameters: query);
@@ -176,7 +179,7 @@ class CloudMatchService {
         headers: {'Authorization': 'Bearer ${token.trim()}'},
       );
       if (res.statusCode != 200) return null;
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final data = _decodeJson(res);
       final user = CloudUser(
         token: token.trim(),
         username: data['username'] as String,
@@ -194,7 +197,7 @@ class CloudMatchService {
     try {
       final res = await http.get(_apiUri('/api/auth/setup-status'));
       if (res.statusCode != 200) return false;
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final data = _decodeJson(res);
       return (data['needsAdminSetup'] as bool?) ?? false;
     } catch (_) {
       return false;
@@ -215,7 +218,7 @@ class CloudMatchService {
         'nickname': nickname,
       }),
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) {
       throw Exception(data['error'] ?? '初始化管理员失败');
     }
@@ -235,7 +238,7 @@ class CloudMatchService {
       headers: {'Content-Type': 'application/json'},
       body: jsonEncode({'nickname': nickname}),
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) {
       throw Exception(data['error'] ?? '游客登录失败');
     }
@@ -263,7 +266,7 @@ class CloudMatchService {
         'nickname': nickname,
       }),
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) {
       throw Exception(data['error'] ?? '注册失败');
     }
@@ -286,7 +289,7 @@ class CloudMatchService {
       headers: {'Content-Type': 'application/json'},
       body: jsonEncode({'username': username, 'password': password}),
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) {
       throw Exception(data['error'] ?? '登录失败');
     }
@@ -308,7 +311,7 @@ class CloudMatchService {
   Future<List<CloudRoomSummary>> listRooms() async {
     final res = await http.get(_apiUri('/api/rooms'));
     if (res.statusCode != 200) return const [];
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     final raw = (data['rooms'] as List?) ?? const [];
     return raw
         .whereType<Map<String, dynamic>>()
@@ -351,7 +354,7 @@ class CloudMatchService {
         'category': category,
       }),
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) {
       throw Exception(data['error'] ?? '创建房间失败');
     }
@@ -377,7 +380,7 @@ class CloudMatchService {
       headers: {'Content-Type': 'application/json'},
       body: jsonEncode({'code': roomCode, 'password': password}),
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) {
       throw Exception(data['error'] ?? '进入房间失败');
     }
@@ -467,7 +470,7 @@ class CloudMatchService {
       _apiUri('/api/admin/overview'),
       headers: _authHeaders,
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) throw Exception(data['error'] ?? '获取概览失败');
     return data;
   }
@@ -477,7 +480,7 @@ class CloudMatchService {
       _apiUri('/api/admin/users'),
       headers: _authHeaders,
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) throw Exception(data['error'] ?? '获取用户失败');
     return ((data['users'] as List?) ?? const [])
         .whereType<Map<String, dynamic>>()
@@ -491,7 +494,7 @@ class CloudMatchService {
       body: jsonEncode({'username': username, 'banned': banned}),
     );
     if (res.statusCode != 200) {
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final data = _decodeJson(res);
       throw Exception(data['error'] ?? '操作失败');
     }
   }
@@ -503,7 +506,7 @@ class CloudMatchService {
       body: jsonEncode({'username': username, 'role': role}),
     );
     if (res.statusCode != 200) {
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final data = _decodeJson(res);
       throw Exception(data['error'] ?? '操作失败');
     }
   }
@@ -515,7 +518,7 @@ class CloudMatchService {
       body: jsonEncode({'code': code}),
     );
     if (res.statusCode != 200) {
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final data = _decodeJson(res);
       throw Exception(data['error'] ?? '关闭房间失败');
     }
   }
@@ -527,7 +530,7 @@ class CloudMatchService {
       body: jsonEncode({'text': text}),
     );
     if (res.statusCode != 200) {
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final data = _decodeJson(res);
       throw Exception(data['error'] ?? '发送公告失败');
     }
   }
@@ -537,7 +540,7 @@ class CloudMatchService {
       _apiUri('/api/admin/words'),
       headers: _authHeaders,
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) throw Exception(data['error'] ?? '获取词库失败');
     return ((data['words'] as List?) ?? const [])
         .whereType<Map<String, dynamic>>()
@@ -551,7 +554,7 @@ class CloudMatchService {
       body: jsonEncode({'word': word, 'category': category}),
     );
     if (res.statusCode != 200) {
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final data = _decodeJson(res);
       throw Exception(data['error'] ?? '添加词条失败');
     }
   }
@@ -562,7 +565,7 @@ class CloudMatchService {
       headers: _authHeaders,
     );
     if (res.statusCode != 200) {
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final data = _decodeJson(res);
       throw Exception(data['error'] ?? '删除词条失败');
     }
   }
@@ -570,7 +573,7 @@ class CloudMatchService {
   Future<CloudHomeFeed> fetchHomeFeed() async {
     final res = await http.get(_apiUri('/api/home-feed'));
     if (res.statusCode != 200) return const CloudHomeFeed();
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     return CloudHomeFeed(
       notice: (data['notice'] as String?) ?? '',
       showPublicRooms: (data['showPublicRooms'] as bool?) ?? true,
@@ -612,7 +615,7 @@ class CloudMatchService {
       _apiUri('/api/admin/settings'),
       headers: _authHeaders,
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) throw Exception(data['error'] ?? '获取配置失败');
     return data;
   }
@@ -637,7 +640,7 @@ class CloudMatchService {
         'notice': notice,
       }),
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) throw Exception(data['error'] ?? '保存配置失败');
     return data;
   }
@@ -647,7 +650,7 @@ class CloudMatchService {
       _apiUri('/api/admin/reviews'),
       headers: _authHeaders,
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) throw Exception(data['error'] ?? '获取复盘失败');
     return ((data['reviews'] as List?) ?? const [])
         .whereType<Map<String, dynamic>>()
@@ -675,7 +678,7 @@ class CloudMatchService {
   Future<List<Map<String, dynamic>>> fetchLeaderboard() async {
     final res = await http.get(_apiUri('/api/leaderboard'));
     if (res.statusCode != 200) return const [];
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     return ((data['leaderboard'] as List?) ?? const [])
         .whereType<Map<String, dynamic>>()
         .toList();
@@ -687,7 +690,7 @@ class CloudMatchService {
       headers: _authHeaders,
       body: jsonEncode({'mode': mode}),
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) {
       throw Exception(data['error'] ?? '清理失败');
     }
@@ -700,7 +703,8 @@ class CloudMatchService {
       headers: _authHeaders,
     );
     if (res.statusCode != 200) throw Exception('导出数据失败');
-    return const JsonEncoder.withIndent('  ').convert(jsonDecode(res.body));
+    return const JsonEncoder.withIndent('  ')
+        .convert(jsonDecode(utf8.decode(res.bodyBytes)));
   }
 
   Future<void> bindEmail(String email) async {
@@ -709,7 +713,7 @@ class CloudMatchService {
       headers: _authHeaders,
       body: jsonEncode({'email': email}),
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) throw Exception(data['error'] ?? '绑定邮箱失败');
   }
 
@@ -718,7 +722,7 @@ class CloudMatchService {
       _apiUri('/api/user/request-email-verification'),
       headers: _authHeaders,
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) throw Exception(data['error'] ?? '请求验证失败');
   }
 
@@ -728,7 +732,7 @@ class CloudMatchService {
       headers: _authHeaders,
       body: jsonEncode({'token': token}),
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) throw Exception(data['error'] ?? '邮箱验证失败');
   }
 
@@ -746,7 +750,7 @@ class CloudMatchService {
         'revokeOtherSessions': revokeOtherSessions,
       }),
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) throw Exception(data['error'] ?? '修改密码失败');
   }
 
@@ -764,7 +768,7 @@ class CloudMatchService {
       _apiUri('/api/admin/users', {'username': username}),
       headers: _authHeaders,
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) throw Exception(data['error'] ?? '删除用户失败');
   }
 
@@ -778,7 +782,7 @@ class CloudMatchService {
       headers: _authHeaders,
       body: jsonEncode({'word': word, 'alias': alias, 'hint': hint}),
     );
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = _decodeJson(res);
     if (res.statusCode != 200) throw Exception(data['error'] ?? '提交建议失败');
   }
 }

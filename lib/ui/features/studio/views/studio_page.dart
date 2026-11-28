@@ -65,45 +65,49 @@ class StudioPage extends StatelessWidget {
                                   child: Center(
                                     child: Stack(
                                       children: [
-                                        SketchCanvas(
-                                          marks: viewModel.marks,
-                                          activePoints: viewModel.activePoints,
-                                          activePressures:
-                                              viewModel.activePressures,
-                                          activeStyle: viewModel.brushStyle,
-                                          activeColor: viewModel.brushColor,
-                                          activeWidth: viewModel.brushWidth,
-                                          smoothing: viewModel.smoothing,
-                                          zoom: viewModel.zoom,
-                                          panOffset: viewModel.panOffset,
-                                          panMode: viewModel.panMode,
-                                          eyedropperMode:
-                                              viewModel.eyedropperMode,
-                                          guideMode: viewModel.guideMode,
-                                          stylusOnly:
-                                              viewModel.settings.stylusOnly,
-                                          onStrokeStart: (pt, p) => viewModel
-                                              .startStroke(pt, pressure: p),
-                                          onStrokeUpdate: (pt, p) =>
-                                              viewModel.appendStrokePoint(pt,
-                                                  pressure: p),
-                                          onStrokeEnd: viewModel.endStroke,
-                                          onStrokeCancel:
-                                              viewModel.cancelActiveStroke,
-                                          onViewportChanged:
-                                              viewModel.updateViewport,
-                                          onColorPicked:
-                                              viewModel.pickColorFromCanvas,
-                                          onSelectBrush: () => viewModel
-                                              .selectBrush(BrushStyle.round),
-                                          onSelectEraser: () => viewModel
-                                              .selectBrush(BrushStyle.eraser),
-                                          onSelectFill: () => viewModel
-                                              .selectBrush(BrushStyle.fill),
-                                          onToggleEyedropper:
-                                              viewModel.toggleEyedropper,
-                                          onUndo: viewModel.undo,
-                                          onRedo: viewModel.redo,
+                                        ListenableBuilder(
+                                          listenable:
+                                              viewModel.activeStrokeRevision,
+                                          builder: (_, _) => SketchCanvas(
+                                            marks: viewModel.marks,
+                                            activePoints: viewModel.activePoints,
+                                            activePressures:
+                                                viewModel.activePressures,
+                                            activeStyle: viewModel.brushStyle,
+                                            activeColor: viewModel.brushColor,
+                                            activeWidth: viewModel.brushWidth,
+                                            smoothing: viewModel.smoothing,
+                                            zoom: viewModel.zoom,
+                                            panOffset: viewModel.panOffset,
+                                            panMode: viewModel.panMode,
+                                            eyedropperMode:
+                                                viewModel.eyedropperMode,
+                                            guideMode: viewModel.guideMode,
+                                            stylusOnly:
+                                                viewModel.settings.stylusOnly,
+                                            onStrokeStart: (pt, p) => viewModel
+                                                .startStroke(pt, pressure: p),
+                                            onStrokeUpdate: (pt, p) =>
+                                                viewModel.appendStrokePoint(pt,
+                                                    pressure: p),
+                                            onStrokeEnd: viewModel.endStroke,
+                                            onStrokeCancel:
+                                                viewModel.cancelActiveStroke,
+                                            onViewportChanged:
+                                                viewModel.updateViewport,
+                                            onColorPicked:
+                                                viewModel.pickColorFromCanvas,
+                                            onSelectBrush: () => viewModel
+                                                .selectBrush(BrushStyle.round),
+                                            onSelectEraser: () => viewModel
+                                                .selectBrush(BrushStyle.eraser),
+                                            onSelectFill: () => viewModel
+                                                .selectBrush(BrushStyle.fill),
+                                            onToggleEyedropper:
+                                                viewModel.toggleEyedropper,
+                                            onUndo: viewModel.undo,
+                                            onRedo: viewModel.redo,
+                                          ),
                                         ),
                                         if (viewModel.zoom != 1.0 ||
                                             viewModel.panOffset != Offset.zero ||
@@ -452,7 +456,7 @@ class StudioPage extends StatelessWidget {
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: AppTheme.surfaceOf(context),
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(2),
         border: Border.all(color: AppTheme.borderOf(context)),
       ),
       child: ListView(
@@ -1470,7 +1474,7 @@ class _ToolIconButton extends StatelessWidget {
         selected: selected,
         child: InkWell(
           onTap: onTap,
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(2),
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 180),
             curve: MoewMotion.silk,
@@ -1480,7 +1484,7 @@ class _ToolIconButton extends StatelessWidget {
               color: selected
                   ? colorScheme.primary.withValues(alpha: 0.22)
                   : Colors.white.withValues(alpha: enabled ? 0.06 : 0.02),
-              borderRadius: BorderRadius.circular(14),
+              borderRadius: BorderRadius.circular(2),
               border: Border.all(
                 color: selected
                     ? colorScheme.primary
@@ -1569,13 +1573,13 @@ class _CompactIconPopoverButton extends StatelessWidget {
       message: tooltip,
       child: InkWell(
         onTap: onOpen,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(2),
         child: Container(
           height: 44,
           padding: const EdgeInsets.symmetric(horizontal: 10),
           decoration: BoxDecoration(
             color: AppTheme.surfaceElevatedOf(context),
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(2),
             border: Border.all(color: AppTheme.borderOf(context)),
           ),
           child: Row(

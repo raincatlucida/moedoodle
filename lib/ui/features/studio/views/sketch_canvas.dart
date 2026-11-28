@@ -77,7 +77,7 @@ class SketchCanvas extends StatefulWidget {
 
 class _SketchCanvasState extends State<SketchCanvas> {
   final FocusNode _focusNode = FocusNode(debugLabel: 'SketchCanvasFocus');
-  Offset? _hoverPos;
+  final ValueNotifier<Offset?> _hoverPos = ValueNotifier<Offset?>(null);
   int? _panPointer;
   bool _spacePressed = false;
   double _panZoomBaseScale = 1.0;
@@ -90,6 +90,7 @@ class _SketchCanvasState extends State<SketchCanvas> {
   @override
   void dispose() {
     _focusNode.dispose();
+    _hoverPos.dispose();
     _cachedPicture?.dispose();
     super.dispose();
   }
@@ -181,21 +182,14 @@ class _SketchCanvasState extends State<SketchCanvas> {
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: canvasBg,
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(2),
           border: Border.all(
             color: AppTheme.borderOf(context),
             width: 1.5,
           ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.08),
-              blurRadius: 16,
-              offset: const Offset(0, 6),
-            ),
-          ],
         ),
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(13),
+          borderRadius: BorderRadius.circular(1),
           child: Focus(
             focusNode: _focusNode,
             onKeyEvent: (_, event) {
@@ -283,9 +277,9 @@ class _SketchCanvasState extends State<SketchCanvas> {
                               ? SystemMouseCursors.precise
                               : MouseCursor.defer)),
                   onHover: widget.interactive
-                      ? (e) => setState(() => _hoverPos = e.localPosition)
+                      ? (e) => _hoverPos.value = e.localPosition
                       : null,
-                  onExit: (_) => setState(() => _hoverPos = null),
+                  onExit: (_) => _hoverPos.value = null,
                   child: Listener(
                     behavior: HitTestBehavior.opaque,
                     onPointerPanZoomStart: (event) {
@@ -355,7 +349,7 @@ class _SketchCanvasState extends State<SketchCanvas> {
                     },
                   onPointerMove: (event) {
                     if (widget.interactive) {
-                      setState(() => _hoverPos = event.localPosition);
+                      _hoverPos.value = event.localPosition;
                     }
                     if (event.pointer == _panPointer) {
                       widget.onViewportChanged?.call(
@@ -425,22 +419,24 @@ class _SketchCanvasState extends State<SketchCanvas> {
                       }
                     }
                   },
-                  child: CustomPaint(
-                    size: size,
-                    painter: _VectorSketchPainter(
-                      cachedPicture: cached,
-                      marks: widget.marks,
-                      activePoints: widget.activePoints,
-                      activePressures: widget.activePressures,
-                      activeStyle: widget.activeStyle,
-                      activeColor: widget.activeColor,
-                      activeWidth: widget.activeWidth,
-                      smoothing: widget.smoothing,
-                      zoom: widget.zoom,
-                      panOffset: widget.panOffset,
-                      hoverPos: _hoverPos,
-                      backgroundColor: canvasBg,
-                      guideMode: widget.guideMode,
+                  child: RepaintBoundary(
+                    child: CustomPaint(
+                      size: size,
+                      painter: _VectorSketchPainter(
+                        cachedPicture: cached,
+                        marks: widget.marks,
+                        activePoints: widget.activePoints,
+                        activePressures: widget.activePressures,
+                        activeStyle: widget.activeStyle,
+                        activeColor: widget.activeColor,
+                        activeWidth: widget.activeWidth,
+                        smoothing: widget.smoothing,
+                        zoom: widget.zoom,
+                        panOffset: widget.panOffset,
+                        hoverPosListenable: _hoverPos,
+                        backgroundColor: canvasBg,
+                        guideMode: widget.guideMode,
+                      ),
                     ),
                   ),
                 ),
@@ -474,7 +470,7 @@ class SketchCanvasPainterHelper {
 }
 
 class _VectorSketchPainter extends CustomPainter {
-  const _VectorSketchPainter({
+  _VectorSketchPainter({
     required this.cachedPicture,
     required this.marks,
     required this.activePoints,
@@ -485,10 +481,10 @@ class _VectorSketchPainter extends CustomPainter {
     required this.smoothing,
     required this.zoom,
     required this.panOffset,
-    required this.hoverPos,
+    required this.hoverPosListenable,
     required this.backgroundColor,
     required this.guideMode,
-  });
+  }) : super(repaint: hoverPosListenable);
 
   final ui.Picture cachedPicture;
   final List<StrokeMark> marks;
@@ -500,7 +496,7 @@ class _VectorSketchPainter extends CustomPainter {
   final double smoothing;
   final double zoom;
   final Offset panOffset;
-  final Offset? hoverPos;
+  final ValueNotifier<Offset?> hoverPosListenable;
   final Color backgroundColor;
   final CanvasGuideMode guideMode;
 
@@ -535,13 +531,14 @@ class _VectorSketchPainter extends CustomPainter {
     }
     canvas.restore();
 
+    final hoverPos = hoverPosListenable.value;
     if (hoverPos != null && activeStyle != BrushStyle.fill) {
       final scaleFactor = size.width / 800.0;
       final previewRadius =
           ((activeWidth * activeStyle.widthScale * scaleFactor * zoom) / 2)
               .clamp(1.5, 60.0);
       canvas.drawCircle(
-        hoverPos!,
+        hoverPos,
         previewRadius,
         Paint()
           ..color = activeColor.withValues(alpha: 0.55)
@@ -1168,6 +1165,8 @@ class _VectorSketchPainter extends CustomPainter {
         oldDelegate.smoothing != smoothing ||
         oldDelegate.zoom != zoom ||
         oldDelegate.panOffset != panOffset ||
-        oldDelegate.hoverPos != hoverPos;
+        oldDelegate.hoverPosListenable != hoverPosListenable ||
+        oldDelegate.guideMode != guideMode ||
+        oldDelegate.backgroundColor != backgroundColor;
   }
 }

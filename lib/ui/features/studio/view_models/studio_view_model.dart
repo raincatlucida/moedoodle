@@ -76,6 +76,7 @@ class StudioViewModel extends ChangeNotifier {
   final List<StrokeMark> _redoStack = [];
   List<Offset> _activePoints = [];
   List<double> _activePressures = [];
+  final ValueNotifier<int> activeStrokeRevision = ValueNotifier<int>(0);
   BrushStyle brushStyle = BrushStyle.round;
   Color brushColor = AppTheme.palette.first;
   double brushWidth = 7.0;
@@ -251,7 +252,7 @@ class StudioViewModel extends ChangeNotifier {
     if (_activePoints.isEmpty) return;
     _activePoints = [];
     _activePressures = [];
-    notifyListeners();
+    activeStrokeRevision.value++;
   }
 
   void updateSettings(BrushSettingsData next) {
@@ -298,7 +299,7 @@ class StudioViewModel extends ChangeNotifier {
     HapticFeedback.lightImpact();
     _activePoints = [clamped];
     _activePressures = [pressure.clamp(0.2, 1.4)];
-    notifyListeners();
+    activeStrokeRevision.value++;
   }
 
   void appendStrokePoint(Offset normalizedPoint, {double pressure = 1.0}) {
@@ -307,10 +308,10 @@ class StudioViewModel extends ChangeNotifier {
       normalizedPoint.dx.clamp(0.0, 1.0),
       normalizedPoint.dy.clamp(0.0, 1.0),
     );
-    if ((clamped - _activePoints.last).distance < 0.002) return;
+    if ((clamped - _activePoints.last).distance < 0.0006) return;
     _activePoints.add(clamped);
     _activePressures.add(pressure.clamp(0.2, 1.4));
-    notifyListeners();
+    activeStrokeRevision.value++;
   }
 
   void endStroke() {
@@ -557,7 +558,7 @@ class StudioViewModel extends ChangeNotifier {
           phase: MatchPhase.results,
           secondsLeft: 0,
         );
-        SoundFx.alert(enabled: settings.soundEnabled);
+        SoundFx.success(enabled: settings.soundEnabled);
         pushSystemChat('🏆 对局结束，查看最终排行榜！', '🏆 对局结束');
         notifyListeners();
       case 'chat':
@@ -1038,6 +1039,7 @@ class StudioViewModel extends ChangeNotifier {
     _roundTimer?.cancel();
     _islandTimer?.cancel();
     _replayTimer?.cancel();
+    activeStrokeRevision.dispose();
     super.dispose();
   }
 }

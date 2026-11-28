@@ -343,7 +343,8 @@ class MoewDoodleCloudServer {
     Map<String, dynamic> body,
   ) async {
     res.statusCode = statusCode;
-    res.headers.contentType = ContentType.json;
+    res.headers.contentType =
+        ContentType('application', 'json', charset: 'utf-8');
     res.write(jsonEncode(body));
     await res.close();
   }

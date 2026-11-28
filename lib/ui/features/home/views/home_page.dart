@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:math';
-import 'dart:ui';
 
 import 'package:flutter/material.dart';
 
@@ -14,8 +13,10 @@ import '../../../../domain/models/review_session.dart';
 import '../../../core/app_theme.dart';
 import '../../../core/moew_motion.dart';
 import '../../../core/simple_markdown_view.dart';
+import '../../../core/sound_fx.dart';
 import '../../../core/web_keep_alive.dart';
 import '../../admin/views/admin_page.dart';
+import '../../history/views/review_history_page.dart';
 import '../../studio/view_models/studio_view_model.dart';
 import '../../studio/views/review_replay_dialog.dart';
 import '../../studio/views/studio_page.dart';
@@ -219,47 +220,18 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Future<void> _showHistoryDialog() async {
-    final sessions = await widget.historyRepo.listSessions();
-    if (!mounted) return;
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('复盘历史'),
-        content: SizedBox(
-          width: 400,
-          height: 260,
-          child: sessions.isEmpty
-              ? const Center(child: Text('暂无本机复盘记录，完成练习或对局后会自动保存。'))
-              : ListView.builder(
-                  itemCount: sessions.length,
-                  itemBuilder: (_, index) {
-                    final s = sessions[index];
-                    return ListTile(
-                      title: Text(s.title),
-                      subtitle: Text('共 ${s.records.length} 题'),
-                      trailing: IconButton(
-                        icon: const Icon(Icons.delete_outline),
-                        onPressed: () async {
-                          await widget.historyRepo.deleteSession(s.id);
-                          if (ctx.mounted) Navigator.of(ctx).pop();
-                          _showHistoryDialog();
-                        },
-                      ),
-                      onTap: () {
-                        Navigator.of(ctx).pop();
-                        _openStudio(StudioMode.freeDraw, savedReview: s);
-                      },
-                    );
-                  },
-                ),
+  Future<void> _openHistoryPage() async {
+    SoundFx.click(enabled: _settings.soundEnabled);
+    await Navigator.of(context).push(
+      MoewMotion.route<void>(
+        ReviewHistoryPage(
+          historyRepo: widget.historyRepo,
+          cloudService: widget.cloudService,
+          soundEnabled: _settings.soundEnabled,
+          onOpenSavedReview: (session) =>
+              _openStudio(StudioMode.freeDraw, savedReview: session),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('关闭'),
-          ),
-        ],
+        reduceMotion: _settings.reduceMotion,
       ),
     );
   }
@@ -826,374 +798,504 @@ class _HomePageState extends State<HomePage> {
   @override
   Widget build(BuildContext context) {
     final artwork = AppTheme.artworks[_artworkIndex];
-    final colorScheme = Theme.of(context).colorScheme;
-    final textTheme = Theme.of(context).textTheme;
+    final bg = AppTheme.backgroundOf(context);
+    final surface = AppTheme.surfaceOf(context);
+    final surfaceElevated = AppTheme.surfaceElevatedOf(context);
+    final border = AppTheme.borderOf(context);
+    final accent = AppTheme.accentOf(context);
+    final textPrimary = AppTheme.textPrimaryOf(context);
+    final textSecondary = AppTheme.textSecondaryOf(context);
 
-    return Scaffold(
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          AnimatedSwitcher(
-            duration: _settings.reduceMotion
-                ? Duration.zero
-                : const Duration(milliseconds: 900),
-            child: Image.asset(
-              artwork.assetPath,
-              key: ValueKey(artwork.assetPath),
-              fit: BoxFit.cover,
-              width: double.infinity,
-              height: double.infinity,
-              errorBuilder: (_, _, _) =>
-                  const ColoredBox(color: AppTheme.background),
-            ),
-          ),
-          DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [
-                  Colors.black.withValues(alpha: 0.22),
-                  Colors.black.withValues(alpha: 0.48),
-                ],
+    Widget bentoBox({
+      required String tag,
+      required Widget child,
+      EdgeInsetsGeometry padding = const EdgeInsets.all(16),
+    }) {
+      return Container(
+        decoration: BoxDecoration(
+          color: surface,
+          border: Border.all(color: border),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: BoxDecoration(
+                color: surfaceElevated,
+                border: Border(bottom: BorderSide(color: border)),
               ),
-            ),
-          ),
-          Center(
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(28),
-              child: BackdropFilter(
-                filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-                child: Card(
-                  color: colorScheme.surfaceContainerHigh.withValues(alpha: 0.82),
-                  elevation: 8,
-                  margin: const EdgeInsets.symmetric(horizontal: 20),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(28),
-                    side: BorderSide(
-                      color: colorScheme.outlineVariant.withValues(alpha: 0.45),
-                    ),
-                  ),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 440),
-                    child: Padding(
-                      padding: const EdgeInsets.all(28),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(
-                                Icons.brush_rounded,
-                                color: colorScheme.primary,
-                                size: 28,
-                              ),
-                              const SizedBox(width: 10),
-                              Text(
-                                '喵朵朵 · MoewDoodle',
-                                style: textTheme.headlineSmall?.copyWith(
-                                  fontWeight: FontWeight.bold,
-                                  color: colorScheme.onSurface,
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            '多人你画我猜 · 矢量画板派对',
-                            textAlign: TextAlign.center,
-                            style: textTheme.bodySmall?.copyWith(
-                              color: colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                          const SizedBox(height: 24),
-                          FilledButton.icon(
-                            onPressed: _showHostDialog,
-                            icon: const Icon(Icons.meeting_room_rounded),
-                            label: Text(
-                              widget.cloudService.isLoggedIn
-                                  ? '开云端画室'
-                                  : '登录并开画室',
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: FilledButton.tonalIcon(
-                                  onPressed: _showJoinDialog,
-                                  icon: const Icon(Icons.group_add_rounded),
-                                  label: const Text('加入好友'),
-                                ),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: FilledButton.tonalIcon(
-                                  onPressed: () =>
-                                      _openStudio(StudioMode.soloPractice),
-                                  icon: const Icon(Icons.quiz_rounded),
-                                  label: const Text('单人抽题练习'),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 12),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: OutlinedButton.icon(
-                                  onPressed: () =>
-                                      _openStudio(StudioMode.freeDraw),
-                                  icon: const Icon(Icons.palette_outlined),
-                                  label: const Text('自由试画'),
-                                ),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: OutlinedButton.icon(
-                                  onPressed: _showHistoryDialog,
-                                  icon: const Icon(Icons.history_rounded),
-                                  label: const Text('复盘历史'),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 10),
-                          TextButton.icon(
-                            onPressed: _showSettingsDialog,
-                            icon: const Icon(Icons.settings_outlined, size: 18),
-                            label: const Text('设置'),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          Positioned(
-            top: 18,
-            right: 20,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                IconButton(
-                  tooltip: '全站积分榜',
-                  style: IconButton.styleFrom(
-                    backgroundColor:
-                        colorScheme.surfaceContainerHigh.withValues(alpha: 0.78),
-                  ),
-                  icon: const Icon(Icons.emoji_events_rounded, size: 18),
-                  onPressed: _showLeaderboardDialog,
-                ),
-                const SizedBox(width: 8),
-                IconButton(
-                  tooltip: '切换明暗界面',
-                  style: IconButton.styleFrom(
-                    backgroundColor:
-                        colorScheme.surfaceContainerHigh.withValues(alpha: 0.78),
-                  ),
-                  icon: Icon(
-                    AppTheme.isDark(context)
-                        ? Icons.light_mode_rounded
-                        : Icons.dark_mode_rounded,
-                    size: 18,
-                  ),
-                  onPressed: () async {
-                    final nextDark = !AppTheme.isDark(context);
-                    final next = _settings.copyWith(darkMode: nextDark);
-                    AppTheme.darkModeNotifier.value = nextDark;
-                    await widget.settingsRepo.save(next);
-                    if (mounted) setState(() => _settings = next);
-                  },
-                ),
-                const SizedBox(width: 8),
-                if (widget.cloudService.currentUser?.isAdmin == true) ...[
-                  ActionChip(
-                    avatar: Icon(
-                      Icons.admin_panel_settings_rounded,
-                      size: 16,
-                      color: colorScheme.primary,
-                    ),
-                    label: Text(
-                      '管理后台',
-                      style: textTheme.labelMedium?.copyWith(
-                        color: colorScheme.onSurface,
-                      ),
-                    ),
-                    backgroundColor:
-                        colorScheme.surfaceContainerHigh.withValues(alpha: 0.78),
-                    side: BorderSide(
-                      color: colorScheme.outlineVariant.withValues(alpha: 0.4),
-                    ),
-                    onPressed: () {
-                      Navigator.of(context).push(
-                        MoewMotion.route<void>(
-                          AdminPage(cloudService: widget.cloudService),
-                          reduceMotion: _settings.reduceMotion,
-                        ),
-                      );
-                    },
-                  ),
-                  const SizedBox(width: 8),
-                ],
-                ActionChip(
-                  avatar: Icon(
-                    widget.cloudService.isLoggedIn
-                        ? Icons.verified_user_rounded
-                        : Icons.person_outline_rounded,
-                    size: 16,
-                    color: colorScheme.primary,
-                  ),
-                  label: Text(
-                    widget.cloudService.isLoggedIn
-                        ? '${widget.cloudService.currentUser!.nickname}（切换）'
-                        : '登录 / 注册',
-                    style: textTheme.labelMedium?.copyWith(
-                      color: colorScheme.onSurface,
-                    ),
-                  ),
-                  backgroundColor:
-                      colorScheme.surfaceContainerHigh.withValues(alpha: 0.78),
-                  side: BorderSide(
-                    color: colorScheme.outlineVariant.withValues(alpha: 0.4),
-                  ),
-                  onPressed: _showAuthDialog,
-                ),
-              ],
-            ),
-          ),
-          if (_homeFeed.notice.isNotEmpty)
-            Positioned(
-              top: 18,
-              left: 20,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(
-                  maxWidth: 420,
-                  maxHeight: 220,
-                ),
-                child: Material(
-                  color: colorScheme.surfaceContainerHigh.withValues(alpha: 0.88),
-                  borderRadius: BorderRadius.circular(18),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(18),
-                    onTap: _loadHomeFeed,
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
-                      child: SingleChildScrollView(
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.only(top: 2),
-                              child: Icon(
-                                Icons.campaign_rounded,
-                                size: 17,
-                                color: colorScheme.primary,
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Flexible(
-                              child: SimpleMarkdownView(
-                                data: _homeFeed.notice,
-                                compact: true,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          Positioned(
-            right: 20,
-            bottom: 18,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 520),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                alignment: WrapAlignment.end,
+              child: Row(
                 children: [
-                  if (_homeFeed.showPublicRooms)
-                    for (final r in _homeFeed.rooms.take(4))
-                      ActionChip(
-                        avatar: Icon(
-                          r.hasPassword ? Icons.lock_rounded : Icons.meeting_room_rounded,
-                          size: 15,
-                          color: colorScheme.primary,
-                        ),
-                        label: Text(
-                          '${r.code} · ${r.title} (${r.playerCount}/${r.maxPlayers})',
-                        ),
-                        backgroundColor:
-                            colorScheme.surfaceContainerHigh.withValues(alpha: 0.82),
-                        onPressed: () => _showJoinDialog(initialCode: r.code),
-                      ),
-                  if (_homeFeed.showFeaturedArt)
-                    for (final art in _homeFeed.featuredArtworks.take(4))
-                      ActionChip(
-                        avatar: const Icon(
-                          Icons.star_rounded,
-                          size: 16,
-                          color: Colors.amber,
-                        ),
-                        label: Text('精选：${art.word} · ${art.author}'),
-                        backgroundColor:
-                            colorScheme.surfaceContainerHigh.withValues(alpha: 0.82),
-                        onPressed: () {
-                          WebKeepAlive.ensureActive();
-                          final marks =
-                              ReviewReplayDialog.decodeMarks(art.strokesJson);
-                          showDialog<void>(
-                            context: context,
-                            builder: (_) => ReviewReplayDialog(
-                              title: '精选画作回放 · ${art.word}',
-                              subtitle: '作者：${art.author}',
-                              marks: marks,
-                            ),
-                          );
-                        },
-                      ),
+                  Container(width: 6, height: 6, color: accent),
+                  const SizedBox(width: 8),
+                  Text(
+                    tag,
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 1.1,
+                      color: textSecondary,
+                    ),
+                  ),
                 ],
               ),
             ),
-          ),
-          Positioned(
-            left: 20,
-            bottom: 18,
-            child: ActionChip(
-              avatar: Icon(
-                Icons.photo_library_outlined,
-                size: 16,
-                color: colorScheme.primary,
+            Padding(padding: padding, child: child),
+          ],
+        ),
+      );
+    }
+
+    final controlPanel = bentoBox(
+      tag: 'CONTROL // 核心控制台',
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: 0.14),
+                  border: Border.all(color: accent),
+                ),
+                child: Icon(Icons.brush_rounded, color: accent, size: 20),
               ),
-              label: Text(
-                artwork.credit,
-                style: textTheme.labelMedium?.copyWith(
-                  color: colorScheme.onSurface,
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '喵朵朵 · MOEWDOODLE',
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.5,
+                        color: textPrimary,
+                      ),
+                    ),
+                    Text(
+                      '4:3 矢量画板 // 多人你画我猜派对',
+                      style: TextStyle(fontSize: 12, color: textSecondary),
+                    ),
+                  ],
                 ),
               ),
-              backgroundColor:
-                  colorScheme.surfaceContainerHigh.withValues(alpha: 0.78),
-              side: BorderSide(
-                color: colorScheme.outlineVariant.withValues(alpha: 0.4),
-              ),
-              onPressed: () {
-                setState(() {
-                  _artworkIndex =
-                      (_artworkIndex + 1) % AppTheme.artworks.length;
-                });
-              },
+            ],
+          ),
+          const SizedBox(height: 18),
+          FilledButton.icon(
+            onPressed: () {
+              SoundFx.click(enabled: _settings.soundEnabled);
+              _showHostDialog();
+            },
+            icon: const Icon(Icons.meeting_room_rounded),
+            label: Text(
+              widget.cloudService.isLoggedIn ? '开云端画室' : '登录 / 游客开画室',
             ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.tonalIcon(
+                  onPressed: () {
+                    SoundFx.click(enabled: _settings.soundEnabled);
+                    _showJoinDialog();
+                  },
+                  icon: const Icon(Icons.group_add_rounded),
+                  label: const Text('加入好友'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: FilledButton.tonalIcon(
+                  onPressed: () {
+                    SoundFx.click(enabled: _settings.soundEnabled);
+                    _openStudio(StudioMode.soloPractice);
+                  },
+                  icon: const Icon(Icons.quiz_rounded),
+                  label: const Text('单人抽题练习'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () {
+                    SoundFx.click(enabled: _settings.soundEnabled);
+                    _openStudio(StudioMode.freeDraw);
+                  },
+                  icon: const Icon(Icons.palette_outlined),
+                  label: const Text('自由试画'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _openHistoryPage,
+                  icon: const Icon(Icons.history_rounded),
+                  label: const Text('复盘历史'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: () {
+              SoundFx.click(enabled: _settings.soundEnabled);
+              _showSettingsDialog();
+            },
+            icon: const Icon(Icons.settings_outlined, size: 18),
+            label: const Text('系统与画笔设置'),
           ),
         ],
+      ),
+    );
+
+    final galleryPanel = bentoBox(
+      tag: 'GALLERY // 灵感名画',
+      padding: EdgeInsets.zero,
+      child: InkWell(
+        onTap: () {
+          SoundFx.click(enabled: _settings.soundEnabled);
+          setState(() {
+            _artworkIndex = (_artworkIndex + 1) % AppTheme.artworks.length;
+          });
+        },
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SizedBox(
+              height: 165,
+              child: AnimatedSwitcher(
+                duration: MoewMotion.resolve(
+                  const Duration(milliseconds: 500),
+                  reduceMotion: _settings.reduceMotion,
+                ),
+                child: Image.asset(
+                  artwork.assetPath,
+                  key: ValueKey(artwork.assetPath),
+                  fit: BoxFit.cover,
+                  width: double.infinity,
+                  height: 165,
+                  errorBuilder: (_, _, _) => ColoredBox(color: surfaceElevated),
+                ),
+              ),
+            ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                border: Border(top: BorderSide(color: border)),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.photo_library_outlined, size: 15, color: accent),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      artwork.credit,
+                      style: TextStyle(fontSize: 12, color: textPrimary),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  Text(
+                    '切换',
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 11,
+                      color: accent,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final roomsPanel = bentoBox(
+      tag: 'ROOMS & FEATURED // 在线画室与精选',
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (_homeFeed.showPublicRooms && _homeFeed.rooms.isNotEmpty) ...[
+            SizedBox(
+              height: 112,
+              child: ListView.builder(
+                itemCount: _homeFeed.rooms.length,
+                itemBuilder: (_, i) {
+                  final r = _homeFeed.rooms[i];
+                  return Container(
+                    margin: const EdgeInsets.only(bottom: 6),
+                    decoration: BoxDecoration(
+                      color: surfaceElevated,
+                      border: Border.all(color: border),
+                    ),
+                    child: ListTile(
+                      dense: true,
+                      leading: Icon(
+                        r.hasPassword
+                            ? Icons.lock_rounded
+                            : Icons.meeting_room_rounded,
+                        size: 16,
+                        color: accent,
+                      ),
+                      title: Text(
+                        '${r.code} · ${r.title}',
+                        style: TextStyle(fontSize: 13, color: textPrimary),
+                      ),
+                      subtitle: Text(
+                        '${r.playerCount}/${r.maxPlayers} 人 · ${r.category}',
+                        style: TextStyle(fontSize: 11, color: textSecondary),
+                      ),
+                      trailing: Text(
+                        'JOIN',
+                        style: TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                          color: accent,
+                        ),
+                      ),
+                      onTap: () {
+                        SoundFx.click(enabled: _settings.soundEnabled);
+                        _showJoinDialog(initialCode: r.code);
+                      },
+                    ),
+                  );
+                },
+              ),
+            ),
+          ] else
+            Text(
+              '当前暂无公开房间，点击左侧「开云端画室」立即创建。',
+              style: TextStyle(fontSize: 12, color: textSecondary),
+            ),
+          if (_homeFeed.showFeaturedArt &&
+              _homeFeed.featuredArtworks.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            SizedBox(
+              height: 36,
+              child: ListView.builder(
+                scrollDirection: Axis.horizontal,
+                itemCount: _homeFeed.featuredArtworks.length,
+                itemBuilder: (_, i) {
+                  final art = _homeFeed.featuredArtworks[i];
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ActionChip(
+                      avatar: const Icon(
+                        Icons.star_rounded,
+                        size: 15,
+                        color: Colors.amber,
+                      ),
+                      label: Text('${art.word} · ${art.author}'),
+                      onPressed: () {
+                        SoundFx.click(enabled: _settings.soundEnabled);
+                        WebKeepAlive.ensureActive();
+                        final marks =
+                            ReviewReplayDialog.decodeMarks(art.strokesJson);
+                        showDialog<void>(
+                          context: context,
+                          builder: (_) => ReviewReplayDialog(
+                            title: '精选画作回放 · ${art.word}',
+                            subtitle: '作者：${art.author}',
+                            marks: marks,
+                          ),
+                        );
+                      },
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+
+    return Scaffold(
+      backgroundColor: bg,
+      body: SafeArea(
+        child: Column(
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              decoration: BoxDecoration(
+                color: surface,
+                border: Border(bottom: BorderSide(color: border)),
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: accent,
+                    ),
+                    child: const Text(
+                      'RAINCAT.SYS',
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Text(
+                    'ONLINE // 127.0.0.1:8080',
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 11,
+                      color: textSecondary,
+                    ),
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    tooltip: '全站积分榜',
+                    icon: const Icon(Icons.emoji_events_rounded, size: 19),
+                    onPressed: () {
+                      SoundFx.click(enabled: _settings.soundEnabled);
+                      _showLeaderboardDialog();
+                    },
+                  ),
+                  IconButton(
+                    tooltip: '切换明暗界面',
+                    icon: Icon(
+                      AppTheme.isDark(context)
+                          ? Icons.light_mode_rounded
+                          : Icons.dark_mode_rounded,
+                      size: 19,
+                    ),
+                    onPressed: () async {
+                      SoundFx.click(enabled: _settings.soundEnabled);
+                      final nextDark = !AppTheme.isDark(context);
+                      final next = _settings.copyWith(darkMode: nextDark);
+                      AppTheme.darkModeNotifier.value = nextDark;
+                      await widget.settingsRepo.save(next);
+                      if (mounted) setState(() => _settings = next);
+                    },
+                  ),
+                  if (widget.cloudService.currentUser?.isAdmin == true) ...[
+                    const SizedBox(width: 6),
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        SoundFx.click(enabled: _settings.soundEnabled);
+                        Navigator.of(context).push(
+                          MoewMotion.route<void>(
+                            AdminPage(cloudService: widget.cloudService),
+                            reduceMotion: _settings.reduceMotion,
+                          ),
+                        );
+                      },
+                      icon: Icon(
+                        Icons.admin_panel_settings_rounded,
+                        size: 16,
+                        color: accent,
+                      ),
+                      label: const Text('管理后台'),
+                    ),
+                  ],
+                  const SizedBox(width: 8),
+                  FilledButton.tonalIcon(
+                    onPressed: () {
+                      SoundFx.click(enabled: _settings.soundEnabled);
+                      _showAuthDialog();
+                    },
+                    icon: Icon(
+                      widget.cloudService.isLoggedIn
+                          ? Icons.verified_user_rounded
+                          : Icons.person_outline_rounded,
+                      size: 16,
+                    ),
+                    label: Text(
+                      widget.cloudService.isLoggedIn
+                          ? widget.cloudService.currentUser!.nickname
+                          : '登录 / 游客',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final wide = constraints.maxWidth >= 900;
+                  return SingleChildScrollView(
+                    padding: const EdgeInsets.all(16),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 1180),
+                        child: wide
+                            ? Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Expanded(flex: 5, child: controlPanel),
+                                  const SizedBox(width: 16),
+                                  Expanded(
+                                    flex: 6,
+                                    child: Column(
+                                      children: [
+                                        galleryPanel,
+                                        if (_homeFeed.notice.isNotEmpty) ...[
+                                          const SizedBox(height: 16),
+                                          bentoBox(
+                                            tag: 'NOTICE // 系统公告',
+                                            child: SimpleMarkdownView(
+                                              data: _homeFeed.notice,
+                                              compact: true,
+                                            ),
+                                          ),
+                                        ],
+                                        const SizedBox(height: 16),
+                                        roomsPanel,
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              )
+                            : Column(
+                                children: [
+                                  controlPanel,
+                                  if (_homeFeed.notice.isNotEmpty) ...[
+                                    const SizedBox(height: 14),
+                                    bentoBox(
+                                      tag: 'NOTICE // 系统公告',
+                                      child: SimpleMarkdownView(
+                                        data: _homeFeed.notice,
+                                        compact: true,
+                                      ),
+                                    ),
+                                  ],
+                                  const SizedBox(height: 14),
+                                  galleryPanel,
+                                  const SizedBox(height: 14),
+                                  roomsPanel,
+                                ],
+                              ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
