@@ -8,6 +8,7 @@ interface Settings {
   brush?: Pen['brush']
   color?: string
   palette: string[]
+  paletteVersion?: number
   shortcuts: boolean
   options: Partial<Record<Pen['brush'], BrushOptions>>
 }
@@ -71,7 +72,7 @@ export function legacyDrawingPreference(key: string): string | null {
 }
 
 function readSettings(): Settings {
-  const initial: Settings = { palette: defaultPalette.slice(), shortcuts: true, options: {} }
+  const initial: Settings = { palette: defaultPalette.slice(), paletteVersion: 2, shortcuts: true, options: {} }
   try {
     const parsed = JSON.parse(localStorage.getItem(storageKey) ?? 'null') as Partial<Settings> | null
     if (!parsed || typeof parsed !== 'object') {
@@ -90,7 +91,17 @@ function readSettings(): Settings {
     if (typeof parsed.shortcuts === 'boolean') initial.shortcuts = parsed.shortcuts
     if (Array.isArray(parsed.palette)) {
       const clean = parsed.palette.filter(color => typeof color === 'string' && colorPattern.test(color)).slice(0, 24)
-      if (clean.length) initial.palette = clean
+      if (clean.length) {
+        if ((parsed.paletteVersion ?? 1) < 2) {
+          const merged = [...defaultPalette]
+          for (const c of clean) {
+            if (!merged.some(m => m.toLowerCase() === c.toLowerCase())) merged.push(c)
+          }
+          initial.palette = merged.slice(0, 24)
+        } else {
+          initial.palette = clean
+        }
+      }
     }
     for (const name of Object.keys(brushes) as Pen['brush'][]) {
       const options = parsed.options?.[name]
