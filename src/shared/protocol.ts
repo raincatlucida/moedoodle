@@ -1,5 +1,5 @@
 import type { z } from 'zod'
-import type { commandSchema, penSchema, pointSchema, roomConfig, roomOptions } from './validation.js'
+import type { commandSchema, penSchema, pointSchema, roomConfig, roomOptions, voiceSignalSchema, voteKindSchema } from './validation.js'
 
 export const modeLabels = {
   guess: '你画我猜',
@@ -15,17 +15,42 @@ export const brushes = {
 export type Command = z.infer<typeof commandSchema>
 export type Point = z.infer<typeof pointSchema>
 export type Pen = z.infer<typeof penSchema>
+export type BrushKind = Pen['brush']
 export type RoomOptions = z.infer<typeof roomOptions>
 export type RoomConfig = z.infer<typeof roomConfig>
 export type RoomEditableConfig = RoomConfig & { hasPassword: boolean }
 export interface RoomPreset { id: string; name: string; config: RoomConfig }
 export type Role = 'guest' | 'member' | 'admin'
-export interface User { id: string; name: string; role: Role }
+export interface User {
+  id: string; name: string; role: Role;
+  username?: string; email?: string; emailVerified?: boolean;
+  avatarEmoji?: string; avatarColor?: string; favoriteBrush?: string; showOnline?: boolean;
+}
+export type UserSummary = User
 export interface Mark { id: string; owner: string; pen: Pen; points: Point[]; complete: boolean }
-export interface Player { id: string; name: string; online: boolean; score: number; guessed: boolean; spectator?: boolean }
+export type VoteKind = z.infer<typeof voteKindSchema>
+export interface RoomVoteState {
+  kind: VoteKind
+  action: VoteKind
+  targetId?: string
+  targetName?: string
+  initiatorId: string
+  voters: string[]
+  needed: number
+}
+export type Vote = RoomVoteState
+export interface Player {
+  id: string; name: string; online: boolean; score: number; guessed: boolean; spectator?: boolean; muted?: boolean;
+  avatarEmoji?: string; avatarColor?: string; showOnline?: boolean;
+}
+export type RoomPlayer = Player
 export interface RoomSummary {
   id: string; title: string; mode: RoomOptions['mode']; count: number; capacity: number; locked: boolean; visibility: RoomConfig['visibility']
 }
+export interface VoiceMember {
+  id: string; name: string; muted: boolean; speaking: boolean;
+}
+export type VoiceSignal = z.infer<typeof voiceSignalSchema>
 export interface RoomState {
   room: RoomSummary; host: string; players: Player[]; artist: string | null;
   phase: 'lobby' | 'choosing' | 'drawing' | 'reveal' | 'finished'; round: number; rounds: number;
@@ -33,6 +58,8 @@ export interface RoomState {
   choices?: string[];
   drawSeconds?: number;
   deadline: number | null; prompt: string | null; canDraw: boolean;
+  voice: VoiceMember[];
+  vote?: RoomVoteState | null;
 }
 export interface ChatLine { id: number; from: string | null; name: string; text: string }
 export type RoomEvent =
@@ -43,19 +70,51 @@ export type RoomEvent =
   | { type: 'points'; id: string; points: Point[] }
   | { type: 'end' | 'remove'; id: string }
   | { type: 'board'; marks: Mark[] }
+  | { type: 'voice-state'; members: VoiceMember[] }
+  | { type: 'voice-signal'; from: string; signal: VoiceSignal }
   | { type: 'error'; message: string }
   | { type: 'closed'; message: string }
+export type ClientMessage = Command
+export type ServerMessage = RoomEvent
 export const galleryTags = ['动漫', '水果', '素描', '游戏', '风景', '萌宠', '日常', '其他'] as const
 export type GalleryTag = (typeof galleryTags)[number]
-export type ReviewMode = 'solo' | 'multiplayer'
+export type ReviewMode = 'solo' | 'multiplayer' | 'guess' | 'together' | 'host'
 export interface Review {
   id: number; title: string; answer: string | null; createdAt: number; featured: number;
-  mode?: ReviewMode; author?: string | null;
+  mode?: ReviewMode; author?: string | null; authorId?: string | null; roomCode?: string | null;
+  markCount?: number; previewMarks?: Mark[];
   likes?: number; views?: number; tags?: string[]; liked?: boolean;
+  submitted?: number; submissionReason?: string | null;
+}
+export type ReviewSummary = Review
+export interface ReviewDetail extends Review {
+  marks: Mark[];
+  likes: number;
+  views: number;
+  tags: string[];
+  liked: boolean;
+  submitted: number;
 }
 export interface UserProfile {
   id: string; name: string; role: Role;
   bio: string; avatarEmoji: string; avatarColor: string;
   favoriteBrush: string; website: string; showOnline: boolean;
   score: number; flowers: number; gamesPlayed: number; featuredCount: number;
+  createdAt?: number | null;
+  featuredWorks?: ReviewSummary[];
+}
+export interface PublicProfile extends UserProfile {
+  createdAt: number | null;
+  featuredWorks: ReviewSummary[];
+}
+export interface LeaderboardEntry {
+  id: string; name: string; score: number; flowers: number;
+  avatarEmoji: string; avatarColor: string;
+}
+export interface AdminAuditEntry {
+  id: number; actor: string; actorName?: string | null; action: string; target: string | null; createdAt: number;
+}
+export interface MatchLogEntry {
+  id: number; title: string; players: number; completedRounds: number; createdAt: number;
+  winner: string | null; roomCode: string | null;
 }

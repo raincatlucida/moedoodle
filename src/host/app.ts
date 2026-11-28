@@ -2,10 +2,11 @@ import { createHash, randomInt, timingSafeEqual } from 'node:crypto'
 import express, { type Request, type Response } from 'express'
 import { createServer } from 'node:http'
 import { resolve } from 'node:path'
+import { constants as zlibConstants, createBrotliCompress, createGzip } from 'node:zlib'
 import { WebSocket, WebSocketServer } from 'ws'
 import { z } from 'zod'
 import type { User } from '../shared/protocol.js'
-import { commandSchema, completedMarks, editRoomConfig, galleryTagSchema, normalizeWord, presetInput, profileUpdateSchema, roomId, roomOptions, validatePrivateWords, wordEntry } from '../shared/validation.js'
+import { adminActionSchema, commandSchema, completedMarks, editRoomConfig, normalizeWord, presetInput, profileUpdateSchema, reviewSubmitSchema, roomId, roomOptions, validatePrivateWords, wordEntry } from '../shared/validation.js'
 import { Rooms, send, type Room } from './rooms.js'
 import { Store } from './store.js'
 
@@ -28,6 +29,7 @@ const loginCredentials = z.object({
 const nickname = z.string().trim().min(1).max(24)
 const cookieName = 'moew_session'
 const numericId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
+const nonEmptyQuery = (value: unknown) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined)
 
 function sessionToken(request: Pick<Request, 'headers'>) {
   return request.headers.cookie?.match(/(?:^|;\s*)moew_session=([a-zA-Z0-9_-]{43})(?:;|$)/)?.[1]
@@ -35,21 +37,305 @@ function sessionToken(request: Pick<Request, 'headers'>) {
 
 class RateLimit {
   private readonly windows = new Map<string, { count: number; until: number }>()
+  private lastClean = Date.now()
 
   allow(key: string, limit: number) {
     const now = Date.now()
+    if (this.windows.size > 1000 && now - this.lastClean >= 30_000) this.clean(now)
     const window = this.windows.get(key)
     if (window && window.until > now) return ++window.count <= limit
-    if (this.windows.size >= 10_000 && !window) this.clean()
+    if (this.windows.size >= 10_000 && !window) this.clean(now)
     if (this.windows.size >= 10_000 && !window) return false
     this.windows.set(key, { count: 1, until: now + 60_000 })
     return true
   }
 
-  clean() {
-    const now = Date.now()
+  clean(now = Date.now()) {
+    this.lastClean = now
     for (const [key, window] of this.windows) if (window.until <= now) this.windows.delete(key)
   }
+
+  clear() {
+    this.windows.clear()
+  }
+}
+
+const compressibleMimePattern = /^text\/|^application\/(?:json|javascript|ecmascript|xml|wasm|manifest\+json)|[+/]json$|[+/]xml$|\+svg$/i
+
+function isCompressibleType(contentType: string | number | string[] | undefined) {
+  if (!contentType) return false
+  const mime = String(Array.isArray(contentType) ? contentType[0] : contentType).split(';')[0].trim().toLowerCase()
+  return compressibleMimePattern.test(mime)
+}
+
+function negotiateEncoding(header: string | string[] | undefined): 'br' | 'gzip' | null {
+  if (!header) return null
+  const raw = Array.isArray(header) ? header.join(',') : header
+  let brQ: number | undefined
+  let gzipQ: number | undefined
+  let starQ: number | undefined
+  for (const part of raw.split(',')) {
+    const segments = part.split(';')
+    const name = segments[0]?.trim().toLowerCase()
+    if (!name) continue
+    let q = 1
+    for (let i = 1; i < segments.length; i++) {
+      const [k, v] = segments[i].split('=')
+      if (k?.trim().toLowerCase() === 'q' && v !== undefined) {
+        const parsed = Number(v.trim())
+        if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) q = parsed
+        else q = 0
+      }
+    }
+    if (name === 'br') brQ = q
+    else if (name === 'gzip') gzipQ = q
+    else if (name === '*') starQ = q
+  }
+  const br = brQ ?? starQ ?? 0
+  const gzip = gzipQ ?? starQ ?? 0
+  if (br > 0 && br >= gzip) return 'br'
+  if (gzip > 0) return 'gzip'
+  return null
+}
+
+function appendVaryAcceptEncoding(response: Response) {
+  const existing = response.getHeader('vary')
+  if (!existing) {
+    response.setHeader('vary', 'Accept-Encoding')
+    return
+  }
+  const list = Array.isArray(existing) ? existing.join(',') : String(existing)
+  if (list.trim() === '*') return
+  const tokens = list.split(',').map(v => v.trim().toLowerCase())
+  if (!tokens.includes('accept-encoding')) {
+    response.append('Vary', 'Accept-Encoding')
+  }
+}
+
+export function compressionMiddleware(request: Request, response: Response, next: express.NextFunction) {
+  if (request.method === 'HEAD' || request.method === 'OPTIONS') {
+    next()
+    return
+  }
+  const encoding = negotiateEncoding(request.headers['accept-encoding'])
+  const origWriteHead = response.writeHead.bind(response)
+  const origWrite = response.write.bind(response)
+  const origEnd = response.end.bind(response)
+  let decided = false
+  let stream: ReturnType<typeof createBrotliCompress> | ReturnType<typeof createGzip> | null = null
+  let pendingWriteHead: { statusCode: number; statusMessage?: string } | null = null
+  let onDrain: (() => void) | null = null
+  let onClose: (() => void) | null = null
+
+  function cleanupCompressor() {
+    if (onDrain) {
+      response.off('drain', onDrain)
+      onDrain = null
+    }
+    if (onClose) {
+      response.off('close', onClose)
+      onClose = null
+    }
+    if (stream && !stream.destroyed) {
+      stream.destroy()
+    }
+  }
+
+  function decide(singleChunkLength?: number) {
+    if (decided) return
+    decided = true
+    if (response.destroyed) {
+      pendingWriteHead = null
+      return
+    }
+    if (response.statusCode < 200 || response.statusCode === 204 || response.statusCode === 206 || response.statusCode === 304 ||
+      response.hasHeader('content-encoding') || response.hasHeader('content-range')) {
+      if (pendingWriteHead) {
+        const head = pendingWriteHead
+        pendingWriteHead = null
+        if (head.statusMessage !== undefined) origWriteHead(head.statusCode, head.statusMessage)
+        else origWriteHead(head.statusCode)
+      }
+      return
+    }
+    const cc = String(response.getHeader('cache-control') ?? '')
+    if (/\bno-transform\b/i.test(cc) || !isCompressibleType(response.getHeader('content-type'))) {
+      if (pendingWriteHead) {
+        const head = pendingWriteHead
+        pendingWriteHead = null
+        if (head.statusMessage !== undefined) origWriteHead(head.statusCode, head.statusMessage)
+        else origWriteHead(head.statusCode)
+      }
+      return
+    }
+    appendVaryAcceptEncoding(response)
+    const rawLen = response.getHeader('content-length')
+    const knownLen = rawLen !== undefined ? Number(rawLen) : singleChunkLength
+    if (!encoding || (knownLen !== undefined && (!Number.isFinite(knownLen) || knownLen < 1024))) {
+      if (pendingWriteHead) {
+        const head = pendingWriteHead
+        pendingWriteHead = null
+        if (head.statusMessage !== undefined) origWriteHead(head.statusCode, head.statusMessage)
+        else origWriteHead(head.statusCode)
+      }
+      return
+    }
+
+    response.removeHeader('content-length')
+    response.setHeader('content-encoding', encoding)
+    const etag = response.getHeader('etag')
+    if (typeof etag === 'string' && !etag.startsWith('W/')) {
+      response.setHeader('etag', 'W/' + etag)
+    }
+    if (pendingWriteHead) {
+      const head = pendingWriteHead
+      pendingWriteHead = null
+      if (head.statusMessage !== undefined) origWriteHead(head.statusCode, head.statusMessage)
+      else origWriteHead(head.statusCode)
+    }
+
+    const compressor = encoding === 'br'
+      ? createBrotliCompress({ params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } })
+      : createGzip({ level: 6 })
+    stream = compressor
+    let downstreamPaused = false
+    compressor.on('data', (chunk: Buffer) => {
+      if (response.destroyed) {
+        cleanupCompressor()
+        return
+      }
+      if (!origWrite(chunk)) {
+        downstreamPaused = true
+        compressor.pause()
+      }
+    })
+    onDrain = () => {
+      if (downstreamPaused) {
+        downstreamPaused = false
+        compressor.resume()
+      }
+    }
+    compressor.on('drain', () => {
+      if (!downstreamPaused && !response.destroyed) response.emit('drain')
+    })
+    response.on('drain', onDrain)
+    compressor.on('end', () => {
+      if (onDrain) {
+        response.off('drain', onDrain)
+        onDrain = null
+      }
+      if (onClose) {
+        response.off('close', onClose)
+        onClose = null
+      }
+      if (!response.destroyed) origEnd()
+    })
+    compressor.on('error', () => {
+      cleanupCompressor()
+      if (!response.destroyed) response.destroy()
+    })
+    onClose = () => {
+      cleanupCompressor()
+    }
+    response.on('close', onClose)
+  }
+
+  response.writeHead = ((statusCode: number, reasonOrHeaders?: unknown, maybeHeaders?: unknown) => {
+    if (decided) {
+      return origWriteHead(statusCode, reasonOrHeaders as never, maybeHeaders as never)
+    }
+    response.statusCode = statusCode
+    let statusMessage: string | undefined
+    let headersArg: unknown = maybeHeaders
+    if (typeof reasonOrHeaders === 'string') {
+      statusMessage = reasonOrHeaders
+      response.statusMessage = reasonOrHeaders
+    } else if (reasonOrHeaders && typeof reasonOrHeaders === 'object') {
+      headersArg = reasonOrHeaders
+    }
+    if (headersArg && typeof headersArg === 'object') {
+      if (Array.isArray(headersArg)) {
+        for (let i = 0; i + 1 < headersArg.length; i += 2) {
+          response.setHeader(String(headersArg[i]), headersArg[i + 1] as string | number | readonly string[])
+        }
+      } else {
+        for (const [k, v] of Object.entries(headersArg as Record<string, unknown>)) {
+          if (v !== undefined) response.setHeader(k, v as string | number | readonly string[])
+        }
+      }
+    }
+    if (response.statusCode === 204 || response.statusCode === 304 || response.statusCode < 200 || response.hasHeader('content-length')) {
+      decide(undefined)
+      return statusMessage !== undefined ? origWriteHead(statusCode, statusMessage) : origWriteHead(statusCode)
+    }
+    pendingWriteHead = { statusCode, statusMessage }
+    return response
+  }) as typeof response.writeHead
+
+  response.write = ((chunk: unknown, encodingArg?: unknown, cbArg?: unknown) => {
+    let enc = encodingArg as BufferEncoding | undefined
+    let cb = cbArg as ((error?: Error | null) => void) | undefined
+    if (typeof encodingArg === 'function') {
+      cb = encodingArg as (error?: Error | null) => void
+      enc = undefined
+    }
+    if (response.destroyed || stream?.destroyed) {
+      cleanupCompressor()
+      if (cb) cb(new Error('Response stream destroyed'))
+      return false
+    }
+    if (!decided) decide(undefined)
+    if (!stream) {
+      return enc !== undefined
+        ? origWrite(chunk as string | Buffer, enc, cb)
+        : origWrite(chunk as string | Buffer, cb)
+    }
+    return enc !== undefined
+      ? stream.write(chunk as string | Buffer, enc, cb)
+      : stream.write(chunk as string | Buffer, cb)
+  }) as typeof response.write
+
+  response.end = ((chunk?: unknown, encodingArg?: unknown, cbArg?: unknown) => {
+    let data = chunk
+    let enc = encodingArg as BufferEncoding | undefined
+    let cb = cbArg as (() => void) | undefined
+    if (typeof chunk === 'function') {
+      cb = chunk as () => void
+      data = undefined
+      enc = undefined
+    } else if (typeof encodingArg === 'function') {
+      cb = encodingArg as () => void
+      enc = undefined
+    }
+    if (response.destroyed || stream?.destroyed) {
+      cleanupCompressor()
+      if (cb) cb()
+      return response
+    }
+    if (!decided) {
+      const chunkLen = data === undefined || data === null
+        ? 0
+        : Buffer.isBuffer(data) || data instanceof Uint8Array
+          ? data.byteLength
+          : Buffer.byteLength(String(data), enc)
+      decide(chunkLen)
+    }
+    if (!stream) {
+      if (data === undefined) return origEnd(cb)
+      return enc !== undefined
+        ? origEnd(data as string | Buffer, enc, cb)
+        : origEnd(data as string | Buffer, cb)
+    }
+    if (cb) response.once('finish', cb)
+    if (data !== undefined && data !== null) {
+      if (enc !== undefined) stream.write(data as string | Buffer, enc)
+      else stream.write(data as string | Buffer)
+    }
+    stream.end()
+    return response
+  }) as typeof response.end
+
+  next()
 }
 
 export function createHost(options: HostOptions) {
@@ -62,7 +348,7 @@ export function createHost(options: HostOptions) {
   const rooms = new Rooms(store)
   const app = express()
   const server = createServer(app)
-  const websocket = new WebSocketServer({ noServer: true, maxPayload: 16_384, perMessageDeflate: false })
+  const websocket = new WebSocketServer({ noServer: true, maxPayload: 65_536, perMessageDeflate: false })
   const limit = new RateLimit()
   const clients = new Map<WebSocket, { token: string; user: User; alive: boolean; room?: Room }>()
   const expectedOrigin = (headers: Request['headers']) => publicUrl?.origin ?? `http://${headers.host}`
@@ -78,6 +364,7 @@ export function createHost(options: HostOptions) {
     })
     next()
   })
+  app.use(compressionMiddleware)
   app.use('/api', (request, response, next) => {
     response.set('Cache-Control', 'no-store')
     if (!['GET', 'HEAD'].includes(request.method) && request.headers.origin !== expectedOrigin(request.headers)) {
@@ -94,6 +381,13 @@ export function createHost(options: HostOptions) {
       const author = user(request)
       if (!author) { response.status(401).json({ error: '请先登录再上传复盘' }); return }
       if (!limit.allow('review:' + author.id, 20)) { response.status(429).json({ error: '上传过于频繁' }); return }
+      reviewJson(request, response, next)
+      return
+    }
+    if (request.method === 'POST' && request.path === '/reviews/submit') {
+      const author = user(request)
+      if (!author) { response.status(401).json({ error: '请先登录再投稿' }); return }
+      if (!limit.allow('review-submit:' + author.id, 15)) { response.status(429).json({ error: '投稿过于频繁' }); return }
       reviewJson(request, response, next)
       return
     }
@@ -118,6 +412,7 @@ export function createHost(options: HostOptions) {
   }
 
   app.get('/healthz', (_, response) => {
+    response.set('Cache-Control', 'no-store')
     response.json({ status: 'ok', uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000), activeRooms: rooms.active.size })
   })
   app.get(['/api/me', '/api/auth/me'], (request, response) => { response.json({ user: user(request) ?? null }) })
@@ -189,8 +484,10 @@ export function createHost(options: HostOptions) {
     if (!account) { response.status(401).json({ error: '请先登录' }); return }
     const name = nickname.parse(request.body?.name)
     store.rename(account.id, name)
-    for (const room of rooms.active.values()) room.rename(account.id, name)
-    response.json({ user: { ...account, name } })
+    rooms.rename(account.id, name)
+    const updatedUser = { ...account, name }
+    for (const client of clients.values()) if (client.user.id === account.id) client.user = updatedUser
+    response.json({ user: updatedUser })
   })
   app.post('/api/user/bind-email', (request, response) => {
     const account = user(request)
@@ -242,7 +539,7 @@ export function createHost(options: HostOptions) {
   })
 
   app.get('/api/rooms', (_, response) => {
-    response.json({ rooms: store.serviceSettings().showRooms ? [...rooms.active.values()].map(room => room.summary()).filter(room => room.visibility === 'public') : [] })
+    response.json({ rooms: store.serviceSettings().showRooms ? rooms.publicSummaries() : [] })
   })
   app.post('/api/rooms/verify', (request, response) => {
     const account = user(request)
@@ -376,22 +673,34 @@ export function createHost(options: HostOptions) {
   app.get('/api/home', (_, response) => {
     const { showRooms, showFeatured, maxLocalReviews } = store.serviceSettings()
     response.json({
-      announcement: store.announcement(), categories: ['全部', ...new Set(store.words('全部').map(word => word.category))],
-      rooms: showRooms ? [...rooms.active.values()].map(room => room.summary()).filter(room => room.visibility === 'public') : [],
+      announcement: store.announcement(), categories: store.categories(),
+      rooms: showRooms ? rooms.publicSummaries() : [],
       featured: showFeatured ? store.reviews(undefined, Number.MAX_SAFE_INTEGER, true) : [],
       maxLocalReviews,
     })
   })
   app.get('/api/reviews', (request, response) => {
-    const before = numericId.default(Number.MAX_SAFE_INTEGER).parse(request.query.before)
-    const account = user(request)?.id
+    const before = numericId.default(Number.MAX_SAFE_INTEGER).parse(nonEmptyQuery(request.query.before))
+    const offset = z.coerce.number().int().min(0).max(10_000).default(0).parse(nonEmptyQuery(request.query.offset))
+    const limitCount = z.coerce.number().int().min(1).max(60).default(24).parse(nonEmptyQuery(request.query.limit))
+    const viewer = user(request)
     const featured = request.query.featured === '1'
-    const sort = z.enum(['latest', 'likes', 'views']).default('latest').parse(request.query.sort)
-    const tag = typeof request.query.tag === 'string' ? request.query.tag : undefined
-    response.json({
-      reviews: store.reviews(account, before, featured, { sort, tag, viewerId: account }),
-      total: store.reviewCount(account, featured),
-    })
+    const mine = request.query.mine === '1'
+    if (mine && !viewer) { response.status(401).json({ error: '请先登录' }); return }
+    const sort = z.enum(['latest', 'likes', 'views']).default('latest').parse(nonEmptyQuery(request.query.sort))
+    const tag = nonEmptyQuery(request.query.tag)
+    const q = z.string().trim().max(60).optional().parse(nonEmptyQuery(request.query.q))
+    const authorId = z.uuid().optional().parse(nonEmptyQuery(request.query.authorId))
+    response.json(store.reviewsPage(viewer?.id, before, featured, {
+      sort,
+      tag,
+      q,
+      authorId,
+      mine,
+      viewerId: viewer?.id,
+      offset,
+      limit: limitCount,
+    }))
   })
   app.post('/api/reviews', (request, response) => {
     const account = user(request)
@@ -402,30 +711,35 @@ export function createHost(options: HostOptions) {
       marks: completedMarks.refine(items => new Set(items.map(item => item.id)).size === items.length),
     }).parse(request.body)
     const review = store.saveReview(title, answer, marks.map(mark => ({ ...mark, owner: account.id })), [account.id], {
-      mode: 'solo', author: account.name,
+      mode: 'solo', author: account.name, authorId: account.id,
     })
     response.status(201).json({ review })
   })
   app.post('/api/reviews/submit', (request, response) => {
     const account = user(request)
     if (!account) { response.status(401).json({ error: '请先登录再投稿' }); return }
-    const { title, reason, answer, marks, tags } = z.object({
-      title: z.string().trim().min(1).max(40),
-      reason: z.string().trim().min(1).max(200),
-      answer: z.string().trim().min(1).max(30).nullable().default(null),
-      marks: completedMarks.refine(items => new Set(items.map(item => item.id)).size === items.length),
-      tags: z.array(galleryTagSchema).max(5).default([]),
-    }).parse(request.body)
+    const { title, reason, answer, marks, tags, mode } = reviewSubmitSchema.parse(request.body)
     const review = store.saveReview(title, answer, marks.map(mark => ({ ...mark, owner: account.id })), [account.id], {
-      mode: 'solo', author: account.name, submissionReason: reason, submitted: 1, tags: [...new Set(tags)],
+      mode, author: account.name, authorId: account.id, submissionReason: reason, submitted: 1, tags: [...new Set(tags)],
     })
     response.status(201).json({ review })
+  })
+  app.delete('/api/reviews/:id', (request, response) => {
+    const account = user(request)
+    if (!account) { response.status(401).json({ error: '请先登录' }); return }
+    const id = numericId.parse(request.params.id)
+    const outcome = store.withdrawReview(id, account)
+    if (!outcome.ok) { response.status(outcome.status).json({ error: outcome.error }); return }
+    response.json({ ok: true })
   })
   app.get('/api/reviews/:id', (request, response) => {
     const id = numericId.parse(request.params.id)
     const review = store.review(id, user(request))
     if (!review) { response.status(404).json({ error: '复盘不存在' }); return }
-    if (request.query.view === '1') store.incrementReviewViews(id)
+    if (request.query.view === '1') {
+      store.incrementReviewViews(id)
+      review.views += 1
+    }
     response.json({ review })
   })
   app.post('/api/reviews/:id/like', (request, response) => {
@@ -438,12 +752,12 @@ export function createHost(options: HostOptions) {
   app.get('/api/profile', (request, response) => {
     const account = user(request)
     if (!account) { response.status(401).json({ error: '请先登录' }); return }
-    const profile = store.getProfile(account.id)
+    const profile = store.getProfile(account.id, account.id)
     if (!profile) { response.status(404).json({ error: '用户不存在' }); return }
     response.json({ profile })
   })
   app.get('/api/profile/:id', (request, response) => {
-    const profile = store.getProfile(z.uuid().parse(request.params.id))
+    const profile = store.getProfile(z.uuid().parse(request.params.id), user(request)?.id ?? '')
     if (!profile) { response.status(404).json({ error: '用户不存在' }); return }
     response.json({ profile })
   })
@@ -453,7 +767,18 @@ export function createHost(options: HostOptions) {
     const patch = profileUpdateSchema.parse(request.body)
     const profile = store.updateProfile(account.id, patch)
     if (!profile) { response.status(404).json({ error: '用户不存在' }); return }
-    response.json({ profile })
+    const updatedUser: User = {
+      id: account.id,
+      name: profile.name,
+      role: account.role,
+      avatarEmoji: profile.avatarEmoji,
+      avatarColor: profile.avatarColor,
+      favoriteBrush: profile.favoriteBrush,
+      showOnline: profile.showOnline,
+    }
+    rooms.syncUser(updatedUser)
+    for (const client of clients.values()) if (client.user.id === account.id) client.user = updatedUser
+    response.json({ user: updatedUser, profile })
   })
 
   app.use('/api/admin', (request, response, next) => {
@@ -510,39 +835,52 @@ export function createHost(options: HostOptions) {
     store.audit(user(request)!.id, 'cleanup-reviews', scope)
     response.json({ deleted: scope === 'logs' ? store.cleanupMatchLogs() : store.cleanupReviews(scope === 'all') })
   })
+  app.get('/api/admin/audit', (request, response) => {
+    const limitCount = z.coerce.number().int().min(1).max(100).default(50).parse(nonEmptyQuery(request.query.limit))
+    const offset = z.coerce.number().int().min(0).max(10_000).default(0).parse(nonEmptyQuery(request.query.offset))
+    const q = z.string().trim().max(60).optional().parse(nonEmptyQuery(request.query.q))
+    response.json(store.adminAudit({ limit: limitCount, offset, q }))
+  })
+  app.get('/api/admin/matches', (request, response) => {
+    const limitCount = z.coerce.number().int().min(1).max(100).default(50).parse(nonEmptyQuery(request.query.limit))
+    const offset = z.coerce.number().int().min(0).max(10_000).default(0).parse(nonEmptyQuery(request.query.offset))
+    const q = z.string().trim().max(60).optional().parse(nonEmptyQuery(request.query.q))
+    response.json(store.matchLogs({ limit: limitCount, offset, q }))
+  })
+  app.get('/api/admin/reviews', (request, response) => {
+    const status = z.enum(['all', 'pending', 'featured']).default('all').parse(nonEmptyQuery(request.query.status))
+    const q = z.string().trim().max(60).optional().parse(nonEmptyQuery(request.query.q))
+    const limitCount = z.coerce.number().int().min(1).max(200).default(100).parse(nonEmptyQuery(request.query.limit))
+    const offset = z.coerce.number().int().min(0).max(10_000).default(0).parse(nonEmptyQuery(request.query.offset))
+    response.json(store.adminReviews({ status, q, limit: limitCount, offset }))
+  })
   app.post('/api/admin/action', (request, response) => {
-    const category = z.string().trim().min(1).max(20).refine(value => value !== '全部')
-    const action = z.discriminatedUnion('type', [
-      z.object({ type: z.literal('announcement'), value: z.string().trim().max(2000) }),
-      z.object({ type: z.literal('broadcast'), value: z.string().trim().min(1).max(240) }),
-      z.object({ type: z.literal('account-role'), id: z.uuid(), role: z.enum(['member', 'admin']) }),
-      z.object({ type: z.literal('account-remove'), id: z.uuid() }),
-      z.object({ type: z.literal('email-verify'), id: z.uuid(), enabled: z.boolean() }),
-      z.object({ type: z.literal('ban'), id: z.uuid(), enabled: z.boolean() }),
-      z.object({ type: z.literal('user-batch-ban'), ids: z.array(z.uuid()).min(1).max(200), enabled: z.boolean() }),
-      z.object({ type: z.literal('review-remove'), id: numericId }),
-      z.object({ type: z.literal('feature'), id: numericId, enabled: z.boolean() }),
-      wordEntry.extend({ type: z.literal('word-add'), category }),
-      wordEntry.extend({ type: z.literal('word-update'), id: numericId, category }),
-      z.object({ type: z.literal('word-remove'), id: numericId }),
-      z.object({ type: z.literal('word-batch-remove'), ids: z.array(numericId).min(1).max(500) }),
-      z.object({ type: z.literal('word-batch-add'), entries: z.array(wordEntry.extend({ category })).min(1).max(500) }),
-      z.object({ type: z.literal('review-batch-remove'), ids: z.array(numericId).min(1).max(500) }),
-      z.object({ type: z.literal('review-batch-feature'), ids: z.array(numericId).min(1).max(500), enabled: z.boolean() }),
-      z.object({ type: z.literal('room-close'), id: z.string().regex(/^[A-Z2-9]{6}$/) }),
-    ]).parse(request.body)
+    const rawBody = request.body && typeof request.body === 'object' && !Array.isArray(request.body) &&
+      !('type' in request.body) && 'action' in request.body
+      ? { ...request.body, type: (request.body as Record<string, unknown>).action }
+      : request.body
+    const action = adminActionSchema.parse(rawBody)
     if (action.type === 'word-add' || action.type === 'word-update') {
       const answers = [action.word, ...action.aliases].map(normalizeWord)
       if (answers.includes('') || new Set(answers).size !== answers.length) {
         response.status(400).json({ error: '题目有重复答案或同义答案' }); return
       }
     }
-    store.audit(user(request)!.id, action.type, 'id' in action ? String(action.id) : null)
+    const rejectIds = action.type === 'review-reject' ? (action.ids ?? [action.id!]) : null
+    const target = rejectIds
+      ? rejectIds.join(',')
+      : 'id' in action && action.id !== undefined
+        ? String(action.id)
+        : 'ids' in action && action.ids?.length
+          ? action.ids.join(',')
+          : null
+    store.audit(user(request)!.id, action.type, target)
     switch (action.type) {
       case 'announcement': store.setAnnouncement(action.value); break
       case 'broadcast': for (const room of rooms.active.values()) room.announce(action.value); break
       case 'review-remove': store.deleteReview(action.id); break
       case 'feature': store.featureReview(action.id, action.enabled); break
+      case 'review-reject': store.rejectReviews(rejectIds!); break
       case 'word-add':
         if (!store.addWord(action.word, action.category, action.aliases)) {
           response.status(409).json({ error: '默认题库最多保存 3000 个题目' }); return
@@ -644,6 +982,7 @@ export function createHost(options: HostOptions) {
       })
       connection.on('message', (raw, binary) => {
         if (connection.readyState !== WebSocket.OPEN) return
+        client.alive = true
         const now = Date.now()
         if (now >= windowEnd) { windowEnd = now + 1000; messageCount = 0 }
         if (++messageCount > 90 || binary) { connection.close(1008, 'message limit'); return }
@@ -654,7 +993,7 @@ export function createHost(options: HostOptions) {
             if (!limit.allow(`join:${account.id}`, 15)) throw new Error('请稍候再加入房间')
             const room = rooms.active.get(command.room)
             if (!room) throw new Error('画室不存在或已经关闭')
-            room.join(account, command.password, connection)
+            room.join(client.user, command.password, connection)
             client.room = room
           } else {
             if (!client.room) throw new Error('请先加入画室')
@@ -674,22 +1013,40 @@ export function createHost(options: HostOptions) {
     limit.clean()
     for (const [socket, client] of clients) {
       if (!client.alive) socket.terminate()
-      else if (!store.authenticate(client.token)) socket.close(4003, 'session ended')
+      else if (!store.isSessionActive(client.token)) socket.close(4003, 'session ended')
       else { client.alive = false; socket.ping() }
     }
   }, 20_000).unref()
+  const sessionCleanup = setInterval(() => store.pruneExpired(Date.now()), 10 * 60_000).unref()
+  const cleanupTimers = () => {
+    clearInterval(clock)
+    clearInterval(heartbeat)
+    clearInterval(sessionCleanup)
+  }
+  server.once('close', cleanupTimers)
+  let closePromise: Promise<void> | undefined
 
   return {
     server,
-    async close() {
-      clearInterval(clock)
-      clearInterval(heartbeat)
-      for (const connection of clients.keys()) connection.terminate()
-      await Promise.all([
-        new Promise<void>(resolve => server.close(() => resolve())),
-        new Promise<void>(resolve => websocket.close(() => resolve())),
-      ])
-      store.close()
+    close() {
+      if (closePromise) return closePromise
+      closePromise = (async () => {
+        cleanupTimers()
+        rooms.closeAll('服务器正在关闭')
+        for (const connection of clients.keys()) connection.terminate()
+        clients.clear()
+        limit.clear()
+        await Promise.all([
+          new Promise<void>(resolve => {
+            if (!server.listening) { resolve(); return }
+            server.close(() => resolve())
+            server.closeIdleConnections?.()
+          }),
+          new Promise<void>(resolve => websocket.close(() => resolve())),
+        ])
+        store.close()
+      })()
+      return closePromise
     },
   }
 }

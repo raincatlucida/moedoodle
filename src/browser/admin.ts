@@ -1,7 +1,7 @@
-import type { Review, RoomSummary, User } from '../shared/protocol.js'
+import type { AdminAuditEntry, MatchLogEntry, Review, RoomSummary, User } from '../shared/protocol.js'
 import { api, bind, button, dialog, el, feedback, form, input, makeButton, showError, submit } from './api.js'
 
-interface AdminUser {
+export interface AdminUser {
   id: string
   name: string
   username?: string | null
@@ -38,6 +38,112 @@ interface AdminHost {
   reloadHome: () => Promise<void>
 }
 
+export function filterAdminUsers(users: readonly AdminUser[], query: string, roleFilter: string): AdminUser[] {
+  const q = query.trim().toLocaleLowerCase()
+  return users.filter(u => {
+    if (roleFilter === 'banned' && !u.banned) return false
+    if (['admin', 'member', 'guest'].includes(roleFilter) && u.role !== roleFilter) return false
+    if (!q) return true
+    return [u.name, u.username ?? '', u.email ?? '', u.id].some(v => v.toLocaleLowerCase().includes(q))
+  })
+}
+
+export function buildAdminReviewsQuery(opts: {
+  status: 'all' | 'pending' | 'featured'
+  q?: string
+  limit?: number
+  offset?: number
+}): string {
+  const params = new URLSearchParams()
+  params.set('status', opts.status)
+  const q = opts.q?.trim()
+  if (q) params.set('q', q)
+  if (typeof opts.limit === 'number') params.set('limit', String(opts.limit))
+  if (typeof opts.offset === 'number') params.set('offset', String(opts.offset))
+  return 'admin/reviews?' + params.toString()
+}
+
+export function buildAdminAuditQuery(opts: {
+  q?: string
+  limit?: number
+  offset?: number
+}): string {
+  const params = new URLSearchParams()
+  if (typeof opts.limit === 'number') params.set('limit', String(opts.limit))
+  if (typeof opts.offset === 'number') params.set('offset', String(opts.offset))
+  const q = opts.q?.trim()
+  if (q) params.set('q', q)
+  return 'admin/audit?' + params.toString()
+}
+
+export function buildAdminMatchesQuery(opts: {
+  q?: string
+  limit?: number
+  offset?: number
+}): string {
+  const params = new URLSearchParams()
+  if (typeof opts.limit === 'number') params.set('limit', String(opts.limit))
+  if (typeof opts.offset === 'number') params.set('offset', String(opts.offset))
+  const q = opts.q?.trim()
+  if (q) params.set('q', q)
+  return 'admin/matches?' + params.toString()
+}
+
+const adminActionLabels: Record<string, string> = {
+  announcement: '更新公告',
+  broadcast: '全服广播',
+  feature: '切换精选状态',
+  'review-batch-feature': '批量切换精选',
+  'review-reject': '驳回投稿',
+  'review-remove': '删除作品',
+  'review-batch-remove': '批量删除作品',
+  ban: '封禁 / 解封账号',
+  'user-batch-ban': '批量封禁 / 解封',
+  'account-role': '变更账号角色',
+  'account-remove': '注销账号',
+  'word-add': '新增词条',
+  'word-update': '编辑词条',
+  'word-remove': '删除词条',
+  'word-batch-remove': '批量删除词条',
+  'word-batch-add': '批量导入词条',
+  'room-close': '关闭画室',
+  'cleanup-reviews': '清理数据记录',
+  'service-settings': '修改服务配置',
+  'suggestion-remove': '忽略词条建议',
+  'email-verify': '修改邮箱验证状态',
+}
+
+export function formatAdminActionLabel(action: string): string {
+  return adminActionLabels[action] ?? action
+}
+
+export function getAdminReviewBadge(review: Pick<Review, 'featured' | 'submitted'>): '已精选' | '待审核' | '未投稿' {
+  if (review.featured) return '已精选'
+  if (Number(review.submitted) === 1) return '待审核'
+  return '未投稿'
+}
+
+export function sanitizeCsvCell(value: unknown): string {
+  const str = String(value ?? '')
+  return /^[\t\r=+\-@]/.test(str) ? `'${str}` : str
+}
+
+export function serializeCsvRows(rows: readonly (readonly string[])[]): string {
+  return '\uFEFF' + rows.map(row => row.map(v => `"${sanitizeCsvCell(v).replace(/"/g, '""')}"`).join(',')).join('\n')
+}
+
+export function clampPageOffset(offset: number, total: number, limit: number): number {
+  const safeLimit = Math.max(1, Math.trunc(limit) || 1)
+  if (!Number.isFinite(total) || total <= 0) return 0
+  const safeOffset = Math.max(0, Math.trunc(offset) || 0)
+  if (safeOffset < total) return safeOffset
+  return Math.max(0, (Math.ceil(total / safeLimit) - 1) * safeLimit)
+}
+
+export function serializeJsonRows(rows: readonly unknown[]): string {
+  return JSON.stringify(rows, null, 2)
+}
+
 function formatTime(ms?: number | null) {
   if (!ms) return '—'
   return new Date(ms).toLocaleString('zh-CN', {
@@ -52,6 +158,14 @@ export function setupAdmin(host: AdminHost) {
   let managedUsers: AdminUser[] = []
   let userSearch = ''
   let userRoleFilter = 'all'
+  let reviewStatusFilter: 'all' | 'pending' | 'featured' = 'all'
+  let reviewSearch = ''
+  let reviewOffset = 0
+  let auditSearch = ''
+  let auditOffset = 0
+  let matchesSearch = ''
+  let matchesOffset = 0
+  let tabRequestSeq = 0
   let editingWord: number | undefined
   let editingSuggestion: number | undefined
 
@@ -99,15 +213,18 @@ export function setupAdmin(host: AdminHost) {
     dialog('member-detail-dialog').showModal()
   }
 
-  function downloadCsv(filename: string, rows: string[][]) {
-    const content = '\uFEFF' + rows.map(row => row.map(v => `"${v.replace(/"/g, '""')}"`).join(',')).join('\n')
-    const blob = new Blob([content], { type: 'text/csv;charset=utf-8' })
+  function downloadTextFile(filename: string, content: string, mime: string) {
+    const blob = new Blob([content], { type: mime })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
     link.download = filename
     link.click()
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  function downloadCsv(filename: string, rows: string[][]) {
+    downloadTextFile(filename, serializeCsvRows(rows), 'text/csv;charset=utf-8')
   }
 
   function renderManagedWords() {
@@ -346,28 +463,21 @@ export function setupAdmin(host: AdminHost) {
   }
 
   function renderUsersTable(container: HTMLElement) {
-    const q = userSearch.trim().toLocaleLowerCase()
-    const filtered = managedUsers.filter(u => {
-      if (userRoleFilter === 'banned' && !u.banned) return false
-      if (['admin', 'member', 'guest'].includes(userRoleFilter) && u.role !== userRoleFilter) return false
-      if (!q) return true
-      return [u.name, u.username ?? '', u.email ?? '', u.id].some(v => v.toLocaleLowerCase().includes(q))
-    })
-
     const toolbar = document.createElement('div')
     toolbar.className = 'admin-toolbar'
     const searchInput = document.createElement('input')
+    searchInput.id = 'admin-users-search'
     searchInput.type = 'search'
     searchInput.placeholder = '筛选昵称、用户名、邮箱或 ID'
+    searchInput.setAttribute('aria-label', '筛选成员')
     searchInput.value = userSearch
-    searchInput.addEventListener('input', () => { userSearch = searchInput.value; renderUsersTable(container) })
 
     const roleSelect = document.createElement('select')
+    roleSelect.id = 'admin-users-role'
     for (const [val, label] of [['all', '全部身份'], ['admin', '管理员'], ['member', '正式成员'], ['guest', '游客'], ['banned', '已封禁']]) {
       roleSelect.add(new Option(label, val))
     }
     roleSelect.value = userRoleFilter
-    roleSelect.addEventListener('change', () => { userRoleFilter = roleSelect.value; renderUsersTable(container) })
 
     const selectedUserIds = new Set<string>()
     const batchBanBtn = makeButton('批量封禁', () => {
@@ -382,8 +492,16 @@ export function setupAdmin(host: AdminHost) {
     batchUnbanBtn.disabled = true
 
     const countSpan = document.createElement('span')
-    countSpan.textContent = `显示 ${filtered.length} / ${managedUsers.length} 位成员`
-    toolbar.append(searchInput, roleSelect, countSpan, batchBanBtn, batchUnbanBtn)
+    countSpan.className = 'admin-badge'
+    const clearBtn = makeButton('清除筛选', () => {
+      userSearch = ''
+      userRoleFilter = 'all'
+      searchInput.value = ''
+      roleSelect.value = 'all'
+      updateRows()
+    })
+    clearBtn.className = 'quiet compact-btn'
+    toolbar.append(searchInput, roleSelect, clearBtn, countSpan, batchBanBtn, batchUnbanBtn)
 
     const tableWrap = document.createElement('div')
     tableWrap.className = 'admin-table-wrap'
@@ -393,7 +511,8 @@ export function setupAdmin(host: AdminHost) {
     const headRow = document.createElement('tr')
     const checkAllUsers = document.createElement('input')
     checkAllUsers.type = 'checkbox'
-    const userChecks: HTMLInputElement[] = []
+    checkAllUsers.setAttribute('aria-label', '全选成员')
+    let userChecks: HTMLInputElement[] = []
     const syncUserSel = () => {
       const count = selectedUserIds.size
       batchBanBtn.disabled = !count
@@ -419,92 +538,754 @@ export function setupAdmin(host: AdminHost) {
     }
     thead.append(headRow)
 
-    const currentUser = host.getUser()
     const tbody = document.createElement('tbody')
-    for (const account of filtered) {
-      const tr = document.createElement('tr')
-      const tdUCheck = document.createElement('td')
-      if (account.role !== 'admin') {
-        const cb = document.createElement('input')
-        cb.type = 'checkbox'
-        cb.value = account.id
-        cb.addEventListener('change', () => {
-          if (cb.checked) selectedUserIds.add(account.id)
-          else selectedUserIds.delete(account.id)
-          checkAllUsers.checked = userChecks.length > 0 && selectedUserIds.size === userChecks.length
-          syncUserSel()
-        })
-        userChecks.push(cb)
-        tdUCheck.append(cb)
-      }
-      const tdName = document.createElement('td')
-      tdName.textContent = account.name
-      const tdUser = document.createElement('td')
-      tdUser.textContent = account.username ?? '—'
-      const tdRole = document.createElement('td')
-      tdRole.textContent = ({ admin: '管理员', guest: '游客', member: '成员' }[account.role] ?? account.role)
-      const tdScore = document.createElement('td')
-      tdScore.textContent = `${account.score ?? 0} / ${account.flowers ?? 0}`
-      const tdGames = document.createElement('td')
-      tdGames.textContent = String(account.gamesPlayed ?? 0)
-      const tdCreated = document.createElement('td')
-      tdCreated.textContent = formatTime(account.createdAt)
-      const tdLogin = document.createElement('td')
-      tdLogin.textContent = formatTime(account.lastLoginAt)
-      const tdStatus = document.createElement('td')
-      tdStatus.textContent = account.banned ? '已封禁' : '正常'
+    const currentUser = host.getUser()
 
-      const tdAct = document.createElement('td')
-      const actWrap = document.createElement('div')
-      actWrap.className = 'admin-table-actions'
-      actWrap.append(makeButton('详情', () => openMemberDetail(account)))
-      if (account.role !== 'admin') {
-        actWrap.append(makeButton(account.banned ? '解封' : '封禁', () => {
-          void manage({ type: 'ban', id: account.id, enabled: !account.banned }).catch(showError)
-        }))
-        actWrap.append(makeButton('注销', () => {
-          if (window.confirm(`永久注销 ${account.name}？`)) void manage({ type: 'account-remove', id: account.id }).catch(showError)
-        }))
+    const updateRows = () => {
+      const filtered = filterAdminUsers(managedUsers, userSearch, userRoleFilter)
+      const visibleIds = new Set(filtered.filter(u => u.role !== 'admin').map(u => u.id))
+      for (const id of [...selectedUserIds]) {
+        if (!visibleIds.has(id)) selectedUserIds.delete(id)
       }
-      if (account.id !== currentUser?.id && account.role !== 'guest' && !account.banned) {
-        actWrap.append(makeButton(account.role === 'admin' ? '降为成员' : '设为管理', () => {
-          if (window.confirm('确认修改管理权限？')) {
-            void manage({ type: 'account-role', id: account.id, role: account.role === 'admin' ? 'member' : 'admin' }).catch(showError)
-          }
-        }))
+      userChecks = []
+      const rows: HTMLTableRowElement[] = []
+      for (const account of filtered) {
+        const tr = document.createElement('tr')
+        const tdUCheck = document.createElement('td')
+        if (account.role !== 'admin') {
+          const cb = document.createElement('input')
+          cb.type = 'checkbox'
+          cb.value = account.id
+          cb.checked = selectedUserIds.has(account.id)
+          cb.addEventListener('change', () => {
+            if (cb.checked) selectedUserIds.add(account.id)
+            else selectedUserIds.delete(account.id)
+            checkAllUsers.checked = userChecks.length > 0 && selectedUserIds.size === userChecks.length
+            syncUserSel()
+          })
+          userChecks.push(cb)
+          tdUCheck.append(cb)
+        }
+        const tdName = document.createElement('td')
+        tdName.textContent = account.name
+        const tdUser = document.createElement('td')
+        tdUser.textContent = account.username ?? '—'
+        const tdRole = document.createElement('td')
+        tdRole.textContent = ({ admin: '管理员', guest: '游客', member: '成员' }[account.role] ?? account.role)
+        const tdScore = document.createElement('td')
+        tdScore.textContent = `${account.score ?? 0} / ${account.flowers ?? 0}`
+        const tdGames = document.createElement('td')
+        tdGames.textContent = String(account.gamesPlayed ?? 0)
+        const tdCreated = document.createElement('td')
+        tdCreated.textContent = formatTime(account.createdAt)
+        const tdLogin = document.createElement('td')
+        tdLogin.textContent = formatTime(account.lastLoginAt)
+        const tdStatus = document.createElement('td')
+        tdStatus.textContent = account.banned ? '已封禁' : '正常'
+
+        const tdAct = document.createElement('td')
+        const actWrap = document.createElement('div')
+        actWrap.className = 'admin-table-actions'
+        actWrap.append(makeButton('详情', () => openMemberDetail(account)))
+        if (account.role !== 'admin') {
+          actWrap.append(makeButton(account.banned ? '解封' : '封禁', () => {
+            void manage({ type: 'ban', id: account.id, enabled: !account.banned }).catch(showError)
+          }))
+          actWrap.append(makeButton('注销', () => {
+            if (window.confirm(`永久注销 ${account.name}？`)) void manage({ type: 'account-remove', id: account.id }).catch(showError)
+          }))
+        }
+        if (account.id !== currentUser?.id && account.role !== 'guest' && !account.banned) {
+          actWrap.append(makeButton(account.role === 'admin' ? '降为成员' : '设为管理', () => {
+            if (window.confirm('确认修改管理权限？')) {
+              void manage({ type: 'account-role', id: account.id, role: account.role === 'admin' ? 'member' : 'admin' }).catch(showError)
+            }
+          }))
+        }
+        tdAct.append(actWrap)
+        tr.append(tdUCheck, tdName, tdUser, tdRole, tdScore, tdGames, tdCreated, tdLogin, tdStatus, tdAct)
+        rows.push(tr)
       }
-      tdAct.append(actWrap)
-      tr.append(tdUCheck, tdName, tdUser, tdRole, tdScore, tdGames, tdCreated, tdLogin, tdStatus, tdAct)
-      tbody.append(tr)
+      if (!filtered.length) {
+        const tr = document.createElement('tr')
+        const td = document.createElement('td')
+        td.colSpan = 10
+        td.textContent = '暂无匹配成员'
+        tr.append(td)
+        rows.push(tr)
+      }
+      tbody.replaceChildren(...rows)
+      countSpan.textContent = `显示 ${filtered.length} / ${managedUsers.length} 位成员`
+      clearBtn.hidden = !userSearch.trim() && userRoleFilter === 'all'
+      checkAllUsers.checked = userChecks.length > 0 && selectedUserIds.size === userChecks.length
+      syncUserSel()
     }
-    if (!filtered.length) {
-      const tr = document.createElement('tr')
-      const td = document.createElement('td')
-      td.colSpan = 9
-      td.textContent = '暂无匹配成员'
-      tr.append(td)
-      tbody.append(tr)
-    }
+
+    let searchComposing = false
+    searchInput.addEventListener('compositionstart', () => { searchComposing = true })
+    searchInput.addEventListener('compositionend', () => {
+      searchComposing = false
+      userSearch = searchInput.value
+      updateRows()
+    })
+    searchInput.addEventListener('input', event => {
+      if ((event as InputEvent).isComposing || searchComposing) return
+      userSearch = searchInput.value
+      updateRows()
+    })
+    roleSelect.addEventListener('change', () => {
+      userRoleFilter = roleSelect.value
+      updateRows()
+    })
+
     table.append(thead, tbody)
     tableWrap.append(table)
-
     const heading = document.createElement('h2')
     heading.textContent = '成员列表'
     container.replaceChildren(heading, toolbar, tableWrap)
-    if (q && document.activeElement !== searchInput) {
-      searchInput.focus()
-      searchInput.setSelectionRange(q.length, q.length)
-    }
+    updateRows()
   }
+
+  let refreshReviewsActive: (() => Promise<void>) | null = null
 
   async function manage(action: Record<string, unknown>) {
     await api('admin/action', 'POST', action)
     feedback('操作已保存')
-    if (host.getView() === 'admin') await renderAdmin()
+    if (host.getView() === 'admin') {
+      if (adminTab === 'reviews' && refreshReviewsActive) await refreshReviewsActive()
+      else await renderAdmin()
+    }
+  }
+
+  function renderReviewsTab(area: HTMLElement) {
+    const selectedIds = new Set<number>()
+    const headingRow = document.createElement('div')
+    headingRow.className = 'section-head'
+    const heading = document.createElement('h2')
+    heading.textContent = '历史与精选（批量表格管理）'
+    const pendingBadge = document.createElement('span')
+    pendingBadge.id = 'admin-review-badge'
+    pendingBadge.className = 'admin-badge'
+    pendingBadge.textContent = '待审核 0'
+    headingRow.append(heading, pendingBadge)
+
+    const toolbar = document.createElement('div')
+    toolbar.className = 'admin-toolbar'
+    const filterGroup = document.createElement('div')
+    filterGroup.className = 'admin-toolbar-group'
+
+    const filterSelect = document.createElement('select')
+    filterSelect.id = 'admin-review-filter'
+    filterSelect.setAttribute('aria-label', '按审核状态筛选')
+    for (const [val, label] of [['all', '全部投稿与精选'], ['pending', '待审核'], ['featured', '已精选']]) {
+      filterSelect.add(new Option(label, val))
+    }
+    filterSelect.value = reviewStatusFilter
+
+    const searchInput = document.createElement('input')
+    searchInput.id = 'admin-review-search'
+    searchInput.type = 'search'
+    searchInput.placeholder = '搜索标题、题目、画师或投稿理由…'
+    searchInput.setAttribute('aria-label', '搜索投稿与精选')
+    searchInput.value = reviewSearch
+
+    let reviewSearchTimer = 0
+    let reviewComposing = false
+
+    const clearFilterBtn = makeButton('清除筛选', () => {
+      clearTimeout(reviewSearchTimer)
+      reviewSearchTimer = 0
+      reviewStatusFilter = 'all'
+      reviewSearch = ''
+      reviewOffset = 0
+      filterSelect.value = 'all'
+      searchInput.value = ''
+      void loadReviewsTab().catch(showError)
+    })
+    clearFilterBtn.className = 'quiet compact-btn'
+    clearFilterBtn.hidden = reviewStatusFilter === 'all' && !reviewSearch.trim()
+
+    const countBadge = document.createElement('span')
+    countBadge.className = 'muted'
+
+    filterGroup.append(filterSelect, searchInput, clearFilterBtn, countBadge)
+
+    const actionGroup = document.createElement('div')
+    actionGroup.className = 'admin-toolbar-group'
+
+    const batchFeatureBtn = makeButton('批量同意精选', () => {
+      if (!selectedIds.size) return
+      void manage({ type: 'review-batch-feature', ids: [...selectedIds], enabled: true }).catch(showError)
+    })
+    const batchUnfeatureBtn = makeButton('批量取消精选', () => {
+      if (!selectedIds.size) return
+      void manage({ type: 'review-batch-feature', ids: [...selectedIds], enabled: false }).catch(showError)
+    })
+    const batchRejectBtn = makeButton('批量驳回投稿', () => {
+      if (!selectedIds.size) return
+      void manage({ type: 'review-reject', ids: [...selectedIds] }).catch(showError)
+    })
+    const batchDeleteBtn = makeButton('批量删除所选', () => {
+      if (!selectedIds.size) return
+      if (!window.confirm(`确认删除选中的 ${selectedIds.size} 条投稿/精选？`)) return
+      void manage({ type: 'review-batch-remove', ids: [...selectedIds] }).catch(showError)
+    })
+    batchFeatureBtn.disabled = true
+    batchUnfeatureBtn.disabled = true
+    batchRejectBtn.disabled = true
+    batchDeleteBtn.disabled = true
+
+    let rowChecks: HTMLInputElement[] = []
+    const checkAll = document.createElement('input')
+    checkAll.type = 'checkbox'
+    checkAll.setAttribute('aria-label', '全选当前页作品')
+
+    const syncSel = () => {
+      const count = selectedIds.size
+      batchFeatureBtn.disabled = !count
+      batchUnfeatureBtn.disabled = !count
+      batchRejectBtn.disabled = !count
+      batchDeleteBtn.disabled = !count
+      batchFeatureBtn.textContent = count ? `批量同意精选 (${count})` : '批量同意精选'
+      batchUnfeatureBtn.textContent = count ? `批量取消精选 (${count})` : '批量取消精选'
+      batchRejectBtn.textContent = count ? `批量驳回投稿 (${count})` : '批量驳回投稿'
+      batchDeleteBtn.textContent = count ? `批量删除 (${count})` : '批量删除所选'
+    }
+
+    const selectPendingBtn = makeButton('全选待审核', () => {
+      selectedIds.clear()
+      for (const cb of rowChecks) {
+        const isPending = cb.dataset.pending === '1'
+        cb.checked = isPending
+        if (isPending) selectedIds.add(Number(cb.value))
+      }
+      checkAll.checked = rowChecks.length > 0 && selectedIds.size === rowChecks.length
+      syncSel()
+    })
+
+    actionGroup.append(selectPendingBtn, batchFeatureBtn, batchUnfeatureBtn, batchRejectBtn, batchDeleteBtn)
+    toolbar.append(filterGroup, actionGroup)
+
+    const tableWrap = document.createElement('div')
+    tableWrap.className = 'admin-table-wrap'
+    const table = document.createElement('table')
+    table.className = 'admin-table'
+    const thead = document.createElement('thead')
+    const headRow = document.createElement('tr')
+    checkAll.addEventListener('change', () => {
+      selectedIds.clear()
+      for (const cb of rowChecks) {
+        cb.checked = checkAll.checked
+        if (cb.checked) selectedIds.add(Number(cb.value))
+      }
+      syncSel()
+    })
+    const thCheck = document.createElement('th')
+    thCheck.append(checkAll)
+    headRow.append(thCheck)
+    for (const col of ['标题', '答案', '模式', '画家', '时间', '操作']) {
+      const th = document.createElement('th')
+      th.textContent = col
+      headRow.append(th)
+    }
+    thead.append(headRow)
+
+    const tbody = document.createElement('tbody')
+    table.append(thead, tbody)
+    tableWrap.append(table)
+
+    const pager = document.createElement('div')
+    pager.className = 'admin-pagination'
+    pager.hidden = true
+    const pageLimit = 100
+    const prevBtn = makeButton('上一页', () => {
+      reviewOffset = Math.max(0, reviewOffset - pageLimit)
+      void loadReviewsTab().catch(showError)
+    })
+    const pageInfo = document.createElement('span')
+    pageInfo.className = 'rooms-page-info'
+    const nextBtn = makeButton('下一页', () => {
+      reviewOffset += pageLimit
+      void loadReviewsTab().catch(showError)
+    })
+    pager.append(prevBtn, pageInfo, nextBtn)
+
+    area.replaceChildren(headingRow, toolbar, tableWrap, pager)
+
+    const modeName = (mode?: string) =>
+      mode === 'solo' ? '单人' : mode === 'together' ? '茶绘共画' : mode === 'host' ? '房主画' : '多人'
+
+    const loadReviewsTab = async (clamped = false) => {
+      const seq = ++tabRequestSeq
+      clearFilterBtn.hidden = reviewStatusFilter === 'all' && !reviewSearch.trim()
+      const data = await api<{
+        reviews: (Review & { author?: string | null; roomCode?: string | null })[]
+        pendingCount: number
+        featuredCount: number
+        total: number
+      }>(buildAdminReviewsQuery({
+        status: reviewStatusFilter,
+        q: reviewSearch,
+        limit: pageLimit,
+        offset: reviewOffset,
+      }))
+      if (seq !== tabRequestSeq || host.getView() !== 'admin' || adminTab !== 'reviews') return
+      if (!clamped && data.total > 0 && reviewOffset >= data.total) {
+        reviewOffset = clampPageOffset(reviewOffset, data.total, pageLimit)
+        await loadReviewsTab(true)
+        return
+      }
+      if (data.total === 0) reviewOffset = 0
+
+      pendingBadge.textContent = `待审核 ${data.pendingCount} · 已精选 ${data.featuredCount}`
+      countBadge.textContent = `匹配 ${data.total} 条`
+
+      selectedIds.clear()
+      rowChecks = []
+      const rows: HTMLTableRowElement[] = []
+
+      for (const review of data.reviews) {
+        const tr = document.createElement('tr')
+        const tdCheck = document.createElement('td')
+        const cb = document.createElement('input')
+        cb.type = 'checkbox'
+        cb.value = String(review.id)
+        const submitted = Number(review.submitted) === 1
+        cb.dataset.pending = !review.featured && submitted ? '1' : '0'
+        cb.addEventListener('change', () => {
+          if (cb.checked) selectedIds.add(review.id)
+          else selectedIds.delete(review.id)
+          checkAll.checked = rowChecks.length > 0 && selectedIds.size === rowChecks.length
+          syncSel()
+        })
+        rowChecks.push(cb)
+        tdCheck.append(cb)
+
+        const tdTitle = document.createElement('td')
+        const reason = review.submissionReason ? String(review.submissionReason) : ''
+        const badgeText = getAdminReviewBadge(review)
+        const titleSpan = document.createElement('span')
+        titleSpan.textContent = review.title + ' '
+        const badge = document.createElement('span')
+        badge.className = `status-badge ${review.featured ? 'is-featured' : submitted ? 'is-pending' : 'is-saved'}`
+        badge.textContent = badgeText
+        tdTitle.append(titleSpan, badge)
+        if (reason) tdTitle.title = '投稿原因：' + reason
+
+        const tdAns = document.createElement('td')
+        tdAns.textContent = (review.answer ?? '共画') + (reason ? `（原因：${reason}）` : '')
+        const tdMode = document.createElement('td')
+        tdMode.textContent = modeName(review.mode)
+        const tdAuthor = document.createElement('td')
+        tdAuthor.textContent = review.author ?? '—'
+        const tdTime = document.createElement('td')
+        tdTime.textContent = formatTime(review.createdAt)
+        const tdAct = document.createElement('td')
+        const actWrap = document.createElement('div')
+        actWrap.className = 'admin-table-actions'
+        actWrap.append(
+          makeButton('预览', () => { void host.openReplay(review.id).catch(showError) }),
+          makeButton(review.featured ? '取消精选' : '设为精选', () => {
+            void manage({ type: 'feature', id: review.id, enabled: !review.featured }).catch(showError)
+          }),
+        )
+        if (submitted || !review.featured) {
+          actWrap.append(makeButton('驳回投稿', () => {
+            void manage({ type: 'review-reject', id: review.id }).catch(showError)
+          }))
+        }
+        actWrap.append(
+          makeButton('删除', () => {
+            if (window.confirm('删除这条云端复盘？')) void manage({ type: 'review-remove', id: review.id }).catch(showError)
+          }),
+        )
+        tdAct.append(actWrap)
+        tr.append(tdCheck, tdTitle, tdAns, tdMode, tdAuthor, tdTime, tdAct)
+        rows.push(tr)
+      }
+
+      if (!rows.length) {
+        const tr = document.createElement('tr')
+        const td = document.createElement('td')
+        td.colSpan = 7
+        td.textContent = '暂无匹配的投稿或精选记录'
+        tr.append(td)
+        rows.push(tr)
+      }
+
+      tbody.replaceChildren(...rows)
+      checkAll.checked = false
+      syncSel()
+
+      const totalPages = Math.max(1, Math.ceil(data.total / pageLimit))
+      const currentPage = Math.min(totalPages - 1, Math.floor(reviewOffset / pageLimit))
+      pager.hidden = totalPages <= 1
+      pageInfo.textContent = `${currentPage + 1} / ${totalPages}`
+      prevBtn.disabled = currentPage <= 0
+      nextBtn.disabled = currentPage + 1 >= totalPages
+    }
+
+    refreshReviewsActive = loadReviewsTab
+
+    filterSelect.addEventListener('change', () => {
+      reviewStatusFilter = filterSelect.value as 'all' | 'pending' | 'featured'
+      reviewOffset = 0
+      void loadReviewsTab().catch(showError)
+    })
+    const scheduleReviewSearch = () => {
+      clearTimeout(reviewSearchTimer)
+      reviewSearchTimer = window.setTimeout(() => {
+        reviewSearch = searchInput.value
+        reviewOffset = 0
+        void loadReviewsTab().catch(showError)
+      }, 220)
+    }
+    searchInput.addEventListener('compositionstart', () => { reviewComposing = true })
+    searchInput.addEventListener('compositionend', () => {
+      reviewComposing = false
+      scheduleReviewSearch()
+    })
+    searchInput.addEventListener('input', event => {
+      if ((event as InputEvent).isComposing || reviewComposing) return
+      scheduleReviewSearch()
+    })
+
+    void loadReviewsTab().catch(showError)
+  }
+
+  function renderAuditTab(area: HTMLElement) {
+    let loadedEntries: AdminAuditEntry[] = []
+    const pageLimit = 50
+    const headingRow = document.createElement('div')
+    headingRow.className = 'section-head'
+    const heading = document.createElement('h2')
+    heading.textContent = '管理员操作审计'
+    const countBadge = document.createElement('span')
+    countBadge.id = 'admin-audit-count'
+    countBadge.className = 'admin-badge'
+    countBadge.textContent = '共 0 条'
+    headingRow.append(heading, countBadge)
+
+    const toolbar = document.createElement('div')
+    toolbar.className = 'admin-toolbar'
+    const leftGroup = document.createElement('div')
+    leftGroup.className = 'admin-toolbar-group'
+    const searchInput = document.createElement('input')
+    searchInput.id = 'admin-audit-search'
+    searchInput.type = 'search'
+    searchInput.placeholder = '搜索操作人、动作或目标…'
+    searchInput.setAttribute('aria-label', '搜索操作审计')
+    searchInput.value = auditSearch
+    let auditTimer = 0
+    let auditComposing = false
+    const clearBtn = makeButton('清除筛选', () => {
+      clearTimeout(auditTimer)
+      auditTimer = 0
+      auditSearch = ''
+      auditOffset = 0
+      searchInput.value = ''
+      void loadAuditTab().catch(showError)
+    })
+    clearBtn.className = 'quiet compact-btn'
+    clearBtn.hidden = !auditSearch.trim()
+    leftGroup.append(searchInput, clearBtn)
+
+    const rightGroup = document.createElement('div')
+    rightGroup.className = 'admin-toolbar-group'
+    const exportCsvBtn = makeButton('导出 CSV', () => {
+      downloadCsv('moewdoodle-audit.csv', [
+        ['时间', '操作人', '操作人 ID', '动作', '目标'],
+        ...loadedEntries.map(entry => [
+          formatTime(entry.createdAt),
+          entry.actorName ?? entry.actor,
+          entry.actor,
+          formatAdminActionLabel(entry.action),
+          entry.target ?? '',
+        ]),
+      ])
+    })
+    const exportJsonBtn = makeButton('导出 JSON', () => {
+      downloadTextFile('moewdoodle-audit.json', serializeJsonRows(loadedEntries), 'application/json;charset=utf-8')
+    })
+    rightGroup.append(exportCsvBtn, exportJsonBtn)
+    toolbar.append(leftGroup, rightGroup)
+
+    const tableWrap = document.createElement('div')
+    tableWrap.className = 'admin-table-wrap'
+    const table = document.createElement('table')
+    table.className = 'admin-table'
+    const thead = document.createElement('thead')
+    const headRow = document.createElement('tr')
+    for (const col of ['时间', '操作人', '动作', '目标']) {
+      const th = document.createElement('th')
+      th.textContent = col
+      headRow.append(th)
+    }
+    thead.append(headRow)
+    const tbody = document.createElement('tbody')
+    table.append(thead, tbody)
+    tableWrap.append(table)
+
+    const pager = document.createElement('div')
+    pager.className = 'admin-pagination'
+    pager.hidden = true
+    const prevBtn = makeButton('上一页', () => {
+      auditOffset = Math.max(0, auditOffset - pageLimit)
+      void loadAuditTab().catch(showError)
+    })
+    const pageInfo = document.createElement('span')
+    pageInfo.className = 'rooms-page-info'
+    const nextBtn = makeButton('下一页', () => {
+      auditOffset += pageLimit
+      void loadAuditTab().catch(showError)
+    })
+    pager.append(prevBtn, pageInfo, nextBtn)
+
+    area.replaceChildren(headingRow, toolbar, tableWrap, pager)
+
+    const loadAuditTab = async (clamped = false) => {
+      const seq = ++tabRequestSeq
+      clearBtn.hidden = !auditSearch.trim()
+      const data = await api<{ entries: AdminAuditEntry[]; total: number }>(
+        buildAdminAuditQuery({ q: auditSearch, limit: pageLimit, offset: auditOffset }),
+      )
+      if (seq !== tabRequestSeq || host.getView() !== 'admin' || adminTab !== 'audit') return
+      if (!clamped && data.total > 0 && auditOffset >= data.total) {
+        auditOffset = clampPageOffset(auditOffset, data.total, pageLimit)
+        await loadAuditTab(true)
+        return
+      }
+      if (data.total === 0) auditOffset = 0
+
+      loadedEntries = data.entries
+      countBadge.textContent = `共 ${data.total} 条`
+      exportCsvBtn.disabled = loadedEntries.length === 0
+      exportJsonBtn.disabled = loadedEntries.length === 0
+
+      const rows: HTMLTableRowElement[] = []
+      for (const entry of data.entries) {
+        const tr = document.createElement('tr')
+        const tdTime = document.createElement('td')
+        tdTime.textContent = formatTime(entry.createdAt)
+        const tdActor = document.createElement('td')
+        tdActor.textContent = entry.actorName ? `${entry.actorName} (${entry.actor})` : entry.actor
+        const tdAction = document.createElement('td')
+        tdAction.textContent = `${formatAdminActionLabel(entry.action)} (${entry.action})`
+        const tdTarget = document.createElement('td')
+        tdTarget.textContent = entry.target ?? '—'
+        tr.append(tdTime, tdActor, tdAction, tdTarget)
+        rows.push(tr)
+      }
+      if (!rows.length) {
+        const tr = document.createElement('tr')
+        const td = document.createElement('td')
+        td.colSpan = 4
+        td.textContent = '暂无操作审计记录'
+        tr.append(td)
+        rows.push(tr)
+      }
+      tbody.replaceChildren(...rows)
+
+      const totalPages = Math.max(1, Math.ceil(data.total / pageLimit))
+      const currentPage = Math.min(totalPages - 1, Math.floor(auditOffset / pageLimit))
+      pager.hidden = totalPages <= 1
+      pageInfo.textContent = `${currentPage + 1} / ${totalPages}`
+      prevBtn.disabled = currentPage <= 0
+      nextBtn.disabled = currentPage + 1 >= totalPages
+    }
+
+    const scheduleAuditSearch = () => {
+      clearTimeout(auditTimer)
+      auditTimer = window.setTimeout(() => {
+        auditSearch = searchInput.value
+        auditOffset = 0
+        void loadAuditTab().catch(showError)
+      }, 220)
+    }
+    searchInput.addEventListener('compositionstart', () => { auditComposing = true })
+    searchInput.addEventListener('compositionend', () => {
+      auditComposing = false
+      scheduleAuditSearch()
+    })
+    searchInput.addEventListener('input', event => {
+      if ((event as InputEvent).isComposing || auditComposing) return
+      scheduleAuditSearch()
+    })
+
+    void loadAuditTab().catch(showError)
+  }
+
+  function renderMatchesTab(area: HTMLElement) {
+    let loadedMatches: MatchLogEntry[] = []
+    const pageLimit = 50
+    const headingRow = document.createElement('div')
+    headingRow.className = 'section-head'
+    const heading = document.createElement('h2')
+    heading.textContent = '历史对局记录'
+    const countBadge = document.createElement('span')
+    countBadge.id = 'admin-matches-count'
+    countBadge.className = 'admin-badge'
+    countBadge.textContent = '共 0 场'
+    headingRow.append(heading, countBadge)
+
+    const toolbar = document.createElement('div')
+    toolbar.className = 'admin-toolbar'
+    const leftGroup = document.createElement('div')
+    leftGroup.className = 'admin-toolbar-group'
+    const searchInput = document.createElement('input')
+    searchInput.id = 'admin-matches-search'
+    searchInput.type = 'search'
+    searchInput.placeholder = '搜索画室名称、房间号或获胜者…'
+    searchInput.setAttribute('aria-label', '搜索对局记录')
+    searchInput.value = matchesSearch
+    let matchesTimer = 0
+    let matchesComposing = false
+    const clearBtn = makeButton('清除筛选', () => {
+      clearTimeout(matchesTimer)
+      matchesTimer = 0
+      matchesSearch = ''
+      matchesOffset = 0
+      searchInput.value = ''
+      void loadMatchesTab().catch(showError)
+    })
+    clearBtn.className = 'quiet compact-btn'
+    clearBtn.hidden = !matchesSearch.trim()
+    leftGroup.append(searchInput, clearBtn)
+
+    const rightGroup = document.createElement('div')
+    rightGroup.className = 'admin-toolbar-group'
+    const exportCsvBtn = makeButton('导出 CSV', () => {
+      downloadCsv('moewdoodle-matches.csv', [
+        ['时间', '画室名称', '房间号', '人数', '完成轮数', '获胜者'],
+        ...loadedMatches.map(match => [
+          formatTime(match.createdAt),
+          match.title,
+          match.roomCode ?? '',
+          String(match.players),
+          String(match.completedRounds),
+          match.winner ?? '',
+        ]),
+      ])
+    })
+    const exportJsonBtn = makeButton('导出 JSON', () => {
+      downloadTextFile('moewdoodle-matches.json', serializeJsonRows(loadedMatches), 'application/json;charset=utf-8')
+    })
+    rightGroup.append(exportCsvBtn, exportJsonBtn)
+    toolbar.append(leftGroup, rightGroup)
+
+    const tableWrap = document.createElement('div')
+    tableWrap.className = 'admin-table-wrap'
+    const table = document.createElement('table')
+    table.className = 'admin-table'
+    const thead = document.createElement('thead')
+    const headRow = document.createElement('tr')
+    for (const col of ['时间', '画室名称', '房间号', '人数', '完成轮数', '获胜者']) {
+      const th = document.createElement('th')
+      th.textContent = col
+      headRow.append(th)
+    }
+    thead.append(headRow)
+    const tbody = document.createElement('tbody')
+    table.append(thead, tbody)
+    tableWrap.append(table)
+
+    const pager = document.createElement('div')
+    pager.className = 'admin-pagination'
+    pager.hidden = true
+    const prevBtn = makeButton('上一页', () => {
+      matchesOffset = Math.max(0, matchesOffset - pageLimit)
+      void loadMatchesTab().catch(showError)
+    })
+    const pageInfo = document.createElement('span')
+    pageInfo.className = 'rooms-page-info'
+    const nextBtn = makeButton('下一页', () => {
+      matchesOffset += pageLimit
+      void loadMatchesTab().catch(showError)
+    })
+    pager.append(prevBtn, pageInfo, nextBtn)
+
+    area.replaceChildren(headingRow, toolbar, tableWrap, pager)
+
+    const loadMatchesTab = async (clamped = false) => {
+      const seq = ++tabRequestSeq
+      clearBtn.hidden = !matchesSearch.trim()
+      const data = await api<{ matches: MatchLogEntry[]; total: number }>(
+        buildAdminMatchesQuery({ q: matchesSearch, limit: pageLimit, offset: matchesOffset }),
+      )
+      if (seq !== tabRequestSeq || host.getView() !== 'admin' || adminTab !== 'matches') return
+      if (!clamped && data.total > 0 && matchesOffset >= data.total) {
+        matchesOffset = clampPageOffset(matchesOffset, data.total, pageLimit)
+        await loadMatchesTab(true)
+        return
+      }
+      if (data.total === 0) matchesOffset = 0
+
+      loadedMatches = data.matches
+      countBadge.textContent = `共 ${data.total} 场`
+      exportCsvBtn.disabled = loadedMatches.length === 0
+      exportJsonBtn.disabled = loadedMatches.length === 0
+
+      const rows: HTMLTableRowElement[] = []
+      for (const match of data.matches) {
+        const tr = document.createElement('tr')
+        const tdTime = document.createElement('td')
+        tdTime.textContent = formatTime(match.createdAt)
+        const tdTitle = document.createElement('td')
+        tdTitle.textContent = match.title
+        const tdRoom = document.createElement('td')
+        tdRoom.textContent = match.roomCode ?? '—'
+        const tdPlayers = document.createElement('td')
+        tdPlayers.textContent = String(match.players)
+        const tdRounds = document.createElement('td')
+        tdRounds.textContent = String(match.completedRounds)
+        const tdWinner = document.createElement('td')
+        tdWinner.textContent = match.winner ?? '—'
+        tr.append(tdTime, tdTitle, tdRoom, tdPlayers, tdRounds, tdWinner)
+        rows.push(tr)
+      }
+      if (!rows.length) {
+        const tr = document.createElement('tr')
+        const td = document.createElement('td')
+        td.colSpan = 6
+        td.textContent = '暂无对局记录'
+        tr.append(td)
+        rows.push(tr)
+      }
+      tbody.replaceChildren(...rows)
+
+      const totalPages = Math.max(1, Math.ceil(data.total / pageLimit))
+      const currentPage = Math.min(totalPages - 1, Math.floor(matchesOffset / pageLimit))
+      pager.hidden = totalPages <= 1
+      pageInfo.textContent = `${currentPage + 1} / ${totalPages}`
+      prevBtn.disabled = currentPage <= 0
+      nextBtn.disabled = currentPage + 1 >= totalPages
+    }
+
+    const scheduleMatchesSearch = () => {
+      clearTimeout(matchesTimer)
+      matchesTimer = window.setTimeout(() => {
+        matchesSearch = searchInput.value
+        matchesOffset = 0
+        void loadMatchesTab().catch(showError)
+      }, 220)
+    }
+    searchInput.addEventListener('compositionstart', () => { matchesComposing = true })
+    searchInput.addEventListener('compositionend', () => {
+      matchesComposing = false
+      scheduleMatchesSearch()
+    })
+    searchInput.addEventListener('input', event => {
+      if ((event as InputEvent).isComposing || matchesComposing) return
+      scheduleMatchesSearch()
+    })
+
+    void loadMatchesTab().catch(showError)
   }
 
   async function renderAdmin() {
     const tab = adminTab
+    const seq = ++tabRequestSeq
+    refreshReviewsActive = null
     for (const tabButton of document.querySelectorAll<HTMLButtonElement>('[data-admin]')) {
       tabButton.setAttribute('aria-pressed', String(tabButton.dataset.admin === tab))
     }
@@ -519,7 +1300,7 @@ export function setupAdmin(host: AdminHost) {
 
     if (tab === 'data') {
       const data = await api<{ bytes: number; counts: Record<string, number> }>('admin/data')
-      if (adminTab !== tab || host.getView() !== 'admin') return
+      if (seq !== tabRequestSeq || adminTab !== tab || host.getView() !== 'admin') return
       el('data-stats').textContent = 'SQLite 占用 ' + Math.round(data.bytes / 1024) + ' KB'
       const names: Record<string, string> = {
         accounts: '账号', web_sessions: '登录会话', web_reviews: '云端复盘', custom_words: '题库词条',
@@ -539,26 +1320,47 @@ export function setupAdmin(host: AdminHost) {
     }
 
     if (tab === 'settings') {
-      const settings = await api<Record<string, boolean | number>>('admin/settings')
-      if (adminTab !== tab || host.getView() !== 'admin') return
+      const [settings, home] = await Promise.all([
+        api<Record<string, boolean | number>>('admin/settings'),
+        api<{ announcement: string }>('home'),
+      ])
+      if (seq !== tabRequestSeq || adminTab !== tab || host.getView() !== 'admin') return
       for (const [key, value] of Object.entries(settings)) {
         const field = form('service-form').elements.namedItem(key)
         if (!(field instanceof HTMLInputElement)) continue
         if (typeof value === 'boolean') field.checked = value
         else field.value = String(value)
       }
+      const notice = form('notice-form').elements.namedItem('value') as HTMLTextAreaElement
+      if (document.activeElement !== notice) notice.value = home.announcement
+      return
+    }
+
+    if (tab === 'reviews') {
+      renderReviewsTab(area)
+      return
+    }
+    if (tab === 'audit') {
+      renderAuditTab(area)
+      return
+    }
+    if (tab === 'matches') {
+      renderMatchesTab(area)
+      return
     }
 
     const [data, home, suggestionData, overview] = await Promise.all([
       api<AdminOverview>('admin'),
-      api<{ announcement: string }>('home'),
+      tab === 'rooms' ? api<{ announcement: string }>('home') : Promise.resolve(undefined),
       tab === 'words' ? api<{ suggestions: WordSuggestion[] }>('admin/suggestions') : Promise.resolve({ suggestions: [] as WordSuggestion[] }),
       tab === 'rooms' ? api<{ totalUsers: number; activeRooms: number; onlinePlayers: number; uptimeSeconds: number; totalWords: number; totalMatches: number; totalReviews: number }>('admin/overview') : Promise.resolve(undefined),
     ])
-    if (host.getView() !== 'admin' || adminTab !== tab) return
+    if (seq !== tabRequestSeq || host.getView() !== 'admin' || adminTab !== tab) return
 
-    const notice = form('notice-form').elements.namedItem('value') as HTMLTextAreaElement
-    if (document.activeElement !== notice) notice.value = home.announcement
+    if (home) {
+      const notice = form('notice-form').elements.namedItem('value') as HTMLTextAreaElement
+      if (document.activeElement !== notice) notice.value = home.announcement
+    }
 
     function section(title: string, rows: { caption: string; label?: string; action?: Record<string, unknown>; extra?: HTMLButtonElement[] }[]) {
       const heading = document.createElement('h2')
@@ -613,128 +1415,6 @@ export function setupAdmin(host: AdminHost) {
       const wrap = document.createElement('div')
       area.append(wrap)
       renderUsersTable(wrap)
-      return
-    }
-
-    if (tab === 'reviews') {
-      const selectedIds = new Set<number>()
-      const toolbar = document.createElement('div')
-      toolbar.className = 'admin-toolbar'
-      const batchFeatureBtn = makeButton('批量同意精选', () => {
-        if (!selectedIds.size) return
-        void manage({ type: 'review-batch-feature', ids: [...selectedIds], enabled: true }).catch(showError)
-      })
-      const batchUnfeatureBtn = makeButton('批量取消精选', () => {
-        if (!selectedIds.size) return
-        void manage({ type: 'review-batch-feature', ids: [...selectedIds], enabled: false }).catch(showError)
-      })
-      const batchDeleteBtn = makeButton('批量删除所选', () => {
-        if (!selectedIds.size) return
-        if (!window.confirm(`确认删除选中的 ${selectedIds.size} 条投稿/精选？`)) return
-        void manage({ type: 'review-batch-remove', ids: [...selectedIds] }).catch(showError)
-      })
-      batchFeatureBtn.disabled = true
-      batchUnfeatureBtn.disabled = true
-      batchDeleteBtn.disabled = true
-      const selectPendingBtn = makeButton('全选待审核', () => {
-        selectedIds.clear()
-        for (const cb of rowChecks) {
-          const isPending = cb.dataset.pending === '1'
-          cb.checked = isPending
-          if (isPending) selectedIds.add(Number(cb.value))
-        }
-        checkAll.checked = rowChecks.length > 0 && selectedIds.size === rowChecks.length
-        syncSel()
-      })
-      toolbar.append(document.createTextNode(`共 ${data.reviews.length} 条投稿与精选`), selectPendingBtn, batchFeatureBtn, batchUnfeatureBtn, batchDeleteBtn)
-
-      const tableWrap = document.createElement('div')
-      tableWrap.className = 'admin-table-wrap'
-      const table = document.createElement('table')
-      table.className = 'admin-table'
-      const thead = document.createElement('thead')
-      const headRow = document.createElement('tr')
-      const checkAll = document.createElement('input')
-      checkAll.type = 'checkbox'
-      const rowChecks: HTMLInputElement[] = []
-      const syncSel = () => {
-        const count = selectedIds.size
-        batchFeatureBtn.disabled = !count
-        batchUnfeatureBtn.disabled = !count
-        batchDeleteBtn.disabled = !count
-        batchFeatureBtn.textContent = count ? `批量同意精选 (${count})` : '批量同意精选'
-        batchUnfeatureBtn.textContent = count ? `批量取消精选 (${count})` : '批量取消精选'
-        batchDeleteBtn.textContent = count ? `批量删除 (${count})` : '批量删除所选'
-      }
-      checkAll.addEventListener('change', () => {
-        selectedIds.clear()
-        for (const cb of rowChecks) {
-          cb.checked = checkAll.checked
-          if (cb.checked) selectedIds.add(Number(cb.value))
-        }
-        syncSel()
-      })
-      const thCheck = document.createElement('th')
-      thCheck.append(checkAll)
-      headRow.append(thCheck)
-      for (const col of ['标题', '答案', '模式', '画家', '时间', '操作']) {
-        const th = document.createElement('th')
-        th.textContent = col
-        headRow.append(th)
-      }
-      thead.append(headRow)
-
-      const tbody = document.createElement('tbody')
-      for (const review of data.reviews) {
-        const tr = document.createElement('tr')
-        const tdCheck = document.createElement('td')
-        const cb = document.createElement('input')
-        cb.type = 'checkbox'
-        cb.value = String(review.id)
-        cb.dataset.pending = review.featured ? '0' : '1'
-        cb.addEventListener('change', () => {
-          if (cb.checked) selectedIds.add(review.id)
-          else selectedIds.delete(review.id)
-          checkAll.checked = rowChecks.length > 0 && selectedIds.size === rowChecks.length
-          syncSel()
-        })
-        rowChecks.push(cb)
-        tdCheck.append(cb)
-
-        const tdTitle = document.createElement('td')
-        const submitted = 'submitted' in review && Number(review.submitted) === 1
-        const reason = 'submissionReason' in review ? String(review.submissionReason ?? '') : ''
-        tdTitle.textContent = review.title + (review.featured ? ' ★' : '') + (submitted ? ' [投稿]' : '')
-        if (reason) tdTitle.title = '投稿原因：' + reason
-        const tdAns = document.createElement('td')
-        tdAns.textContent = (review.answer ?? '共画') + (reason ? `（原因：${reason}）` : '')
-        const tdMode = document.createElement('td')
-        tdMode.textContent = review.mode === 'solo' ? '单人' : '多人'
-        const tdAuthor = document.createElement('td')
-        tdAuthor.textContent = review.author ?? '—'
-        const tdTime = document.createElement('td')
-        tdTime.textContent = formatTime(review.createdAt)
-        const tdAct = document.createElement('td')
-        const actWrap = document.createElement('div')
-        actWrap.className = 'admin-table-actions'
-        actWrap.append(
-          makeButton('预览', () => { void host.openReplay(review.id).catch(showError) }),
-          makeButton(review.featured ? '取消精选' : '设为精选', () => {
-            void manage({ type: 'feature', id: review.id, enabled: !review.featured }).catch(showError)
-          }),
-          makeButton('删除', () => {
-            if (window.confirm('删除这条云端复盘？')) void manage({ type: 'review-remove', id: review.id }).catch(showError)
-          }),
-        )
-        tdAct.append(actWrap)
-        tr.append(tdCheck, tdTitle, tdAns, tdMode, tdAuthor, tdTime, tdAct)
-        tbody.append(tr)
-      }
-      table.append(thead, tbody)
-      tableWrap.append(table)
-      const heading = document.createElement('h2')
-      heading.textContent = '历史与精选（批量表格管理）'
-      area.append(heading, toolbar, tableWrap)
       return
     }
 
@@ -796,7 +1476,16 @@ export function setupAdmin(host: AdminHost) {
   })
   submit('notice-form', fields => manage({ type: 'announcement', value: fields.get('value') }))
   submit('broadcast-form', async fields => { await manage({ type: 'broadcast', value: fields.get('value') }); form('broadcast-form').reset() })
-  input('word-filter').addEventListener('input', renderManagedWords)
+  let wordFilterComposing = false
+  input('word-filter').addEventListener('compositionstart', () => { wordFilterComposing = true })
+  input('word-filter').addEventListener('compositionend', () => {
+    wordFilterComposing = false
+    renderManagedWords()
+  })
+  input('word-filter').addEventListener('input', event => {
+    if ((event as InputEvent).isComposing || wordFilterComposing) return
+    renderManagedWords()
+  })
   bind('cancel-word-edit', resetWordEditor)
   submit('word-form', async fields => {
     const aliases = String(fields.get('aliases') ?? '').split(/[,，]/).map(alias => alias.trim()).filter(Boolean)

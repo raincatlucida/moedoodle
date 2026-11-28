@@ -1,6 +1,6 @@
-import type { Mark, Review } from '../shared/protocol.js'
-import { api, bind, button, el, input, makeButton, select, showError } from './api.js'
-import { drawStroke } from './brushes.js'
+import type { Mark, Review, ReviewDetail, User } from '../shared/protocol.js'
+import { api, bind, button, el, feedback, input, makeButton, select, showError } from './api.js'
+import { downloadMarksPng, renderMarksToCanvas } from './board-render.js'
 import type { DrawingCanvas } from './canvas.js'
 import type { LocalReview } from './local-boards.js'
 import { exportReviewPdf } from './pdf-export.js'
@@ -11,7 +11,27 @@ export interface ExerciseRecord {
   painter?: string
 }
 
-interface ReplayHost {
+export interface ReplayReview extends LocalReview {
+  reviewId?: number
+  author?: string | null
+  authorId?: string | null
+  likes?: number
+  views?: number
+  tags?: string[]
+  liked?: boolean
+  featured?: number
+  submitted?: number
+  background?: string
+  submittable?: boolean
+}
+
+export type ReplayReturnTarget = 'reviews' | 'admin' | 'lobby' | 'gallery' | 'profile' | 'leaderboard'
+
+const allowedReturnTargets = new Set<ReplayReturnTarget>([
+  'reviews', 'admin', 'lobby', 'gallery', 'profile', 'leaderboard',
+])
+
+export interface ReplayHost {
   painter: DrawingCanvas
   getView: () => string
   getStudioMode: () => 'online' | 'practice' | 'solo' | 'replay'
@@ -21,6 +41,10 @@ interface ReplayHost {
   showProgress: (seconds: number, total?: number) => void
   restoreOnlineState: () => void
   openSubmitDialog: (payload: { answer: string | null; marks: Mark[]; title?: string }) => void
+  getUser?: () => User | null
+  onRemix?: (record: { title: string; marks: Mark[]; background?: string }) => void
+  onAuthorClick?: (authorId: string, authorName: string) => void
+  onLikeToggle?: (reviewId: number, liked: boolean, likes: number) => void
 }
 
 export function createReplayController(host: ReplayHost) {
@@ -31,15 +55,17 @@ export function createReplayController(host: ReplayHost) {
   let replayPointIndex = 0
   let replayPlaying = false
   let replayNextAt = 0
-  let returnTarget: 'reviews' | 'admin' | 'lobby' | 'gallery' = 'reviews'
+  let returnTarget: ReplayReturnTarget = 'reviews'
   let matchReplayBoard: Mark[] | undefined
-  let currentReview: LocalReview | undefined
+  let currentReview: ReplayReview | undefined
+  let canSubmit = false
 
   let reviewCursor: number | undefined
   let reviewRequest = 0
   let reviewLoaded = 0
   let localReviewCount = 0
   let reviewLoading = false
+  let likePending = false
 
   function setPlaying(playing: boolean) {
     replayPlaying = playing
@@ -57,6 +83,59 @@ export function createReplayController(host: ReplayHost) {
     replayPointIndex = 0
     input('replay-progress').value = '0'
     setPlaying(true)
+  }
+
+  function syncReplayMeta(review: ReplayReview) {
+    canSubmit = Boolean(review.submittable ?? (!review.featured && !review.submitted && review.reviewId === undefined))
+    const submitBtn = document.getElementById('replay-submit') as HTMLButtonElement | null
+    if (submitBtn) {
+      submitBtn.hidden = !canSubmit
+      submitBtn.disabled = !canSubmit
+    }
+
+    const remixBtn = document.getElementById('replay-remix') as HTMLButtonElement | null
+    if (remixBtn) remixBtn.hidden = !host.onRemix
+
+    const likeBtn = document.getElementById('replay-like') as HTMLButtonElement | null
+    if (likeBtn) {
+      if (typeof review.reviewId !== 'number') {
+        likeBtn.hidden = true
+      } else {
+        const liked = Boolean(review.liked)
+        const likes = review.likes ?? 0
+        likeBtn.hidden = false
+        likeBtn.textContent = `${liked ? '♥' : '♡'} ${likes}`
+        likeBtn.classList.toggle('is-liked', liked)
+        likeBtn.setAttribute('aria-pressed', String(liked))
+      }
+    }
+
+    const authorBtn = document.getElementById('replay-author') as HTMLButtonElement | null
+    if (authorBtn) {
+      if (!review.author) {
+        authorBtn.hidden = true
+      } else {
+        authorBtn.hidden = false
+        authorBtn.textContent = review.author
+        authorBtn.disabled = !review.authorId
+      }
+    }
+
+    const tagsEl = document.getElementById('replay-tags')
+    if (tagsEl) {
+      if (!review.tags?.length) {
+        tagsEl.hidden = true
+        tagsEl.replaceChildren()
+      } else {
+        tagsEl.hidden = false
+        tagsEl.replaceChildren(...review.tags.map(tag => {
+          const chip = document.createElement('span')
+          chip.className = 'tag-chip'
+          chip.textContent = '#' + tag
+          return chip
+        }))
+      }
+    }
   }
 
   function showRecord(index: number) {
@@ -85,14 +164,8 @@ export function createReplayController(host: ReplayHost) {
       const thumb = document.createElement('canvas')
       thumb.width = 240
       thumb.height = 180
-      const tctx = thumb.getContext('2d')
-      if (tctx) {
-        tctx.fillStyle = '#ffffff'
-        tctx.fillRect(0, 0, 240, 180)
-        for (const m of record.marks) {
-          if (m.points.length && m.pen.brush !== 'fill') drawStroke(tctx, m, 800)
-        }
-      }
+      const tctx = thumb.getContext('2d', { willReadFrequently: true })
+      if (tctx) renderMarksToCanvas(tctx, record.marks)
       const label = document.createElement('strong')
       label.textContent = `第 ${index + 1} 题 · ${record.answer ?? '共画'}`
       card.append(thumb, label)
@@ -129,7 +202,7 @@ export function createReplayController(host: ReplayHost) {
     replayFrame = requestAnimationFrame(step)
   }
 
-  function play(review: LocalReview) {
+  function play(review: ReplayReview) {
     currentReview = review
     if (host.getView() === 'studio' && host.getStudioMode() === 'online') {
       matchReplayBoard = host.painter.snapshot()
@@ -143,8 +216,8 @@ export function createReplayController(host: ReplayHost) {
       button('leave').textContent = '返回画室'
       host.showProgress(0)
     } else {
-      const current = host.getView()
-      returnTarget = current === 'admin' || current === 'lobby' || current === 'gallery' ? current : 'reviews'
+      const current = host.getView() as ReplayReturnTarget
+      returnTarget = allowedReturnTargets.has(current) ? current : 'reviews'
       host.setupStudio('replay', review.title)
       host.setInvite()
     }
@@ -157,15 +230,45 @@ export function createReplayController(host: ReplayHost) {
     el('replay-round-field').hidden = replayRecords.length < 2
     select('replay-round').replaceChildren(...replayRecords.map((record, index) =>
       new Option('第 ' + (index + 1) + ' 题' + (record.answer ? ' · ' + record.answer : ''), String(index))))
+    syncReplayMeta(review)
     renderReplayGrid()
     showRecord(0)
   }
 
-  async function openCloud(id: number) {
-    const origin = host.getView()
-    const { review } = await api<{ review: Review & { marks: Mark[] } }>('reviews/' + id + '?view=1')
-    if (!['reviews', 'admin', 'lobby', 'gallery'].includes(origin) || origin !== host.getView()) return
-    play({ title: review.title, answer: review.answer, marks: review.marks, createdAt: review.createdAt })
+  async function openCloud(
+    id: number,
+    originOrOptions?: ReplayReturnTarget | { origin?: ReplayReturnTarget; submittable?: boolean },
+  ) {
+    const explicitOrigin = typeof originOrOptions === 'string' ? originOrOptions : originOrOptions?.origin
+    const options = typeof originOrOptions === 'object' ? originOrOptions : undefined
+    const origin = explicitOrigin ?? (host.getView() as ReplayReturnTarget)
+    const { review } = await api<{ review: ReviewDetail }>('reviews/' + id + '?view=1')
+    if (!allowedReturnTargets.has(origin) || (!explicitOrigin && origin !== host.getView())) return
+    const viewer = host.getUser?.() ?? null
+    const nonSubmittableView = origin === 'gallery' || origin === 'lobby' || origin === 'admin' || origin === 'leaderboard'
+    const isOwner = Boolean(
+      viewer && (review.authorId ? review.authorId === viewer.id : review.author === viewer.name),
+    )
+    const defaultSubmittable =
+      !nonSubmittableView && !review.featured && !review.submitted && (host.getUser ? isOwner : false)
+    const submittable = options?.submittable ?? defaultSubmittable
+    play({
+      reviewId: review.id,
+      title: review.title,
+      answer: review.answer,
+      marks: review.marks,
+      createdAt: review.createdAt,
+      author: review.author,
+      authorId: review.authorId,
+      likes: review.likes,
+      views: review.views,
+      tags: review.tags,
+      liked: review.liked,
+      featured: review.featured,
+      submitted: review.submitted,
+      submittable,
+    })
+    if (explicitOrigin) returnTarget = explicitOrigin
   }
 
   function finishMatchReplay(restoreState: boolean) {
@@ -257,6 +360,7 @@ export function createReplayController(host: ReplayHost) {
   })
   bind('replay-reset', reset)
   bind('replay-submit', () => {
+    if (!canSubmit) return
     const idx = Number(select('replay-round').value) || 0
     const record = replayRecords[idx]
     if (!record || !record.marks.length) return
@@ -269,12 +373,108 @@ export function createReplayController(host: ReplayHost) {
   bind('replay-pdf', () => {
     if (currentReview) exportReviewPdf(currentReview)
   })
+  document.getElementById('replay-png')?.addEventListener('click', () => {
+    const idx = Number(select('replay-round').value) || 0
+    const record = replayRecords[idx]
+    if (!record) return
+    const bgSelect = document.getElementById('export-background') as HTMLSelectElement | null
+    const bg = bgSelect?.value === 'dark' ? 'dark' : (currentReview?.background ?? 'white')
+    const base = currentReview?.title || record.answer || 'moewdoodle'
+    const name = replayRecords.length > 1 ? `${base}-第${idx + 1}题` : base
+    downloadMarksPng(record.marks, name, bg)
+  })
+  document.getElementById('replay-remix')?.addEventListener('click', () => {
+    const idx = Number(select('replay-round').value) || 0
+    const record = replayRecords[idx]
+    if (!record || !host.onRemix) return
+    setPlaying(false)
+    matchReplayBoard = undefined
+    const title = record.answer
+      ? `${currentReview?.title ?? ''} · ${record.answer}`.replace(/^ · /, '')
+      : (currentReview?.title ?? '临摹作品')
+    host.onRemix({
+      title,
+      marks: structuredClone(record.marks),
+      ...(currentReview?.background ? { background: currentReview.background } : {}),
+    })
+  })
+  const likeEl = document.getElementById('replay-like') as HTMLButtonElement | null
+  likeEl?.addEventListener('click', () => {
+    const reviewId = currentReview?.reviewId
+    if (typeof reviewId !== 'number' || likePending) return
+    likePending = true
+    likeEl.disabled = true
+    void (async () => {
+      const response = await fetch(`/api/reviews/${reviewId}/like`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      })
+      const contentType = response.headers.get('content-type') ?? ''
+      const payload = contentType.includes('application/json')
+        ? await response.json() as { likes?: number; liked?: boolean; error?: string }
+        : null
+      if (response.status === 401) {
+        feedback(payload?.error || '请先登录后再点赞')
+        return
+      }
+      if (!response.ok || typeof payload?.likes !== 'number' || typeof payload?.liked !== 'boolean') {
+        throw new Error(typeof payload?.error === 'string' ? payload.error : '点赞失败，请重试')
+      }
+      if (currentReview?.reviewId === reviewId) {
+        currentReview.liked = payload.liked
+        currentReview.likes = payload.likes
+        likeEl.textContent = `${payload.liked ? '♥' : '♡'} ${payload.likes}`
+        likeEl.classList.toggle('is-liked', payload.liked)
+        likeEl.setAttribute('aria-pressed', String(payload.liked))
+      }
+      host.onLikeToggle?.(reviewId, payload.liked, payload.likes)
+    })().catch(showError).finally(() => {
+      likePending = false
+      likeEl.disabled = false
+    })
+  })
+  document.getElementById('replay-author')?.addEventListener('click', () => {
+    if (!currentReview?.authorId || !host.onAuthorClick) return
+    host.onAuthorClick(currentReview.authorId, currentReview.author ?? '画师')
+  })
   input('replay-progress').addEventListener('input', () => {
     setPlaying(false)
     replayMarkIndex = Number(input('replay-progress').value)
     replayPointIndex = 0
     host.painter.accept({ type: 'board', marks: replayMarks.slice(0, replayMarkIndex) })
   })
+
+  function stepBy(delta: -1 | 1) {
+    setPlaying(false)
+    replayMarkIndex = Math.max(0, Math.min(replayMarks.length, replayMarkIndex + delta))
+    replayPointIndex = 0
+    input('replay-progress').value = String(replayMarkIndex)
+    host.painter.accept({ type: 'board', marks: replayMarks.slice(0, replayMarkIndex) })
+  }
+
+  document.addEventListener?.('keydown', event => {
+    if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return
+    if (host.getView() !== 'studio' || host.getStudioMode() !== 'replay') return
+    const active = (document.activeElement ?? event.target) as HTMLElement | null
+    const tag = active?.tagName
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || active?.isContentEditable) return
+    if (event.code === 'Space' || event.key === ' ') {
+      event.preventDefault()
+      event.stopPropagation()
+      if (replayMarkIndex >= replayMarks.length && !replayPlaying) reset()
+      else setPlaying(!replayPlaying)
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      event.stopPropagation()
+      stepBy(-1)
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      event.stopPropagation()
+      stepBy(1)
+    }
+  }, true)
   bind('review-more', () => loadReviews(false))
   new IntersectionObserver(entries => {
     if (host.getView() === 'reviews' && !button('review-more').hidden && entries.some(entry => entry.isIntersecting)) {
@@ -289,6 +489,7 @@ export function createReplayController(host: ReplayHost) {
     loadReviews,
     stop() {
       matchReplayBoard = undefined
+      canSubmit = false
       setPlaying(false)
     },
     isInMatchReplay: () => Boolean(matchReplayBoard),
@@ -297,3 +498,5 @@ export function createReplayController(host: ReplayHost) {
     getReturnTarget: () => returnTarget,
   }
 }
+
+export type ReplayController = ReturnType<typeof createReplayController>

@@ -53,6 +53,22 @@ export function validatePrivateWords(config: z.infer<typeof roomConfig>) {
 }
 
 const identifier = z.uuid()
+export const voiceCandidateSchema = z.union([
+  z.null(),
+  z.string().max(2048),
+  z.object({
+    candidate: z.string().max(2048).optional(),
+    sdpMid: z.string().max(64).nullable().optional(),
+    sdpMLineIndex: z.number().int().min(0).max(64).nullable().optional(),
+    usernameFragment: z.string().max(256).nullable().optional(),
+  }),
+])
+export const voiceSignalSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('offer'), sdp: z.string().min(1).max(32_768) }),
+  z.object({ type: z.literal('answer'), sdp: z.string().min(1).max(32_768) }),
+  z.object({ type: z.literal('candidate'), candidate: voiceCandidateSchema }),
+])
+export const voteKindSchema = z.enum(['skip', 'restart', 'kick', 'mute', 'unmute', 'reroll', 'end'])
 export const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('join'), room: z.string().regex(/^[A-Z2-9]{6}$/), password: z.string().max(64).default('') }),
   z.object({ type: z.literal('begin'), id: identifier, pen: penSchema, point: pointSchema }),
@@ -62,16 +78,72 @@ export const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.enum(['undo', 'redo', 'clear', 'start', 'hint', 'flower', 'leave', 'save', 'toggle-host-draw']) }),
   z.object({ type: z.literal('choose'), index: z.number().int().min(0).max(2) }),
   z.object({ type: z.literal('chat'), text: z.string().trim().min(1).max(240) }),
-  z.object({ type: z.literal('vote'), action: z.enum(['skip', 'restart', 'kick']), target: z.string().max(36).optional() }),
-])
+  z.object({
+    type: z.literal('vote'),
+    action: voteKindSchema.optional(),
+    kind: voteKindSchema.optional(),
+    target: z.string().max(36).optional(),
+    targetId: z.string().max(36).optional(),
+  }),
+  z.object({ type: z.literal('host-mute'), target: identifier, muted: z.boolean() }),
+  z.object({ type: z.literal('voice-join') }),
+  z.object({ type: z.literal('voice-leave') }),
+  z.object({ type: z.literal('voice-mute'), muted: z.boolean() }),
+  z.object({ type: z.literal('voice-speaking'), speaking: z.boolean() }),
+  z.object({ type: z.literal('voice-signal'), to: identifier, signal: voiceSignalSchema }),
+]).refine(cmd => cmd.type !== 'vote' || Boolean(cmd.action ?? cmd.kind), '请指定投票类型')
+export const wsMessageSchema = commandSchema
 
 export const galleryTagSchema = z.enum(['动漫', '水果', '素描', '游戏', '风景', '萌宠', '日常', '其他'])
 export const profileUpdateSchema = z.object({
-  name: z.string().trim().min(1).max(20).optional(),
+  name: z.string().trim().min(1).max(24).optional(),
   bio: z.string().trim().max(200).optional(),
   avatarEmoji: z.string().trim().min(1).max(8).optional(),
   avatarColor: z.string().regex(/^#[0-9a-f]{6}$/i).optional(),
-  favoriteBrush: z.string().trim().min(1).max(20).optional(),
-  website: z.string().trim().max(200).optional(),
+  favoriteBrush: z.union([penSchema.shape.brush, z.literal('')]).optional(),
+  website: z.string().trim().max(200).refine(value => {
+    if (!value) return true
+    try {
+      const parsed = new URL(value)
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+    } catch {
+      return false
+    }
+  }, '个人主页需为 http:// 或 https:// 链接').optional(),
   showOnline: z.boolean().optional(),
 })
+
+export const reviewSubmitSchema = z.object({
+  title: z.string().trim().min(1).max(40),
+  reason: z.string().trim().min(1).max(200),
+  answer: z.string().trim().min(1).max(30).nullable().default(null),
+  marks: completedMarks.refine(items => new Set(items.map(item => item.id)).size === items.length),
+  tags: z.array(galleryTagSchema).max(5).default([]),
+  mode: z.enum(['solo', 'multiplayer', 'guess', 'together', 'host']).default('solo'),
+})
+
+const adminNumericId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
+const adminCategory = z.string().trim().min(1).max(20).refine(value => value !== '全部')
+export const adminActionSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('announcement'), value: z.string().trim().max(2000) }),
+  z.object({ type: z.literal('broadcast'), value: z.string().trim().min(1).max(240) }),
+  z.object({ type: z.literal('account-role'), id: z.uuid(), role: z.enum(['member', 'admin']) }),
+  z.object({ type: z.literal('account-remove'), id: z.uuid() }),
+  z.object({ type: z.literal('email-verify'), id: z.uuid(), enabled: z.boolean() }),
+  z.object({ type: z.literal('ban'), id: z.uuid(), enabled: z.boolean() }),
+  z.object({ type: z.literal('user-batch-ban'), ids: z.array(z.uuid()).min(1).max(200), enabled: z.boolean() }),
+  z.object({ type: z.literal('review-remove'), id: adminNumericId }),
+  z.object({ type: z.literal('feature'), id: adminNumericId, enabled: z.boolean() }),
+  wordEntry.extend({ type: z.literal('word-add'), category: adminCategory }),
+  wordEntry.extend({ type: z.literal('word-update'), id: adminNumericId, category: adminCategory }),
+  z.object({ type: z.literal('word-remove'), id: adminNumericId }),
+  z.object({ type: z.literal('word-batch-remove'), ids: z.array(adminNumericId).min(1).max(500) }),
+  z.object({ type: z.literal('word-batch-add'), entries: z.array(wordEntry.extend({ category: adminCategory })).min(1).max(500) }),
+  z.object({ type: z.literal('review-batch-remove'), ids: z.array(adminNumericId).min(1).max(500) }),
+  z.object({ type: z.literal('review-batch-feature'), ids: z.array(adminNumericId).min(1).max(500), enabled: z.boolean() }),
+  z.object({ type: z.literal('review-reject'), id: adminNumericId.optional(), ids: z.array(adminNumericId).min(1).max(500).optional() }),
+  z.object({ type: z.literal('room-close'), id: z.string().regex(/^[A-Z2-9]{6}$/) }),
+]).refine(
+  action => action.type !== 'review-reject' || action.id !== undefined || Boolean(action.ids?.length),
+  '请提供要驳回的作品编号',
+)

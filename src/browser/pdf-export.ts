@@ -1,6 +1,5 @@
 import type { Mark } from '../shared/protocol.js'
-import { drawStroke } from './brushes.js'
-import { toleranceFloodFill } from './canvas-math.js'
+import { BOARD_W, renderMarksToCanvas } from './board-render.js'
 import type { LocalReview } from './local-boards.js'
 
 const artWidth = 1200
@@ -13,23 +12,7 @@ function renderMarksCanvas(marks: Mark[]): HTMLCanvasElement {
   canvas.width = artWidth
   canvas.height = artHeight
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!
-  ctx.fillStyle = '#ffffff'
-  ctx.fillRect(0, 0, artWidth, artHeight)
-
-  for (const mark of marks) {
-    if (!mark.points.length) continue
-    if (mark.pen.brush === 'fill') {
-      if (!mark.complete) continue
-      const x = Math.min(artWidth - 1, Math.floor(mark.points[0][0] * artWidth))
-      const y = Math.min(artHeight - 1, Math.floor(mark.points[0][1] * artHeight))
-      const image = ctx.getImageData(0, 0, artWidth, artHeight)
-      if (toleranceFloodFill(image.data, artWidth, artHeight, x, y, mark.pen.color, mark.pen.opacity ?? 1)) {
-        ctx.putImageData(image, 0, 0)
-      }
-      continue
-    }
-    drawStroke(ctx, mark, 800)
-  }
+  renderMarksToCanvas(ctx, marks, BOARD_W, '#ffffff')
   return canvas
 }
 

@@ -389,3 +389,710 @@ export function drawStroke(ctx: CanvasRenderingContext2D, mark: Mark, logicalWid
   }
   ctx.restore()
 }
+
+function createBuffer(width: number, height: number): CanvasRenderingContext2D {
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const ctx = canvas.getContext('2d', { willReadFrequently: false })
+  if (!ctx) throw new Error('浏览器无法初始化笔刷缓冲')
+  return ctx
+}
+
+function sampleRadius(
+  sample: Sample,
+  base: number,
+  scale: number,
+  taperLength: number,
+  respondsToPressure: boolean,
+  brush: Pen['brush'],
+) {
+  const pressure = respondsToPressure ? 0.13 + 0.87 * sample.pressure ** 0.82 : 1
+  const taper = taperLength > 0 && respondsToPressure && brush !== 'eraser'
+    ? 0.68 + 0.32 * Math.min(1, sample.distance / taperLength)
+    : 1
+  return Math.max(0.30 * scale, base * pressure * taper / 2)
+}
+
+function drawCalligraphySegment(
+  ctx: CanvasRenderingContext2D,
+  samples: Sample[],
+  radii: number[],
+  from: number,
+  to: number,
+  scale: number,
+) {
+  const nibAngle = -Math.PI / 4
+  const cosN = Math.cos(nibAngle)
+  const sinN = Math.sin(nibAngle)
+  const stepSize = Math.max(1.2 * scale, 2 * scale)
+  for (let i = from; i <= to; i++) {
+    const s = samples[i]
+    const prev = samples[Math.max(0, i - 1)]
+    const next = samples[Math.min(samples.length - 1, i + 1)]
+    const dx = next.x - prev.x
+    const dy = next.y - prev.y
+    const len = Math.hypot(dx, dy)
+    const dirFactor = len > 0.01 ? Math.abs((dx / len) * cosN + (dy / len) * sinN) : 0.65
+    const rMajor = radii[i] * (0.55 + 0.75 * (1 - dirFactor * 0.65))
+    const rMinor = Math.max(0.45 * scale, rMajor * 0.32)
+    const segLen = i > 0 ? Math.hypot(s.x - prev.x, s.y - prev.y) : 0
+    const steps = segLen > stepSize ? Math.min(24, Math.ceil(segLen / stepSize)) : 1
+    for (let step = 1; step <= steps; step++) {
+      const t = steps === 1 ? 1 : step / steps
+      const px = prev.x + (s.x - prev.x) * t
+      const py = prev.y + (s.y - prev.y) * t
+      ctx.beginPath()
+      ctx.ellipse(px, py, rMajor, rMinor, nibAngle, 0, Math.PI * 2)
+      ctx.fill()
+    }
+  }
+}
+
+/**
+ * Incremental live-stroke renderer for active gestures.
+ * Processes newly added raw points in O(1) per frame, caches finalized
+ * Bezier segments/particles into GPU-backed offscreen buffers at full alpha,
+ * and composites onto the target display context with zero double-alpha seams.
+ */
+export class LiveStrokeBuffer {
+  private markId: string | undefined
+  private width = 0
+  private height = 0
+  private dense = false
+  private rawCount = 0
+  private samples: Sample[] = []
+  private radii: number[] = []
+  private tailStartSampleIdx = 0
+  private tailPrevPressure = 1
+  private taperSplitInserted = false
+  private committedSampleEnd = 0
+  private committedStep = 0
+  private stepSegment = 0
+  private committedGrain = 0
+  private grainSegment = 0
+  private committedCrayon = 0
+  private committedCalligraphy = 0
+  private pixelCursor = 0
+  private readonly pixelKeys = new Set<string>()
+  private committed: CanvasRenderingContext2D | undefined
+  private frame: CanvasRenderingContext2D | undefined
+  private auxCommitted: CanvasRenderingContext2D | undefined
+  private auxFrame: CanvasRenderingContext2D | undefined
+  private specksCommitted: CanvasRenderingContext2D | undefined
+  private specksFrame: CanvasRenderingContext2D | undefined
+
+  reset() {
+    this.markId = undefined
+    this.dense = false
+    this.rawCount = 0
+    this.samples.length = 0
+    this.radii.length = 0
+    this.tailStartSampleIdx = 0
+    this.tailPrevPressure = 1
+    this.taperSplitInserted = false
+    this.committedSampleEnd = 0
+    this.committedStep = 0
+    this.stepSegment = 0
+    this.committedGrain = 0
+    this.grainSegment = 0
+    this.committedCrayon = 0
+    this.committedCalligraphy = 0
+    this.pixelCursor = 0
+    this.pixelKeys.clear()
+    if (this.committed) {
+      this.committed.globalAlpha = 1
+      this.committed.clearRect(0, 0, this.width, this.height)
+    }
+    if (this.frame) {
+      this.frame.globalAlpha = 1
+      this.frame.clearRect(0, 0, this.width, this.height)
+    }
+    if (this.auxCommitted) {
+      this.auxCommitted.globalAlpha = 1
+      this.auxCommitted.clearRect(0, 0, this.width, this.height)
+    }
+    if (this.auxFrame) {
+      this.auxFrame.globalAlpha = 1
+      this.auxFrame.clearRect(0, 0, this.width, this.height)
+    }
+    if (this.specksCommitted) {
+      this.specksCommitted.globalAlpha = 1
+      this.specksCommitted.clearRect(0, 0, this.width, this.height)
+    }
+    if (this.specksFrame) {
+      this.specksFrame.globalAlpha = 1
+      this.specksFrame.clearRect(0, 0, this.width, this.height)
+    }
+  }
+
+  private ensureBuffers(width: number, height: number, brush: Pen['brush']) {
+    if (this.width !== width || this.height !== height) {
+      this.width = width
+      this.height = height
+      this.committed = undefined
+      this.frame = undefined
+      this.auxCommitted = undefined
+      this.auxFrame = undefined
+      this.specksCommitted = undefined
+      this.specksFrame = undefined
+    }
+    this.committed ??= createBuffer(width, height)
+    this.frame ??= createBuffer(width, height)
+    if (brush === 'watercolor' || brush === 'pencil' || brush === 'glow') {
+      this.auxCommitted ??= createBuffer(width, height)
+      this.auxFrame ??= createBuffer(width, height)
+    }
+    if (brush === 'pencil') {
+      this.specksCommitted ??= createBuffer(width, height)
+      this.specksFrame ??= createBuffer(width, height)
+    }
+  }
+
+  private appendSample(point: Sample) {
+    const previous = this.samples.at(-1)!
+    const length = Math.hypot(point.x - previous.x, point.y - previous.y)
+    if (length < 0.05) {
+      previous.pressure = point.pressure
+      return
+    }
+    point.distance = previous.distance + length
+    this.samples.push(point)
+  }
+
+  private syncSamples(mark: Mark, width: number, height: number) {
+    const dense = mark.points.length > 1800
+    if (this.markId !== mark.id || this.dense !== dense || mark.points.length < this.rawCount) {
+      this.reset()
+      this.markId = mark.id
+      this.dense = dense
+    }
+
+    if (dense) {
+      this.samples = strokeSamples(mark, width, height, true)
+      this.rawCount = mark.points.length
+      this.tailStartSampleIdx = Math.max(1, this.samples.length - 1)
+      this.taperSplitInserted = false
+      this.radii.length = 0
+      return
+    }
+
+    const totalPoints = mark.points.length
+    if (totalPoints === this.rawCount) return
+
+    const respondsToPressure = mark.pen.pressure !== false
+    const toSample = (index: number): Sample => {
+      const [x, y, pressure] = mark.points[index]
+      return { x: x * width, y: y * height, pressure: respondsToPressure ? pressure : 1, distance: 0 }
+    }
+
+    const smoothing = mark.pen.smoothing ?? 1
+    if (this.rawCount === 0) {
+      this.samples = [toSample(0)]
+      this.rawCount = 1
+      this.tailStartSampleIdx = 1
+      this.tailPrevPressure = this.samples[0].pressure
+    }
+
+    if (totalPoints < 2) return
+
+    if (!smoothing) {
+      for (let index = this.rawCount; index < totalPoints; index++) {
+        this.appendSample(toSample(index))
+      }
+      this.rawCount = totalPoints
+      this.tailStartSampleIdx = this.samples.length
+      return
+    }
+
+    // Remove previous temporary tip sample before finalizing newly completed Bezier curve(s)
+    if (this.rawCount >= 2) {
+      this.samples.length = this.tailStartSampleIdx
+      this.samples.at(-1)!.pressure = this.tailPrevPressure
+    }
+
+    const startRaw = Math.max(1, this.rawCount - 1)
+    for (let index = startRaw; index < totalPoints - 1; index++) {
+      const previous = toSample(index - 1)
+      const control = toSample(index)
+      const next = toSample(index + 1)
+      const start = index === 1 ? previous : interpolate(previous, control, 0.5)
+      const end = interpolate(control, next, 0.5)
+      const curvature = Math.hypot((start.x + end.x) / 2 - control.x, (start.y + end.y) / 2 - control.y)
+      const steps = curvature < 0.2 ? 2 : Math.min(16, Math.max(4, Math.ceil(Math.sqrt(curvature * 2.5))))
+      for (let step = 1; step <= steps; step++) {
+        const t = step / steps
+        const smooth = interpolate(interpolate(start, control, t), interpolate(control, end, t), t)
+        if (smoothing === 1) this.appendSample(smooth)
+        else {
+          const sharp = t <= 0.5 ? interpolate(start, control, t * 2) : interpolate(control, end, (t - 0.5) * 2)
+          this.appendSample(interpolate(sharp, smooth, smoothing))
+        }
+      }
+    }
+
+    this.tailStartSampleIdx = this.samples.length
+    this.tailPrevPressure = this.samples.at(-1)!.pressure
+    this.appendSample(toSample(totalPoints - 1))
+    this.rawCount = totalPoints
+  }
+
+  render(target: CanvasRenderingContext2D, mark: Mark, logicalWidth = 800) {
+    if (!mark.points.length || mark.pen.brush === 'fill') return
+    const { width, height } = target.canvas
+    const { brush, color } = mark.pen
+    const scale = width / logicalWidth
+    const prevTailStartSampleIdx = this.tailStartSampleIdx
+    this.ensureBuffers(width, height, brush)
+    this.syncSamples(mark, width, height)
+    if (!this.samples.length) return
+
+    const total = this.samples.at(-1)!.distance
+    const widthScale = brushWidths[brush]
+    const base = mark.pen.width * scale * widthScale
+    const opacity = mark.pen.opacity ?? (brush === 'pencil' ? 0.65 : 1)
+    const respondsToPressure = mark.pen.pressure !== false
+    const maxTaper = respondsToPressure && brush !== 'eraser' ? Math.min(18 * scale, base * 1.8) : 0
+    const taperLength = Math.min(total * 0.24, maxTaper)
+    const taperLocked = maxTaper === 0 || total >= maxTaper / 0.24
+
+    if (taperLocked && !this.taperSplitInserted && maxTaper > 0) {
+      const nextIndex = this.samples.findIndex(sample => sample.distance > maxTaper)
+      const finalized = this.dense || (nextIndex >= 1 && nextIndex < this.tailStartSampleIdx)
+      if (finalized && nextIndex >= 1) {
+        if (!this.dense) this.taperSplitInserted = true
+        const previous = this.samples[nextIndex - 1]
+        if (maxTaper - previous.distance >= 0.01) {
+          const next = this.samples[nextIndex]
+          const split = interpolate(previous, next, (maxTaper - previous.distance) / (next.distance - previous.distance))
+          this.samples.splice(nextIndex, 0, { ...split, distance: maxTaper })
+          if (nextIndex <= this.tailStartSampleIdx) this.tailStartSampleIdx++
+          if (nextIndex < this.pixelCursor) this.pixelCursor++
+        }
+        this.radii.length = 0
+      }
+    }
+
+    if (!taperLocked) {
+      this.radii.length = 0
+      for (let i = 0; i < this.samples.length; i++) {
+        this.radii.push(sampleRadius(this.samples[i], base, scale, taperLength, respondsToPressure, brush))
+      }
+    } else {
+      const keepLen = Math.max(0, prevTailStartSampleIdx - 1)
+      if (this.radii.length > keepLen) this.radii.length = keepLen
+      while (this.radii.length < this.samples.length) {
+        this.radii.push(sampleRadius(this.samples[this.radii.length], base, scale, maxTaper, respondsToPressure, brush))
+      }
+    }
+
+    const safeEnd = taperLocked && !this.dense ? Math.max(0, this.tailStartSampleIdx - 1) : 0
+    const committed = this.committed!
+    const frame = this.frame!
+
+    target.save()
+    if (brush === 'pixel') {
+      const cell = Math.max(2 * scale, base * 0.85)
+      const pixelCommitEnd = this.dense ? 0 : this.tailStartSampleIdx
+      if (this.pixelCursor < pixelCommitEnd) {
+        committed.fillStyle = color
+        committed.globalAlpha = 1
+        while (this.pixelCursor < pixelCommitEnd) {
+          const point = this.samples[this.pixelCursor++]
+          const gx = Math.floor(point.x / cell) * cell
+          const gy = Math.floor(point.y / cell) * cell
+          const key = `${gx},${gy}`
+          if (this.pixelKeys.has(key)) continue
+          this.pixelKeys.add(key)
+          committed.fillRect(gx, gy, cell, cell)
+        }
+      }
+      frame.clearRect(0, 0, width, height)
+      frame.globalAlpha = 1
+      if (this.pixelCursor > 0) frame.drawImage(committed.canvas, 0, 0)
+      if (this.pixelCursor < this.samples.length) {
+        frame.fillStyle = color
+        frame.globalAlpha = 1
+        const tailKeys = new Set<string>()
+        for (let i = this.pixelCursor; i < this.samples.length; i++) {
+          const point = this.samples[i]
+          const gx = Math.floor(point.x / cell) * cell
+          const gy = Math.floor(point.y / cell) * cell
+          const key = `${gx},${gy}`
+          if (this.pixelKeys.has(key) || tailKeys.has(key)) continue
+          tailKeys.add(key)
+          frame.fillRect(gx, gy, cell, cell)
+        }
+      }
+      target.globalAlpha = opacity
+      target.drawImage(frame.canvas, 0, 0)
+      target.restore()
+      return
+    }
+
+    if (brush === 'marker' || brush === 'watercolor' || brush === 'spray') {
+      const spacingFactor = brush === 'spray' ? 0.38 : brush === 'marker' ? 0.065 : 0.095
+      const spacing = Math.max(1.4 * scale, base * spacingFactor)
+      const committedDist = safeEnd > 0 ? this.samples[safeEnd].distance : -1
+      const stepSample = (index: number, segStart: number) => {
+        const distance = index * spacing
+        let seg = segStart
+        while (seg < this.samples.length - 2 && this.samples[seg + 1].distance < distance) seg++
+        const start = this.samples[seg]
+        const end = this.samples[seg + 1] ?? start
+        const progress = end.distance > start.distance ? (distance - start.distance) / (end.distance - start.distance) : 0
+        const point = interpolate(start, end, progress)
+        return { point, width: base * (0.35 + 0.65 * point.pressure), seg }
+      }
+
+      if (brush === 'marker') {
+        committed.fillStyle = color
+        committed.globalAlpha = opacity * 0.13
+        while (this.committedStep * spacing <= committedDist) {
+          const { point, width: w, seg } = stepSample(this.committedStep, this.stepSegment)
+          this.stepSegment = seg
+          committed.save()
+          committed.translate(point.x, point.y)
+          committed.rotate(-Math.PI / 6)
+          committed.beginPath()
+          committed.roundRect(-w * 0.5, -w * 0.24, w, w * 0.48, Math.min(w * 0.18, 2 * scale))
+          committed.fill()
+          committed.restore()
+          this.committedStep++
+        }
+        frame.clearRect(0, 0, width, height)
+        frame.globalAlpha = 1
+        if (this.committedStep > 0) frame.drawImage(committed.canvas, 0, 0)
+        frame.fillStyle = color
+        frame.globalAlpha = opacity * 0.13
+        let seg = this.stepSegment
+        for (let idx = this.committedStep; idx * spacing <= total; idx++) {
+          const res = stepSample(idx, seg)
+          seg = res.seg
+          frame.save()
+          frame.translate(res.point.x, res.point.y)
+          frame.rotate(-Math.PI / 6)
+          frame.beginPath()
+          frame.roundRect(-res.width * 0.5, -res.width * 0.24, res.width, res.width * 0.48, Math.min(res.width * 0.18, 2 * scale))
+          frame.fill()
+          frame.restore()
+        }
+        target.globalAlpha = 1
+        target.drawImage(frame.canvas, 0, 0)
+        target.restore()
+        return
+      }
+
+      if (brush === 'spray') {
+        if (committedDist >= 0 && this.committedStep * spacing <= committedDist) {
+          const path = new Path2D()
+          while (this.committedStep * spacing <= committedDist) {
+            const { point, width: w, seg } = stepSample(this.committedStep, this.stepSegment)
+            this.stepSegment = seg
+            const radius = Math.max(2 * scale, w * 0.85)
+            const dotRadius = Math.min(1.6 * scale, Math.max(0.7 * scale, w * 0.07))
+            for (let particle = 0; particle < 9; particle++) {
+              const seed = this.committedStep * 9 + particle
+              const angle = noise(seed, 0) * 2 * Math.PI
+              const distance = noise(seed, 1) ** 2 * radius
+              dab(path, point.x + Math.cos(angle) * distance, point.y + Math.sin(angle) * distance, dotRadius)
+            }
+            this.committedStep++
+          }
+          committed.fillStyle = color
+          committed.globalAlpha = 1
+          committed.fill(path)
+        }
+        frame.clearRect(0, 0, width, height)
+        frame.globalAlpha = 1
+        if (this.committedStep > 0) frame.drawImage(committed.canvas, 0, 0)
+        const tail = new Path2D()
+        let seg = this.stepSegment
+        let hasTail = false
+        for (let idx = this.committedStep; idx * spacing <= total; idx++) {
+          hasTail = true
+          const res = stepSample(idx, seg)
+          seg = res.seg
+          const radius = Math.max(2 * scale, res.width * 0.85)
+          const dotRadius = Math.min(1.6 * scale, Math.max(0.7 * scale, res.width * 0.07))
+          for (let particle = 0; particle < 9; particle++) {
+            const seed = idx * 9 + particle
+            const angle = noise(seed, 0) * 2 * Math.PI
+            const distance = noise(seed, 1) ** 2 * radius
+            dab(tail, res.point.x + Math.cos(angle) * distance, res.point.y + Math.sin(angle) * distance, dotRadius)
+          }
+        }
+        if (hasTail) {
+          frame.fillStyle = color
+          frame.globalAlpha = 1
+          frame.fill(tail)
+        }
+        target.globalAlpha = opacity * 0.44
+        target.drawImage(frame.canvas, 0, 0)
+        target.restore()
+        return
+      }
+
+      // watercolor
+      const auxCommitted = this.auxCommitted!
+      const auxFrame = this.auxFrame!
+      if (committedDist >= 0 && this.committedStep * spacing <= committedDist) {
+        const particles = new Path2D()
+        const pigment = new Path2D()
+        let hasPigment = false
+        while (this.committedStep * spacing <= committedDist) {
+          const { point, width: w, seg } = stepSample(this.committedStep, this.stepSegment)
+          this.stepSegment = seg
+          const jitter = (noise(this.committedStep, 0) - 0.5) * w * 0.12
+          const radius = Math.max(1.25 * scale, w * 0.56)
+          dab(particles, point.x + jitter, point.y - jitter * 0.6, radius)
+          if (this.committedStep % 2 === 0) {
+            hasPigment = true
+            dab(pigment, point.x, point.y, radius * 0.78)
+          }
+          this.committedStep++
+        }
+        committed.fillStyle = color
+        committed.globalAlpha = 1
+        committed.fill(particles)
+        if (hasPigment) {
+          auxCommitted.fillStyle = color
+          auxCommitted.globalAlpha = 1
+          auxCommitted.fill(pigment)
+        }
+      }
+      frame.clearRect(0, 0, width, height)
+      auxFrame.clearRect(0, 0, width, height)
+      frame.globalAlpha = 1
+      auxFrame.globalAlpha = 1
+      if (this.committedStep > 0) {
+        frame.drawImage(committed.canvas, 0, 0)
+        auxFrame.drawImage(auxCommitted.canvas, 0, 0)
+      }
+      const tailParticles = new Path2D()
+      const tailPigment = new Path2D()
+      let seg = this.stepSegment
+      let hasTailParticles = false
+      let hasTailPigment = false
+      for (let idx = this.committedStep; idx * spacing <= total; idx++) {
+        hasTailParticles = true
+        const res = stepSample(idx, seg)
+        seg = res.seg
+        const jitter = (noise(idx, 0) - 0.5) * res.width * 0.12
+        const radius = Math.max(1.25 * scale, res.width * 0.56)
+        dab(tailParticles, res.point.x + jitter, res.point.y - jitter * 0.6, radius)
+        if (idx % 2 === 0) {
+          hasTailPigment = true
+          dab(tailPigment, res.point.x, res.point.y, radius * 0.78)
+        }
+      }
+      if (hasTailParticles) {
+        frame.fillStyle = color
+        frame.globalAlpha = 1
+        frame.fill(tailParticles)
+      }
+      if (hasTailPigment) {
+        auxFrame.fillStyle = color
+        auxFrame.globalAlpha = 1
+        auxFrame.fill(tailPigment)
+      }
+      target.globalAlpha = opacity * 0.22
+      target.drawImage(frame.canvas, 0, 0)
+      target.globalAlpha = opacity * 0.15
+      target.drawImage(auxFrame.canvas, 0, 0)
+      target.restore()
+      return
+    }
+
+    if (brush === 'crayon') {
+      if (safeEnd > this.committedCrayon) {
+        const grain = new Path2D()
+        for (let idx = this.committedCrayon; idx < safeEnd; idx++) {
+          const point = this.samples[idx]
+          const radius = Math.max(1.2 * scale, base * 0.54 * (0.52 + 0.48 * point.pressure))
+          for (let g = 0; g < 8; g++) {
+            const seed = idx * 8 + g
+            const angle = noise(seed, 0) * Math.PI * 2
+            const dist = (noise(seed, 1) ** 0.75) * radius
+            const dotR = Math.max(0.65 * scale, radius * (0.18 + 0.22 * noise(seed, 2)))
+            dab(grain, point.x + Math.cos(angle) * dist, point.y + Math.sin(angle) * dist, dotR)
+          }
+        }
+        committed.fillStyle = color
+        committed.globalAlpha = 1
+        committed.fill(grain)
+        this.committedCrayon = safeEnd
+      }
+      frame.clearRect(0, 0, width, height)
+      frame.globalAlpha = 1
+      if (this.committedCrayon > 0) frame.drawImage(committed.canvas, 0, 0)
+      const tail = new Path2D()
+      for (let idx = this.committedCrayon; idx < this.samples.length; idx++) {
+        const point = this.samples[idx]
+        const radius = Math.max(1.2 * scale, base * 0.54 * (0.52 + 0.48 * point.pressure))
+        for (let g = 0; g < 8; g++) {
+          const seed = idx * 8 + g
+          const angle = noise(seed, 0) * Math.PI * 2
+          const dist = (noise(seed, 1) ** 0.75) * radius
+          const dotR = Math.max(0.65 * scale, radius * (0.18 + 0.22 * noise(seed, 2)))
+          dab(tail, point.x + Math.cos(angle) * dist, point.y + Math.sin(angle) * dist, dotR)
+        }
+      }
+      frame.fillStyle = color
+      frame.globalAlpha = 1
+      frame.fill(tail)
+      target.globalAlpha = opacity * 0.54
+      target.drawImage(frame.canvas, 0, 0)
+      target.restore()
+      return
+    }
+
+    if (brush === 'calligraphy') {
+      if (safeEnd > this.committedCalligraphy) {
+        committed.fillStyle = color
+        committed.globalAlpha = opacity
+        drawCalligraphySegment(committed, this.samples, this.radii, this.committedCalligraphy, safeEnd - 1, scale)
+        this.committedCalligraphy = safeEnd
+      }
+      frame.clearRect(0, 0, width, height)
+      frame.globalAlpha = 1
+      if (this.committedCalligraphy > 0) frame.drawImage(committed.canvas, 0, 0)
+      frame.fillStyle = color
+      frame.globalAlpha = opacity
+      drawCalligraphySegment(frame, this.samples, this.radii, this.committedCalligraphy, this.samples.length - 1, scale)
+      target.globalAlpha = 1
+      target.drawImage(frame.canvas, 0, 0)
+      target.restore()
+      return
+    }
+
+    // Ink-path brushes: round, fine, eraser, glow, pencil
+    if (safeEnd > this.committedSampleEnd) {
+      const from = Math.max(0, this.committedSampleEnd - 1)
+      const sliceSamples = this.samples.slice(from, safeEnd + 1)
+      const sliceRadii = this.radii.slice(from, safeEnd + 1)
+      committed.fillStyle = brush === 'eraser' ? '#000000' : color
+      committed.globalAlpha = 1
+      committed.fill(inkPath(sliceSamples, sliceRadii))
+      if (brush === 'glow') {
+        const aux = this.auxCommitted!
+        aux.fillStyle = '#ffffff'
+        aux.globalAlpha = 1
+        aux.fill(inkPath(sliceSamples, sliceRadii.map(r => r * 0.38)))
+      } else if (brush === 'pencil') {
+        const aux = this.auxCommitted!
+        aux.fillStyle = color
+        aux.globalAlpha = 1
+        aux.fill(inkPath(sliceSamples, sliceRadii.map(r => r * 0.55)))
+      }
+      this.committedSampleEnd = safeEnd
+    }
+
+    const tailFrom = Math.max(0, this.committedSampleEnd - 1)
+    const tailSamples = this.samples.slice(tailFrom)
+    const tailRadii = this.radii.slice(tailFrom)
+
+    frame.clearRect(0, 0, width, height)
+    frame.globalAlpha = 1
+    if (this.committedSampleEnd > 0) frame.drawImage(committed.canvas, 0, 0)
+    frame.fillStyle = brush === 'eraser' ? '#000000' : color
+    frame.globalAlpha = 1
+    frame.fill(inkPath(tailSamples, tailRadii))
+
+    if (brush === 'glow') {
+      const auxFrame = this.auxFrame!
+      auxFrame.clearRect(0, 0, width, height)
+      auxFrame.globalAlpha = 1
+      if (this.committedSampleEnd > 0) auxFrame.drawImage(this.auxCommitted!.canvas, 0, 0)
+      auxFrame.fillStyle = '#ffffff'
+      auxFrame.globalAlpha = 1
+      auxFrame.fill(inkPath(tailSamples, tailRadii.map(r => r * 0.38)))
+
+      const outerAlpha = 1 - (1 - opacity * 0.28) * (1 - opacity * 0.82)
+      target.globalAlpha = outerAlpha
+      target.drawImage(frame.canvas, 0, 0)
+      target.globalAlpha = opacity * 0.73
+      target.drawImage(auxFrame.canvas, 0, 0)
+      target.restore()
+      return
+    }
+
+    if (brush === 'pencil') {
+      const auxFrame = this.auxFrame!
+      auxFrame.clearRect(0, 0, width, height)
+      auxFrame.globalAlpha = 1
+      if (this.committedSampleEnd > 0) auxFrame.drawImage(this.auxCommitted!.canvas, 0, 0)
+      auxFrame.fillStyle = color
+      auxFrame.globalAlpha = 1
+      auxFrame.fill(inkPath(tailSamples, tailRadii.map(r => r * 0.55)))
+
+      const specksCommitted = this.specksCommitted!
+      const specksFrame = this.specksFrame!
+      const spacing = 0.95 * scale
+      const committedDist = this.committedSampleEnd > 0 ? this.samples[this.committedSampleEnd].distance : -1
+
+      const emitSpecks = (targetCtx: CanvasRenderingContext2D, startGrain: number, maxDist: number, segStart: number) => {
+        const layers = [new Path2D(), new Path2D(), new Path2D()]
+        let grain = startGrain
+        let seg = segStart
+        let emitted = false
+        while (grain * spacing <= maxDist) {
+          emitted = true
+          const distance = grain * spacing
+          while (seg < this.samples.length - 2 && this.samples[seg + 1].distance < distance) seg++
+          const start = this.samples[seg]
+          const end = this.samples[seg + 1] ?? start
+          const t = end.distance > start.distance ? (distance - start.distance) / (end.distance - start.distance) : 0
+          const point = interpolate(start, end, t)
+          const radius = this.radii[seg] + ((this.radii[seg + 1] ?? this.radii[seg]) - this.radii[seg]) * t
+          const particlesPerStep = Math.max(3, Math.min(8, Math.ceil(radius / (1.1 * scale))))
+          for (let particle = 0; particle < particlesPerStep; particle++) {
+            const seed = grain * 8 + particle
+            const angle = noise(seed, 1) * 2 * Math.PI
+            const radial = ((noise(seed, 2) + noise(seed, 5)) * 0.5) * radius
+            const px = point.x + Math.cos(angle) * radial
+            const py = point.y + Math.sin(angle) * radial
+            const tooth = paperTooth(Math.round(px / (0.85 * scale)), Math.round(py / (0.85 * scale)))
+            if (tooth > 0.36 + point.pressure * 0.56) continue
+            const size = (0.22 + 0.34 * noise(seed, 3)) * scale
+            const shade = Math.min(2, Math.floor(point.pressure * 1.9 + (1 - tooth) * 1.1))
+            layers[shade].rect(px - size, py - size, size * 2, size * 2)
+          }
+          grain++
+        }
+        if (emitted) {
+          targetCtx.fillStyle = color
+          for (const [idx, layer] of layers.entries()) {
+            targetCtx.globalAlpha = [0.22, 0.46, 0.78][idx]
+            targetCtx.fill(layer)
+          }
+        }
+        return { grain, seg }
+      }
+
+      if (committedDist >= 0 && this.committedGrain * spacing <= committedDist) {
+        const next = emitSpecks(specksCommitted, this.committedGrain, committedDist, this.grainSegment)
+        this.committedGrain = next.grain
+        this.grainSegment = next.seg
+      }
+      specksFrame.clearRect(0, 0, width, height)
+      specksFrame.globalAlpha = 1
+      if (this.committedGrain > 0) specksFrame.drawImage(specksCommitted.canvas, 0, 0)
+      emitSpecks(specksFrame, this.committedGrain, total, this.grainSegment)
+
+      target.globalAlpha = opacity * 0.16
+      target.drawImage(frame.canvas, 0, 0)
+      target.globalAlpha = opacity * 0.24
+      target.drawImage(auxFrame.canvas, 0, 0)
+      target.globalAlpha = opacity
+      target.drawImage(specksFrame.canvas, 0, 0)
+      target.restore()
+      return
+    }
+
+    target.globalCompositeOperation = brush === 'eraser' ? 'destination-out' : 'source-over'
+    target.globalAlpha = opacity
+    target.drawImage(frame.canvas, 0, 0)
+    target.restore()
+  }
+}

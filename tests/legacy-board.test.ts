@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { convertLegacyMarks } from '../src/shared/legacy-strokes.js'
-import { deleteLocalReview, importBoard, localReviews, saveLocalReviewSession } from '../src/browser/local-boards.js'
+import { brushes, type Mark } from '../src/shared/protocol.js'
+import { deleteLocalReview, exportBoard, importBoard, localReviews, saveLocalReviewSession } from '../src/browser/local-boards.js'
 
 test('converts Flutter brush styles, bounded coordinates, and the trailing pressure sample', () => {
   const marks = convertLegacyMarks([
@@ -49,4 +50,109 @@ test('imports Flutter pen JSON and rejects malformed current exports', async () 
   assert.equal((await importBoard(legacy))[0].pen.brush, 'marker')
   const invalid = new File([JSON.stringify({ version: 1, marks: [{ pen: { brush: 'round' }, points: [[0.2, 0.3]] }] })], 'invalid.json')
   await assert.rejects(importBoard(invalid), /有效/)
+})
+
+test('exports and re-imports current version 1 boards across all 12 brushes', async t => {
+  const createdBlobs: Blob[] = []
+  let clickedDownload = ''
+  const urlDesc = Object.getOwnPropertyDescriptor(URL, 'createObjectURL')
+  const revokeDesc = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL')
+  const docDesc = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const winDesc = Object.getOwnPropertyDescriptor(globalThis, 'window')
+
+  Object.defineProperty(URL, 'createObjectURL', {
+    configurable: true,
+    value: (blob: Blob) => {
+      createdBlobs.push(blob)
+      return 'blob:test-board'
+    },
+  })
+  Object.defineProperty(URL, 'revokeObjectURL', {
+    configurable: true,
+    value: () => undefined,
+  })
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      createElement: () => {
+        const anchor = { href: '', download: '', click() { clickedDownload = this.download } }
+        return anchor
+      },
+    },
+  })
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { setTimeout: (fn: () => void) => { fn(); return 0 } },
+  })
+  t.after(() => {
+    if (urlDesc) Object.defineProperty(URL, 'createObjectURL', urlDesc)
+    if (revokeDesc) Object.defineProperty(URL, 'revokeObjectURL', revokeDesc)
+    if (docDesc) Object.defineProperty(globalThis, 'document', docDesc)
+    else Reflect.deleteProperty(globalThis, 'document')
+    if (winDesc) Object.defineProperty(globalThis, 'window', winDesc)
+    else Reflect.deleteProperty(globalThis, 'window')
+  })
+
+  const marks: Mark[] = (Object.keys(brushes) as (keyof typeof brushes)[]).map((brush, index) => ({
+    id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+    owner: 'artist-1',
+    pen: {
+      brush,
+      color: '#2783be',
+      width: 6 + (index % 5),
+      opacity: 0.75,
+      pressure: brush !== 'pixel' && brush !== 'fill',
+      smoothing: 0.85,
+    },
+    points: brush === 'fill' ? [[0.5, 0.5, 1]] : [[0.1, 0.2, 0.4], [0.6, 0.7, 0.9]],
+    complete: true,
+  }))
+
+  exportBoard(marks)
+  assert.equal(clickedDownload, '喵朵朵-笔迹.json')
+  assert.equal(createdBlobs.length, 1)
+
+  const exportedText = await createdBlobs[0].text()
+  const imported = await importBoard(new File([exportedText], 'board.json', { type: 'application/json' }))
+  assert.deepEqual(imported, marks)
+})
+
+test('imports bare legacy mark arrays and enforces size, uniqueness, and limit guards', async () => {
+  const bareLegacy = new File([
+    JSON.stringify([{ style: 0, color: 0xff152633, width: 5, points: [[0.2, 0.3], [0.4, 0.5]] }]),
+  ], 'bare.json')
+  const imported = await importBoard(bareLegacy)
+  assert.equal(imported.length, 1)
+  assert.equal(imported[0].pen.brush, 'round')
+
+  const oversized = new File([new Uint8Array(1_500_001)], 'huge.json')
+  await assert.rejects(importBoard(oversized), /过大/)
+
+  const duplicateId = '00000000-0000-4000-8000-000000000099'
+  const dupFile = new File([JSON.stringify({
+    version: 1,
+    marks: [
+      { id: duplicateId, owner: '', pen: { brush: 'round', color: '#152633', width: 5 }, points: [[0.1, 0.1, 1]], complete: true },
+      { id: duplicateId, owner: '', pen: { brush: 'round', color: '#152633', width: 5 }, points: [[0.2, 0.2, 1]], complete: true },
+    ],
+  })], 'dup.json')
+  await assert.rejects(importBoard(dupFile), /有效/)
+
+  const tooManyMarks: Mark[] = Array.from({ length: 601 }, (_, idx) => ({
+    id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
+    owner: '',
+    pen: { brush: 'round', color: '#152633', width: 5 },
+    points: [[0.1, 0.1, 1]],
+    complete: true,
+  }))
+  assert.throws(() => exportBoard(tooManyMarks), /导出上限/)
+
+  const tooManyPoints: Mark[] = Array.from({ length: 10 }, (_, idx) => ({
+    id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
+    owner: '',
+    pen: { brush: 'round', color: '#152633', width: 5 },
+    points: Array.from({ length: 1601 }, () => [0.2, 0.2, 1] as [number, number, number]),
+    complete: true,
+  }))
+  assert.throws(() => exportBoard(tooManyPoints), /导出上限/)
 })

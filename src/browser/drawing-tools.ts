@@ -15,12 +15,28 @@ interface Settings {
 
 const storageKey = 'moew-drawing-tools'
 const colorPattern = /^#[0-9a-f]{6}$/i
-const defaultPalette = [
+export const defaultPalette = [
   '#152633', '#4b5563', '#9ca3af', '#ffffff',
   '#d84543', '#f4943c', '#f1cb47', '#84cc16',
   '#379355', '#14b8a6', '#2783be', '#3b82f6',
   '#6366f1', '#7652a8', '#ec4899', '#8b5a2b',
-]
+] as const
+
+const defaultPaletteSet = new Set(defaultPalette.map(color => color.toLowerCase()))
+
+function normalizeHexColor(color: string): string | null {
+  const trimmed = color.trim().toLowerCase()
+  if (/^#[0-9a-f]{6}$/.test(trimmed)) return trimmed
+  if (/^#[0-9a-f]{3}$/.test(trimmed)) {
+    return `#${trimmed[1]}${trimmed[1]}${trimmed[2]}${trimmed[2]}${trimmed[3]}${trimmed[3]}`
+  }
+  return null
+}
+
+export function isDefaultPaletteColor(color: string): boolean {
+  const normalized = normalizeHexColor(color)
+  return normalized !== null && defaultPaletteSet.has(normalized)
+}
 const brushDefaults: Record<Pen['brush'], BrushOptions> = {
   round: { width: 7, opacity: 1, pressure: true },
   pencil: { width: 6, opacity: 0.65, pressure: true },
@@ -97,17 +113,11 @@ function readSettings(): Settings {
     if (typeof parsed.shortcuts === 'boolean') initial.shortcuts = parsed.shortcuts
     if (Array.isArray(parsed.palette)) {
       const clean = parsed.palette.filter(color => typeof color === 'string' && colorPattern.test(color)).slice(0, 24)
-      if (clean.length) {
-        if ((parsed.paletteVersion ?? 1) < 2) {
-          const merged = [...defaultPalette]
-          for (const c of clean) {
-            if (!merged.some(m => m.toLowerCase() === c.toLowerCase())) merged.push(c)
-          }
-          initial.palette = merged.slice(0, 24)
-        } else {
-          initial.palette = clean
-        }
+      const merged: string[] = [...defaultPalette]
+      for (const c of clean) {
+        if (!merged.some(m => m.toLowerCase() === c.toLowerCase())) merged.push(c)
       }
+      initial.palette = merged.slice(0, 24)
     }
     for (const name of Object.keys(brushes) as Pen['brush'][]) {
       const options = parsed.options?.[name]
@@ -175,6 +185,7 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
       <div class="drawing-tool-row">
         <button type="button" data-save-color>收藏当前色</button>
         <button type="button" data-remove-color>移除当前色</button>
+        <small data-palette-status class="muted" aria-live="polite"></small>
       </div>
     </fieldset>`
   icons.closest('.tools')!.after(panel)
@@ -185,6 +196,7 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
   const pressure = panel.querySelector<HTMLInputElement>('[data-pressure]')!
   const saveColor = panel.querySelector<HTMLButtonElement>('[data-save-color]')!
   const removeColor = panel.querySelector<HTMLButtonElement>('[data-remove-color]')!
+  const paletteStatus = panel.querySelector<HTMLElement>('[data-palette-status]')
   const fieldset = panel.querySelector('fieldset')!
   const preview = panel.querySelector<HTMLCanvasElement>('[data-brush-preview]')!
   const caption = panel.querySelector<HTMLElement>('[data-brush-caption]')!
@@ -234,8 +246,22 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
       swatch.setAttribute('aria-pressed', String(swatch.value.toLowerCase() === current))
     }
     const exists = settings.palette.some(item => item.toLowerCase() === current)
+    const isDefault = isDefaultPaletteColor(current)
     saveColor.disabled = settings.palette.length >= 24 || exists
-    removeColor.disabled = settings.palette.length <= 1 || !exists
+    removeColor.disabled = settings.palette.length <= 1 || !exists || isDefault
+    if (isDefault) {
+      removeColor.title = '默认颜色不可移除'
+      removeColor.setAttribute('aria-label', '移除当前色（默认颜色不可移除）')
+      if (paletteStatus) paletteStatus.textContent = '默认颜色不可移除'
+    } else if (!exists) {
+      removeColor.title = '当前颜色不在色板中'
+      removeColor.setAttribute('aria-label', '移除当前色（当前颜色不在色板中）')
+      if (paletteStatus) paletteStatus.textContent = ''
+    } else {
+      removeColor.title = '移除当前自定义颜色'
+      removeColor.setAttribute('aria-label', '移除当前自定义颜色')
+      if (paletteStatus) paletteStatus.textContent = ''
+    }
   }
 
   function drawPalette() {
@@ -275,6 +301,7 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
   function selectBrush(name: Pen['brush']) {
     if (name !== 'eraser') lastPaintBrush = name
     selected = name
+    if (!coreBrushes.has(name)) moreBrushes.open = true
     pick.setAttribute('aria-pressed', 'false')
     for (const [kind, control] of brushButtons) control.setAttribute('aria-pressed', String(kind === name))
     const options = settings.options[name] ?? brushDefaults[name]
@@ -307,9 +334,20 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
       else updatePen()
     })
   })
-  saveColor.addEventListener('click', () => { settings.palette.push(color.value); drawPalette(); save() })
+  saveColor.addEventListener('click', () => {
+    const current = color.value.toLowerCase()
+    if (settings.palette.length >= 24 || settings.palette.some(item => item.toLowerCase() === current)) return
+    settings.palette.push(color.value)
+    drawPalette()
+    save()
+  })
   removeColor.addEventListener('click', () => {
-    settings.palette = settings.palette.filter(swatch => swatch.toLowerCase() !== color.value.toLowerCase())
+    const current = color.value
+    if (isDefaultPaletteColor(current)) {
+      markSelectedColor()
+      return
+    }
+    settings.palette = settings.palette.filter(swatch => swatch.toLowerCase() !== current.toLowerCase())
     drawPalette()
     save()
   })
@@ -340,6 +378,7 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
   })
 
   return {
+    selectBrush,
     getShortcutsEnabled: () => settings.shortcuts,
     setShortcutsEnabled(enabled: boolean) {
       settings.shortcuts = enabled
@@ -355,3 +394,5 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
     },
   }
 }
+
+export type DrawingToolsController = ReturnType<typeof setupDrawingTools>

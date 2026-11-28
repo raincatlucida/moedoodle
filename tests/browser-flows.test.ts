@@ -1,0 +1,642 @@
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import {
+  buildAdminAuditQuery,
+  buildAdminMatchesQuery,
+  buildAdminReviewsQuery,
+  clampPageOffset,
+  filterAdminUsers,
+  formatAdminActionLabel,
+  getAdminReviewBadge,
+  sanitizeCsvCell,
+  serializeCsvRows,
+  serializeJsonRows,
+  type AdminUser,
+} from '../src/browser/admin.js'
+import {
+  buildGalleryQuery,
+  escapeHtml,
+  filterPublicRooms,
+  formatVoteSummary,
+  getPlayerMuteControlState,
+  getRoomVoteButtonVisibility,
+  getSelfMuteUiState,
+  getSelfPlayer,
+  getVoteBannerState,
+  getWorkStatusLabel,
+  hashRoutes,
+  isPlayerMuted,
+  isSelfMuteSystemNotice,
+  paginateRooms,
+  parseAuthorHash,
+  parseHashRoute,
+  safeHexColor,
+  sanitizeHttpUrl,
+  serializeAuthorHash,
+  serializeHashRoute,
+} from '../src/browser/main.js'
+import type { RoomPlayer, RoomState, RoomSummary } from '../src/shared/protocol.js'
+
+const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+
+test('hash route and author deep-link parsing/serialization preserve ?room= query params', () => {
+  for (const route of hashRoutes) {
+    assert.equal(parseHashRoute(serializeHashRoute(route)), route)
+  }
+  assert.equal(parseHashRoute(' #Gallery '), 'gallery')
+  assert.equal(parseHashRoute('ADMIN'), 'admin')
+  assert.equal(parseHashRoute('#studio'), null)
+  assert.equal(parseHashRoute('#unknown'), null)
+  assert.equal(parseHashRoute(''), null)
+
+  const url = new URL('https://example.com/?room=ABC234#gallery')
+  assert.equal(url.searchParams.get('room'), 'ABC234')
+  assert.equal(parseHashRoute(url.hash), 'gallery')
+  url.hash = serializeHashRoute('profile')
+  assert.equal(url.searchParams.get('room'), 'ABC234')
+  assert.equal(url.hash, '#profile')
+
+  const uuid = '12345678-1234-4123-8123-123456789abc'
+  assert.equal(parseAuthorHash(serializeAuthorHash(uuid)), uuid)
+  assert.equal(parseAuthorHash(serializeAuthorHash('user_custom_123')), 'user_custom_123')
+  assert.equal(parseAuthorHash('#author=u1'), 'u1')
+  assert.equal(parseHashRoute(serializeAuthorHash(uuid)), null)
+  assert.equal(parseAuthorHash('#author=../evil'), null)
+  assert.equal(parseAuthorHash('#author=%2e%2e%2fevil'), null)
+  assert.equal(parseAuthorHash('#author=<script>'), null)
+  assert.equal(parseAuthorHash('#author=%ZZ'), null)
+  assert.equal(parseAuthorHash('#author='), null)
+})
+
+test('sanitizeHttpUrl, safeHexColor, and escapeHtml reject unsafe inputs', () => {
+  assert.equal(sanitizeHttpUrl(' https://moewdoodle.example/artist?id=1 '), 'https://moewdoodle.example/artist?id=1')
+  assert.equal(sanitizeHttpUrl('http://localhost:8095/test'), 'http://localhost:8095/test')
+  assert.equal(sanitizeHttpUrl('https://moewdoodle.example/@artist'), 'https://moewdoodle.example/@artist')
+  assert.equal(sanitizeHttpUrl('http://user@evil.com'), '')
+  assert.equal(sanitizeHttpUrl('https://admin:secret@evil.com/login'), '')
+  assert.equal(sanitizeHttpUrl('https://google.com@evil.com'), '')
+  assert.equal(sanitizeHttpUrl('http://:secret@evil.com'), '')
+  assert.equal(sanitizeHttpUrl('javascript:alert(1)'), '')
+  assert.equal(sanitizeHttpUrl('data:text/html,<script>alert(1)</script>'), '')
+  assert.equal(sanitizeHttpUrl('vbscript:msgbox(1)'), '')
+  assert.equal(sanitizeHttpUrl('/relative/path'), '')
+  assert.equal(sanitizeHttpUrl('   '), '')
+
+  assert.equal(safeHexColor('#Ab12Ef'), '#Ab12Ef')
+  assert.equal(safeHexColor(' #0d84ff '), '#0d84ff')
+  assert.equal(safeHexColor('red'), '#3b82f6')
+  assert.equal(safeHexColor('#123;background:url(x)'), '#3b82f6')
+
+  assert.equal(
+    escapeHtml(`<a href="x" title='y'>Tom & Jerry</a>`),
+    '&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;Tom &amp; Jerry&lt;/a&gt;',
+  )
+})
+
+test('buildGalleryQuery and getWorkStatusLabel format gallery queries and badges', () => {
+  assert.equal(
+    buildGalleryQuery({ sort: 'latest', tag: '全部', q: '   ', offset: -5 }),
+    'reviews?featured=1&sort=latest&offset=0&limit=24',
+  )
+  assert.equal(
+    buildGalleryQuery({ sort: 'likes', tag: '萌宠', q: ' 小猫 ', offset: 24, limit: 12 }),
+    'reviews?featured=1&sort=likes&tag=%E8%90%8C%E5%AE%A0&q=%E5%B0%8F%E7%8C%AB&offset=24&limit=12',
+  )
+
+  assert.equal(getWorkStatusLabel({ featured: 1, submitted: 1 }), '已精选')
+  assert.equal(getWorkStatusLabel({ featured: 1, submitted: 0 }), '已精选')
+  assert.equal(getWorkStatusLabel({ featured: 0, submitted: 1 }), '待审核')
+  assert.equal(getWorkStatusLabel({ featured: 0, submitted: 0 }), '云端存档')
+})
+
+test('filterPublicRooms and paginateRooms handle search, page boundaries, and shrinking lists', () => {
+  const rooms: RoomSummary[] = Array.from({ length: 7 }, (_, i) => ({
+    id: `RM000${i + 2}`,
+    title: i === 6 ? '猫咪茶绘屋' : `画室 ${i + 1}`,
+    mode: i % 2 === 0 ? 'guess' : 'together',
+    count: i + 1,
+    capacity: 8,
+    locked: i === 1,
+    visibility: 'public',
+  }))
+
+  assert.equal(filterPublicRooms(rooms, '').length, 7)
+  assert.deepEqual(filterPublicRooms(rooms, 'rm0008').map(r => r.id), ['RM0008'])
+  assert.deepEqual(filterPublicRooms(rooms, '茶绘').map(r => r.id), ['RM0003', 'RM0005', 'RM0007', 'RM0008'])
+  assert.deepEqual(filterPublicRooms(rooms, '猫咪').map(r => r.id), ['RM0008'])
+
+  const emptyPage = paginateRooms([], 2, 6)
+  assert.deepEqual(emptyPage, { items: [], page: 0, totalPages: 1, total: 0 })
+
+  const sixRooms = paginateRooms(rooms.slice(0, 6), 0, 6)
+  assert.equal(sixRooms.totalPages, 1)
+  assert.equal(sixRooms.items.length, 6)
+
+  const page0 = paginateRooms(rooms, 0, 6)
+  assert.equal(page0.totalPages, 2)
+  assert.equal(page0.page, 0)
+  assert.equal(page0.items.length, 6)
+
+  const page1 = paginateRooms(rooms, 1, 6)
+  assert.equal(page1.totalPages, 2)
+  assert.equal(page1.page, 1)
+  assert.equal(page1.items.length, 1)
+  assert.equal(page1.items[0].id, 'RM0008')
+
+  const clampedAfterShrink = paginateRooms(rooms.slice(0, 5), 3, 6)
+  assert.equal(clampedAfterShrink.page, 0)
+  assert.equal(clampedAfterShrink.totalPages, 1)
+  assert.equal(clampedAfterShrink.items.length, 5)
+
+  assert.equal(paginateRooms(rooms, -2, 6).page, 0)
+  assert.equal(paginateRooms(rooms, Number.NaN, 6).page, 0)
+})
+
+test('admin pure helpers filter users, build queries, format audit actions, and serialize CSV/JSON', () => {
+  const users: AdminUser[] = [
+    { id: 'u1', name: '管理员A', username: 'admin_a', role: 'admin', banned: 0, email: 'admin@example.com' },
+    { id: 'u2', name: '小橘猫', username: 'orange', role: 'member', banned: 0, email: 'cat@example.com' },
+    { id: 'u3', name: '违规游客', username: null, role: 'guest', banned: 1, email: null },
+  ]
+
+  assert.equal(filterAdminUsers(users, '', 'all').length, 3)
+  assert.deepEqual(filterAdminUsers(users, '', 'banned').map(u => u.id), ['u3'])
+  assert.deepEqual(filterAdminUsers(users, '', 'member').map(u => u.id), ['u2'])
+  assert.deepEqual(filterAdminUsers(users, 'CAT@EXAMPLE', 'all').map(u => u.id), ['u2'])
+  assert.deepEqual(filterAdminUsers(users, '小橘', 'all').map(u => u.id), ['u2'])
+
+  assert.equal(
+    buildAdminReviewsQuery({ status: 'pending', q: ' 橘猫 ', limit: 100, offset: 0 }),
+    'admin/reviews?status=pending&q=%E6%A9%98%E7%8C%AB&limit=100&offset=0',
+  )
+  assert.equal(
+    buildAdminAuditQuery({ q: 'review-reject', limit: 50, offset: 50 }),
+    'admin/audit?limit=50&offset=50&q=review-reject',
+  )
+  assert.equal(
+    buildAdminMatchesQuery({ q: '茶绘', limit: 50, offset: 0 }),
+    'admin/matches?limit=50&offset=0&q=%E8%8C%B6%E7%BB%98',
+  )
+
+  assert.equal(formatAdminActionLabel('review-reject'), '驳回投稿')
+  assert.equal(formatAdminActionLabel('custom-action'), 'custom-action')
+
+  assert.equal(getAdminReviewBadge({ featured: 1, submitted: 1 }), '已精选')
+  assert.equal(getAdminReviewBadge({ featured: 0, submitted: 1 }), '待审核')
+  assert.equal(getAdminReviewBadge({ featured: 0, submitted: 0 }), '未投稿')
+
+  const csv = serializeCsvRows([
+    ['名称', '说明'],
+    ['小猫', '含"引号",和逗号'],
+  ])
+  assert.ok(csv.startsWith('\uFEFF'))
+  assert.ok(csv.includes('"含""引号"",和逗号"'))
+  assert.equal(JSON.parse(serializeJsonRows([{ id: 1, ok: true }]))[0].id, 1)
+
+  const formulaPayloads = [
+    "=cmd|'/C calc'!A0",
+    '=HYPERLINK("http://evil.com","click")',
+    '+1+1',
+    '-1+1',
+    '@SUM(1+1)',
+    '\t=1+1',
+    '\r=1+1',
+  ]
+  for (const payload of formulaPayloads) {
+    assert.equal(sanitizeCsvCell(payload), `'${payload}`)
+  }
+  const formulaCsv = serializeCsvRows([formulaPayloads])
+  assert.ok(formulaCsv.includes(`"'=cmd|'/C calc'!A0"`))
+  assert.ok(formulaCsv.includes(`"'=HYPERLINK(""http://evil.com"",""click"")"`))
+  assert.ok(formulaCsv.includes(`"'+1+1"`))
+  assert.ok(formulaCsv.includes(`"'-1+1"`))
+  assert.ok(formulaCsv.includes(`"'@SUM(1+1)"`))
+  assert.ok(formulaCsv.includes(`"'\t=1+1"`))
+  assert.ok(formulaCsv.includes(`"'\r=1+1"`))
+
+  assert.equal(clampPageOffset(100, 80, 100), 0)
+  assert.equal(clampPageOffset(200, 150, 50), 100)
+  assert.equal(clampPageOffset(150, 120, 50), 100)
+  assert.equal(clampPageOffset(50, 80, 50), 50)
+  assert.equal(clampPageOffset(100, 0, 50), 0)
+})
+
+test('index.html, main.ts, admin.ts, and style.css satisfy all DOM, layout, voice, chat, and CSS contracts', async () => {
+  const [html, mainSrc, adminSrc, cssSrc] = await Promise.all([
+    readFile(resolve(rootDir, 'index.html'), 'utf8'),
+    readFile(resolve(rootDir, 'src/browser/main.ts'), 'utf8'),
+    readFile(resolve(rootDir, 'src/browser/admin.ts'), 'utf8'),
+    readFile(resolve(rootDir, 'src/browser/style.css'), 'utf8'),
+  ])
+
+  const htmlIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]))
+
+  const requiredIds = [
+    // #board-dock & #replay-controls
+    'hand-tool', 'zoom-out', 'zoom-reset', 'zoom-in', 'import-board-file', 'import-board', 'export-board', 'export', 'undo', 'redo',
+    'replay-author', 'replay-tags', 'replay-like', 'replay-submit', 'replay-remix', 'replay-png', 'replay-pdf',
+    // Inline chat + voice (#20, #28), invite & voting (#31)
+    'room-sidebar', 'chat-panel', 'voice-bar', 'voice-join', 'voice-mute', 'voice-leave', 'voice-members', 'voice-status',
+    'messages', 'chat-form', 'chat-input', 'chat-send', 'copy-invite', 'chat-toggle', 'island-danmaku',
+    'vote-banner', 'vote-banner-text', 'vote-banner-progress', 'vote-follow', 'vote-reroll', 'vote-end',
+    // Lobby (#21, #22, #23)
+    'featured-cards', 'rooms-search', 'rooms-pagination', 'rooms-prev', 'rooms-page-info', 'rooms-next',
+    // Social, Gallery, Profile, Author modal
+    'gallery-search', 'gallery-clear-filters', 'gallery-load-more', 'gallery-count',
+    'profile-works', 'profile-works-count', 'author-dialog', 'author-dialog-title', 'author-dialog-body',
+  ]
+  for (const id of requiredIds) {
+    assert.ok(htmlIds.has(id), `index.html missing required id="${id}"`)
+  }
+
+  for (const tab of ['rooms', 'users', 'words', 'reviews', 'audit', 'matches', 'data', 'settings']) {
+    assert.ok(html.includes(`data-admin="${tab}"`), `index.html missing admin tab data-admin="${tab}"`)
+  }
+
+  // Verify every static ID lookup in main.ts exists in index.html
+  const dynamicMainIds = new Set(['submit-tags'])
+  for (const match of mainSrc.matchAll(/\b(?:el|button|form|dialog|input|select|bind|submit)\(\s*['"]([a-z0-9-]+)['"]/g)) {
+    const id = match[1]
+    if (!dynamicMainIds.has(id)) {
+      assert.ok(htmlIds.has(id), `main.ts references missing HTML id="${id}"`)
+    }
+  }
+
+  // Verify static ID lookups in admin.ts exist in index.html
+  const dynamicAdminIds = new Set(['managed-words'])
+  for (const match of adminSrc.matchAll(/\b(?:el|button|form|dialog|input|select|bind|submit)\(\s*['"]([a-z0-9-]+)['"]/g)) {
+    const id = match[1]
+    if (!dynamicAdminIds.has(id)) {
+      assert.ok(htmlIds.has(id), `admin.ts references missing HTML id="${id}"`)
+    }
+  }
+
+  // Verify inline chat placement & no dead auth-dialog/chat-close references
+  const roomSidebarSlice = html.slice(html.indexOf('<aside id="room-sidebar">'), html.indexOf('</aside>'))
+  assert.ok(roomSidebarSlice.includes('id="chat-panel"'), '#chat-panel must be docked inside #room-sidebar')
+  assert.ok(roomSidebarSlice.includes('id="voice-bar"'), '#voice-bar must be inside #chat-panel in #room-sidebar')
+  assert.ok(roomSidebarSlice.includes('id="messages"'), '#messages must be inside #chat-panel')
+  assert.ok(roomSidebarSlice.includes('id="chat-input"'), '#chat-input must be inside #chat-panel')
+  assert.ok(roomSidebarSlice.includes('id="chat-send"'), '#chat-send must be inside #chat-panel')
+  assert.ok(roomSidebarSlice.includes('id="vote-reroll"'), '#vote-reroll must be inside #room-sidebar')
+  assert.ok(roomSidebarSlice.includes('id="vote-end"'), '#vote-end must be inside #room-sidebar')
+  assert.ok(!/<div id="chat-panel"[^>]*\bhidden\b/.test(roomSidebarSlice), '#chat-panel must not carry hidden attribute in HTML')
+
+  const workbenchSlice = html.slice(html.indexOf('<div class="workbench">'), html.indexOf('<div class="board-stage">'))
+  assert.ok(workbenchSlice.includes('id="vote-banner"'), '#vote-banner must be placed inside .workbench before .board-stage')
+
+  assert.equal(mainSrc.includes('auth-dialog'), false)
+  assert.equal(mainSrc.includes('chat-close'), false)
+  assert.equal(html.includes('chat-close'), false)
+
+  // Lobby #featured-cards must not carry .room-list and loadHome must render statically without rAF loop
+  assert.ok(!/<ul id="featured-cards"[^>]*room-list/.test(html), '#featured-cards must not have room-list class')
+  const loadHomeSlice = mainSrc.slice(mainSrc.indexOf('async function loadHome()'), mainSrc.indexOf('function setupStudio('))
+  assert.ok(loadHomeSlice.includes('renderMarksToCanvas('))
+  assert.equal(loadHomeSlice.includes('requestAnimationFrame'), false)
+
+  // Practice undo-safe clear, submit mode, voice integration, voting & self-mute sync, a11y
+  assert.ok(mainSrc.includes('painter.loadBoard([])'))
+  assert.ok(mainSrc.includes('mode: pendingSubmission.mode'))
+  assert.ok(mainSrc.includes('RoomVoiceClient'))
+  assert.ok(mainSrc.includes("event.type === 'voice-state'"))
+  assert.ok(mainSrc.includes("event.type === 'voice-signal'"))
+  assert.ok(mainSrc.includes('voiceClient.leave()'))
+  assert.ok(mainSrc.includes("'host-mute'"))
+  assert.ok(mainSrc.includes('投票禁言'))
+  assert.ok(mainSrc.includes('解除禁言'))
+  assert.ok(mainSrc.includes('已禁言'))
+  assert.ok(mainSrc.includes('voiceClient.setMuted(true)'))
+  assert.ok(mainSrc.includes('thumb.tabIndex = 0'))
+  assert.ok(mainSrc.includes("thumb.setAttribute('role', 'button')"))
+  assert.ok(mainSrc.includes('clearTimeout(gallerySearchTimer)'))
+  assert.ok(mainSrc.includes('if (dlg.open) dlg.close()'))
+
+  // Admin fixes
+  assert.ok(adminSrc.includes('td.colSpan = 10'))
+  assert.equal(adminSrc.includes('td.colSpan = 9'), false)
+  assert.ok(adminSrc.includes('td.colSpan = 7'))
+  assert.ok(adminSrc.includes("'review-reject'"))
+  assert.ok(adminSrc.includes('compositionstart'))
+  assert.ok(adminSrc.includes('clampPageOffset(reviewOffset, data.total, pageLimit)'))
+  assert.ok(adminSrc.includes('clampPageOffset(auditOffset, data.total, pageLimit)'))
+  assert.ok(adminSrc.includes('clampPageOffset(matchesOffset, data.total, pageLimit)'))
+  assert.ok(adminSrc.includes('clearTimeout(reviewSearchTimer)'))
+  assert.ok(adminSrc.includes('clearTimeout(auditTimer)'))
+  assert.ok(adminSrc.includes('clearTimeout(matchesTimer)'))
+
+  // CSS contracts
+  assert.equal(cssSrc.includes('var(--border)'), false)
+  assert.equal(cssSrc.includes('var(--surface-2'), false)
+  assert.equal(cssSrc.includes('min-width: 170px'), false)
+  assert.equal(cssSrc.includes('width: 160px'), false)
+  assert.equal(cssSrc.includes('overflow: hidden !important'), false)
+  assert.ok(cssSrc.includes('#featured-cards {\n  display: grid;'))
+  assert.ok(cssSrc.includes('grid-template-columns: minmax(0, 1fr);'))
+  assert.ok(cssSrc.includes('.voice-bar {'))
+  assert.ok(cssSrc.includes('.chat-inline-panel {'))
+  assert.ok(cssSrc.includes('.vote-banner {'))
+  assert.ok(cssSrc.includes('.player-muted-badge {'))
+  assert.ok(cssSrc.includes('.player-mute-vote-btn {'))
+  assert.ok(cssSrc.includes('.player-row-controls {'))
+  const scoreboardMatch = cssSrc.match(/#room-sidebar \.scoreboard-panel\s*\{([^}]+)\}/)
+  assert.ok(scoreboardMatch, 'style.css must define #room-sidebar .scoreboard-panel')
+  assert.ok(scoreboardMatch[1].includes('overflow-y: auto'), '#room-sidebar .scoreboard-panel must use overflow-y: auto')
+  assert.equal(scoreboardMatch[1].includes('overflow: hidden'), false, '#room-sidebar .scoreboard-panel must not use overflow: hidden')
+
+  const setupStudioSlice = mainSrc.slice(mainSrc.indexOf('function setupStudio('), mainSrc.indexOf('function updateTools('))
+  assert.ok(setupStudioSlice.includes("button('save-review').disabled = false"))
+  assert.ok(setupStudioSlice.includes("button('phase-start').disabled = false"))
+  assert.ok(setupStudioSlice.includes("button('room-settings').disabled = false"))
+
+  const setStudioModeSlice = mainSrc.slice(mainSrc.indexOf('setStudioMode: mode =>'), mainSrc.indexOf('restoreOnlineState:'))
+  assert.ok(setStudioModeSlice.includes("el('vote-banner').hidden = true"))
+})
+
+test('vote UI helpers compute visibility, vote banner state, per-player mute controls, and self-mute UI', () => {
+  const players: RoomPlayer[] = [
+    { id: 'u1', name: '房主猫', online: true, score: 10, guessed: false, muted: false },
+    { id: 'u2', name: '小橘', online: true, score: 6, guessed: false, muted: true },
+    { id: 'u3', name: '旁观者', online: true, score: 0, guessed: false, spectator: true },
+  ]
+  const baseRoom: Pick<RoomState, 'room' | 'phase' | 'artist' | 'players' | 'vote'> = {
+    room: { id: 'ABC234', title: '测试房', mode: 'guess', count: 3, capacity: 8, locked: false, visibility: 'public' },
+    phase: 'drawing',
+    artist: 'u1',
+    players,
+    vote: null,
+  }
+
+  assert.equal(getSelfPlayer(baseRoom, 'u2')?.id, 'u2')
+  assert.equal(getSelfPlayer(baseRoom, 'missing'), undefined)
+  assert.equal(getSelfPlayer(null, 'u1'), undefined)
+  assert.equal(isPlayerMuted(players[1]), true)
+  assert.equal(isPlayerMuted(players[0]), false)
+  assert.equal(isPlayerMuted(undefined), false)
+
+  // Artist during drawing: cannot see skip, CAN see reroll/end/restart
+  assert.deepEqual(getRoomVoteButtonVisibility(baseRoom, 'u1'), {
+    skip: false,
+    reroll: true,
+    end: true,
+    restart: true,
+    skipVoted: false,
+    rerollVoted: false,
+    endVoted: false,
+    restartVoted: false,
+  })
+  // Non-artist guesser during drawing: sees all 4
+  assert.deepEqual(getRoomVoteButtonVisibility(baseRoom, 'u2'), {
+    skip: true,
+    reroll: true,
+    end: true,
+    restart: true,
+    skipVoted: false,
+    rerollVoted: false,
+    endVoted: false,
+    restartVoted: false,
+  })
+  // Spectator sees none
+  assert.deepEqual(getRoomVoteButtonVisibility(baseRoom, 'u3'), {
+    skip: false,
+    reroll: false,
+    end: false,
+    restart: false,
+    skipVoted: false,
+    rerollVoted: false,
+    endVoted: false,
+    restartVoted: false,
+  })
+  // Phase checks: choosing, reveal, lobby, finished, and non-guess mode
+  assert.deepEqual(getRoomVoteButtonVisibility({ ...baseRoom, phase: 'choosing' }, 'u2'), {
+    skip: false,
+    reroll: true,
+    end: true,
+    restart: true,
+    skipVoted: false,
+    rerollVoted: false,
+    endVoted: false,
+    restartVoted: false,
+  })
+  assert.deepEqual(getRoomVoteButtonVisibility({ ...baseRoom, phase: 'reveal' }, 'u2'), {
+    skip: false,
+    reroll: false,
+    end: true,
+    restart: true,
+    skipVoted: false,
+    rerollVoted: false,
+    endVoted: false,
+    restartVoted: false,
+  })
+  assert.deepEqual(getRoomVoteButtonVisibility({ ...baseRoom, phase: 'lobby' }, 'u2'), {
+    skip: false,
+    reroll: false,
+    end: false,
+    restart: false,
+    skipVoted: false,
+    rerollVoted: false,
+    endVoted: false,
+    restartVoted: false,
+  })
+  assert.deepEqual(getRoomVoteButtonVisibility({
+    ...baseRoom,
+    room: { ...baseRoom.room, mode: 'together' },
+  }, 'u2'), {
+    skip: false,
+    reroll: false,
+    end: false,
+    restart: false,
+    skipVoted: false,
+    rerollVoted: false,
+    endVoted: false,
+    restartVoted: false,
+  })
+  // Active vote marks alreadyVoted on matching button
+  assert.equal(getRoomVoteButtonVisibility({
+    ...baseRoom,
+    vote: { kind: 'reroll', action: 'reroll', initiatorId: 'u1', voters: ['u1'], needed: 2 },
+  }, 'u1').rerollVoted, true)
+
+  // formatVoteSummary covers all 7 vote kinds
+  assert.equal(formatVoteSummary({ kind: 'skip' }), '投票跳过')
+  assert.equal(formatVoteSummary({ kind: 'restart' }), '投票重开')
+  assert.equal(formatVoteSummary({ kind: 'reroll' }), '投票换题')
+  assert.equal(formatVoteSummary({ kind: 'end' }), '投票结束对局')
+  assert.equal(formatVoteSummary({ kind: 'kick', targetName: '小橘' }), '投票移出 小橘')
+  assert.equal(formatVoteSummary({ kind: 'mute', targetName: '小橘' }), '投票禁言 小橘')
+  assert.equal(formatVoteSummary({ kind: 'unmute', targetName: '小橘' }), '投票解除禁言 小橘')
+
+  // getVoteBannerState handles hidden, followable, alreadyVoted, and excluded target/artist/spectator
+  assert.equal(getVoteBannerState(baseRoom, 'u1').visible, false)
+  assert.deepEqual(
+    getVoteBannerState({
+      ...baseRoom,
+      vote: { kind: 'mute', action: 'mute', targetId: 'u2', targetName: '小橘', initiatorId: 'u1', voters: ['u1'], needed: 2 },
+    }, 'u3'),
+    {
+      visible: true,
+      kind: 'mute',
+      targetId: 'u2',
+      summary: '投票禁言 小橘',
+      progressText: '1/2 票',
+      count: 1,
+      needed: 2,
+      alreadyVoted: false,
+      canVote: true,
+      buttonLabel: '跟投',
+    },
+  )
+  assert.equal(
+    getVoteBannerState({
+      ...baseRoom,
+      vote: { kind: 'mute', action: 'mute', targetId: 'u2', targetName: '小橘', initiatorId: 'u1', voters: ['u1'], needed: 2 },
+    }, 'u1').buttonLabel,
+    '已投票',
+  )
+  assert.equal(
+    getVoteBannerState({
+      ...baseRoom,
+      vote: { kind: 'mute', action: 'mute', targetId: 'u2', targetName: '小橘', initiatorId: 'u1', voters: ['u1'], needed: 2 },
+    }, 'u2').buttonLabel,
+    '无法参与',
+  )
+  assert.equal(
+    getVoteBannerState({
+      ...baseRoom,
+      vote: { kind: 'skip', action: 'skip', initiatorId: 'u2', voters: ['u2'], needed: 1 },
+    }, 'u1').canVote,
+    false,
+  )
+  assert.equal(
+    getVoteBannerState({
+      ...baseRoom,
+      vote: { kind: 'reroll', action: 'reroll', initiatorId: 'u1', voters: ['u1'], needed: 2 },
+    }, 'u3').buttonLabel,
+    '无法参与',
+  )
+
+  // getPlayerMuteControlState
+  assert.equal(getPlayerMuteControlState(players[0], 'u1', 'u1').isSelf, true)
+  assert.equal(getPlayerMuteControlState(players[0], 'u1', 'u1').canVoteMute, false)
+  assert.deepEqual(
+    getPlayerMuteControlState(players[1], 'u1', 'u1', { kind: 'unmute', targetId: 'u2', voters: ['u1'] }),
+    {
+      isSelf: false,
+      isMuted: true,
+      showMutedBadge: true,
+      canVoteMute: true,
+      voteKind: 'unmute',
+      voteLabel: '解除禁言',
+      voteAlreadyCast: true,
+      canHostMute: true,
+      hostMuteLabel: '房主解禁',
+      hostTargetMuted: false,
+    },
+  )
+  assert.deepEqual(
+    getPlayerMuteControlState(players[0], 'u2', 'u1'),
+    {
+      isSelf: false,
+      isMuted: false,
+      showMutedBadge: false,
+      canVoteMute: true,
+      voteKind: 'mute',
+      voteLabel: '投票禁言',
+      voteAlreadyCast: false,
+      canHostMute: false,
+      hostMuteLabel: '房主禁言',
+      hostTargetMuted: true,
+    },
+  )
+
+  // getSelfMuteUiState
+  assert.deepEqual(
+    getSelfMuteUiState({ online: true, roomJoined: true, selfMuted: true, voiceJoined: true, voiceJoining: false, voiceMuted: false }),
+    {
+      chatDisabled: true,
+      chatPlaceholder: '你已被禁言，暂时无法发言或猜词',
+      voiceJoinDisabled: true,
+      voiceMuteDisabled: true,
+      voiceMuteLabel: '已被禁言',
+      voiceMutedClass: true,
+      shouldForceVoiceMute: true,
+    },
+  )
+  assert.deepEqual(
+    getSelfMuteUiState({ online: true, roomJoined: true, selfMuted: false, voiceJoined: true, voiceJoining: false, voiceMuted: false }),
+    {
+      chatDisabled: false,
+      chatPlaceholder: '猜答案或发弹幕',
+      voiceJoinDisabled: true,
+      voiceMuteDisabled: false,
+      voiceMuteLabel: '静音',
+      voiceMutedClass: false,
+      shouldForceVoiceMute: false,
+    },
+  )
+  assert.deepEqual(
+    getSelfMuteUiState({ online: true, roomJoined: false, selfMuted: false, voiceJoined: false, voiceJoining: false, voiceMuted: false }),
+    {
+      chatDisabled: false,
+      chatPlaceholder: '猜答案或发弹幕',
+      voiceJoinDisabled: true,
+      voiceMuteDisabled: true,
+      voiceMuteLabel: '静音',
+      voiceMutedClass: false,
+      shouldForceVoiceMute: false,
+    },
+  )
+
+  // Missing/empty selfId & viewerId guards
+  for (const emptyId of [undefined, null, ''] as const) {
+    assert.deepEqual(getRoomVoteButtonVisibility(baseRoom, emptyId), {
+      skip: false,
+      reroll: false,
+      end: false,
+      restart: false,
+      skipVoted: false,
+      rerollVoted: false,
+      endVoted: false,
+      restartVoted: false,
+    })
+    assert.deepEqual(getPlayerMuteControlState(players[0], emptyId, 'u1'), {
+      isSelf: false,
+      isMuted: false,
+      showMutedBadge: false,
+      canVoteMute: false,
+      voteKind: 'mute',
+      voteLabel: '投票禁言',
+      voteAlreadyCast: false,
+      canHostMute: false,
+      hostMuteLabel: '房主禁言',
+      hostTargetMuted: true,
+    })
+    assert.deepEqual(getPlayerMuteControlState(players[1], emptyId, 'u1', { kind: 'unmute', targetId: 'u2', voters: ['u1'] }), {
+      isSelf: false,
+      isMuted: true,
+      showMutedBadge: true,
+      canVoteMute: false,
+      voteKind: 'unmute',
+      voteLabel: '解除禁言',
+      voteAlreadyCast: false,
+      canHostMute: false,
+      hostMuteLabel: '房主解禁',
+      hostTargetMuted: false,
+    })
+  }
+
+  // Exact boundary check for self mute/unmute system notices (prevents substring collision)
+  assert.equal(isSelfMuteSystemNotice('猫 已被投票禁言。', '猫'), true)
+  assert.equal(isSelfMuteSystemNotice('猫 已被投票解除禁言。', '猫'), true)
+  assert.equal(isSelfMuteSystemNotice('房主已禁言 猫。', '猫'), true)
+  assert.equal(isSelfMuteSystemNotice('房主已解除 猫 的禁言。', '猫'), true)
+  assert.equal(isSelfMuteSystemNotice('小猫 已被投票禁言。', '猫'), false)
+  assert.equal(isSelfMuteSystemNotice('小猫 已被投票解除禁言。', '猫'), false)
+  assert.equal(isSelfMuteSystemNotice('房主已禁言 小猫。', '猫'), false)
+  assert.equal(isSelfMuteSystemNotice('房主已解除 小猫 的禁言。', '猫'), false)
+  assert.equal(isSelfMuteSystemNotice('房主已禁言 a b。', 'b'), false)
+  assert.equal(isSelfMuteSystemNotice('猫 已被投票禁言。', undefined), false)
+})
