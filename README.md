@@ -54,11 +54,11 @@ docker compose exec -e ADMIN_USERNAME -e ADMIN_PASSWORD moewdoodle \
 
 ## 旧版本
 
-TypeScript 版使用独立的数据库与 Docker 存储卷。旧 Dart 源码可从 Git 提交 `7fb5aaf` 取回。旧 SQLite 文件（例如 `server/data/moewdoodle.db`）和旧卷 `moewdoodle_data` 可独立备份。可先生成独立的迁移副本来验证旧账号、复盘、词库和公告。
+TypeScript 版使用独立的数据库与 Docker 存储卷。旧 Dart 源码可从 Git 提交 `7fb5aaf` 取回。如有旧 SQLite 文件或旧 Compose 卷 `moewdoodle_data` 的备份，可从备份中提取数据库。可先生成独立的迁移副本来验证旧账号、复盘、词库和公告。
 
 ```sh
 npm run build
-node dist/host/main.js import-legacy server/data/moewdoodle.db data/from-flutter.sqlite
+node dist/host/main.js import-legacy /path/to/flutter.db data/from-flutter.sqlite
 DB_PATH=data/from-flutter.sqlite PORT=8081 npm start
 ```
 

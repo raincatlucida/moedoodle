@@ -7,12 +7,3 @@
 /dist/
 /data/
 /coverage/
-
-# 旧版本留下的本地缓存和数据库
-/.dart_tool/
-/android/
-/build/
-/macos/
-/server/.dart_tool/
-/server/data/
-/_backup_godot/
