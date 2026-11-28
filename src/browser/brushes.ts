@@ -25,7 +25,6 @@ function strokeSamples(mark: Mark, width: number, height: number, dense: boolean
   const source = mark.points.map(([x, y, pressure]) => ({
     x: x * width, y: y * height, pressure: mark.pen.pressure === false ? 1 : pressure, distance: 0,
   }))
-  // Extremely long back-and-forth strokes keep each span’s sharpest bend and its endpoint.
   const raw = dense ? [source[0]] : source
   if (dense) {
     for (let from = 0; from < source.length - 1; from += 8) {
@@ -54,7 +53,7 @@ function strokeSamples(mark: Mark, width: number, height: number, dense: boolean
   function lineTo(point: Sample) {
     const previous = samples.at(-1)!
     const length = Math.hypot(point.x - previous.x, point.y - previous.y)
-    if (length < 0.01) {
+    if (length < 0.05) {
       previous.pressure = point.pressure
       return
     }
@@ -68,7 +67,6 @@ function strokeSamples(mark: Mark, width: number, height: number, dense: boolean
     return samples
   }
 
-  // Midpoint quadratics smooth direction and pressure together while keeping the real endpoints.
   for (let index = 1; index < raw.length - 1; index++) {
     const previous = raw[index - 1]
     const control = raw[index]
@@ -107,7 +105,7 @@ function inkPath(samples: Sample[], radii: number[]) {
   const normals = samples.slice(1).map((sample, index) => {
     const dx = sample.x - samples[index].x
     const dy = sample.y - samples[index].y
-    const length = Math.hypot(dx, dy)
+    const length = Math.max(1e-6, Math.hypot(dx, dy))
     return { x: -dy / length, y: dx / length }
   })
 
@@ -137,7 +135,6 @@ function inkPath(samples: Sample[], radii: number[]) {
     path.closePath()
   }
 
-  // Split a sharp reversal into two rounded ribbons. Every ribbon is filled together.
   let start = 0
   for (let index = 1; index < normals.length; index++) {
     const previous = normals[index - 1]
@@ -253,7 +250,6 @@ export function drawStroke(ctx: CanvasRenderingContext2D, mark: Mark, logicalWid
   const { width, height } = ctx.canvas
   const { brush, color } = mark.pen
   const scale = width / logicalWidth
-  // Browser previews have bounded work even when a long stroke repeatedly crosses the board.
   let travel = 0
   for (let index = 1; index < mark.points.length && travel <= 32 * logicalWidth; index++) {
     const before = mark.points[index - 1]

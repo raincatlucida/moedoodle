@@ -1,16 +1,19 @@
 import type { Command, Mark, Pen, Point, RoomEvent } from '../shared/protocol.js'
 import { brushWidths, drawStroke } from './brushes.js'
+import { clampRatio, clampView, toleranceFloodFill } from './canvas-math.js'
 
 const boardWidth = 800
 const boardHeight = 600
+const renderScale = 2
+const canvasWidth = boardWidth * renderScale
+const canvasHeight = boardHeight * renderScale
 const maximumZoom = 4
 const darkPaper = '#172235'
-const lightInk = '#152633'
-const darkInk = '#eaf2ff'
 const maxPoints = 2048
 const batchSize = 64
 const sendInterval = 20
 const ackTimeout = 4000
+const touchCommitDelay = 65
 
 export type Guide = 'none' | 'thirds' | 'symmetry' | 'perspective'
 
@@ -27,6 +30,14 @@ interface Gesture {
   lastSent: number
 }
 
+interface PendingTouch {
+  pointer: number
+  startX: number
+  startY: number
+  point: Point
+  timer: number
+}
+
 interface Pan {
   pointer: number
   startX: number
@@ -35,7 +46,11 @@ interface Pan {
   viewY: number
 }
 
-function makeCanvas(scale = 1) {
+type LocalUndoEntry =
+  | { type: 'mark'; mark: Mark }
+  | { type: 'clear'; marks: Mark[] }
+
+function makeCanvas(scale = renderScale) {
   const canvas = document.createElement('canvas')
   canvas.width = boardWidth * scale
   canvas.height = boardHeight * scale
@@ -49,7 +64,6 @@ function context(canvas: HTMLCanvasElement, willReadFrequently = true) {
 }
 
 function makeId() {
-  // getRandomValues 也支持普通 HTTP 的局域网部署。
   const bytes = crypto.getRandomValues(new Uint8Array(16))
   bytes[6] = (bytes[6] & 15) | 64
   bytes[8] = (bytes[8] & 63) | 128
@@ -57,69 +71,22 @@ function makeId() {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
 }
 
-function clampRatio(value: number) {
-  return Math.round(Math.min(1, Math.max(0, value)) * 10000) / 10000
-}
-
 function floodFill(ctx: CanvasRenderingContext2D, point: Point, color: string, opacity: number) {
   const { width, height } = ctx.canvas
   const x = Math.min(width - 1, Math.floor(point[0] * width))
   const y = Math.min(height - 1, Math.floor(point[1] * height))
   const image = ctx.getImageData(0, 0, width, height)
-  const pixels = new Uint32Array(image.data.buffer)
-  const target = pixels[y * width + x]
-  const source = image.data.subarray((y * width + x) * 4, (y * width + x) * 4 + 4)
-  const baseAlpha = source[3] / 255
-  const alpha = opacity + baseAlpha * (1 - opacity)
-  const blend = (channel: number, previous: number) => Math.round((channel * opacity + previous * baseAlpha * (1 - opacity)) / alpha)
-  const r = Number.parseInt(color.slice(1, 3), 16)
-  const g = Number.parseInt(color.slice(3, 5), 16)
-  const b = Number.parseInt(color.slice(5, 7), 16)
-  // ImageData 的顺序始终为 RGBA，通过同样的字节顺序创建目标像素值。
-  const replacement = new Uint32Array(Uint8Array.of(blend(r, source[0]), blend(g, source[1]), blend(b, source[2]), Math.round(alpha * 255)).buffer)[0]
-  if (target === replacement) return
-
-  const stack = [y * width + x]
-  while (stack.length) {
-    const seed = stack.pop()!
-    if (pixels[seed] !== target) continue
-    const rowStart = Math.floor(seed / width) * width
-    const rowEnd = rowStart + width - 1
-    let left = seed
-    while (left > rowStart && pixels[left - 1] === target) left--
-    let right = seed
-    while (right < rowEnd && pixels[right + 1] === target) right++
-
-    let above = false
-    let below = false
-    for (let pixel = left; pixel <= right; pixel++) {
-      pixels[pixel] = replacement
-      const matchAbove = pixel >= width && pixels[pixel - width] === target
-      if (matchAbove && !above) stack.push(pixel - width)
-      above = matchAbove
-      const matchBelow = pixel < pixels.length - width && pixels[pixel + width] === target
-      if (matchBelow && !below) stack.push(pixel + width)
-      below = matchBelow
-    }
+  if (toleranceFloodFill(image.data, width, height, x, y, color, opacity)) {
+    ctx.putImageData(image, 0, 0)
   }
-  ctx.putImageData(image, 0, 0)
-}
-
-function themedMark(mark: Mark, dark: boolean) {
-  const original = mark.pen.color.toLowerCase()
-  const adaptsToPaper = [lightInk, darkInk, '#101826'].includes(original) && mark.pen.brush !== 'eraser'
-  const color = adaptsToPaper ? (dark ? darkInk : original === darkInk ? lightInk : original) : mark.pen.color
-  return color === mark.pen.color ? mark : { ...mark, pen: { ...mark.pen, color } }
 }
 
 function drawMark(ctx: CanvasRenderingContext2D, mark: Mark) {
-  const points = mark.points
-  if (!points.length) return
+  if (!mark.points.length) return
   if (mark.pen.brush === 'fill') {
-    if (mark.complete) floodFill(ctx, points[0], mark.pen.color, mark.pen.opacity ?? 1)
+    if (mark.complete) floodFill(ctx, mark.points[0], mark.pen.color, mark.pen.opacity ?? 1)
     return
   }
-
   drawStroke(ctx, mark, boardWidth)
 }
 
@@ -129,8 +96,8 @@ function drawGuide(ctx: CanvasRenderingContext2D, guide: Guide) {
   ctx.save()
   ctx.strokeStyle = '#75a3cc'
   ctx.globalAlpha = 0.75
-  ctx.lineWidth = 1
-  ctx.setLineDash([5, 5])
+  ctx.lineWidth = renderScale
+  ctx.setLineDash([5 * renderScale, 5 * renderScale])
   ctx.beginPath()
   if (guide === 'thirds' || guide === 'symmetry') {
     const positions = guide === 'thirds' ? [1 / 3, 2 / 3] : [1 / 2]
@@ -158,18 +125,20 @@ export class DrawingCanvas {
   private readonly settled = context(makeCanvas())
   private readonly marks = new Map<string, Mark>()
   private readonly previews = new Map<string, Preview>()
-  private readonly localRedo: Mark[] = []
+  private readonly localUndo: LocalUndoEntry[] = []
+  private readonly localRedo: LocalUndoEntry[] = []
   private settledCount = 0
   private inkDirty = true
-  private darkCanvas = false
+  private darkPaper = false
   private hover: { x: number; y: number } | undefined
   private penOnly = false
   private gesture: Gesture | undefined
+  private pendingTouch: PendingTouch | undefined
   private pan: Pan | undefined
   private frame: number | undefined
   private networkTimer: number | undefined
   private picker: ((color: string) => void) | undefined
-  private pen: Pen = { brush: 'round', color: '#202430', width: 7 }
+  private pen: Pen = { brush: 'round', color: '#152633', width: 7 }
   private guide: Guide = 'none'
   private zoom = 1
   private viewX = 0
@@ -183,8 +152,8 @@ export class DrawingCanvas {
   private enabled = false
 
   constructor(private readonly canvas: HTMLCanvasElement, private readonly send: (command: Command) => boolean) {
-    canvas.width = boardWidth
-    canvas.height = boardHeight
+    canvas.width = canvasWidth
+    canvas.height = canvasHeight
     this.display = context(canvas, false)
     canvas.style.touchAction = 'none'
     canvas.addEventListener('contextmenu', event => event.preventDefault())
@@ -207,8 +176,9 @@ export class DrawingCanvas {
     if (this.enabled === enabled) return
     this.enabled = enabled
     if (!enabled) {
-      this.picker = undefined
+      this.clearPicker()
       this.hover = undefined
+      this.cancelPendingTouch()
       this.finishGesture(true)
     }
     this.schedule(false)
@@ -216,15 +186,15 @@ export class DrawingCanvas {
 
   setPen(pen: Pen) {
     this.pen = { ...pen }
-    this.picker = undefined
+    this.clearPicker()
     this.schedule(false)
   }
 
-  setDarkCanvas(dark: boolean) {
-    if (this.darkCanvas === dark) return
-    this.darkCanvas = dark
-    this.invalidateSettled()
-    this.schedule()
+  setDarkPaper(dark: boolean) {
+    if (this.darkPaper === dark) return
+    this.darkPaper = dark
+    document.documentElement.dataset.paper = dark ? 'dark' : 'light'
+    this.schedule(false)
   }
 
   setShortcutsEnabled(enabled: boolean) {
@@ -256,6 +226,7 @@ export class DrawingCanvas {
 
   setLocal(local: boolean) {
     if (local === this.local) return
+    this.cancelPendingTouch()
     this.finishGesture(true)
     this.local = local
     this.resetView()
@@ -263,14 +234,29 @@ export class DrawingCanvas {
   }
 
   pickColor(callback: (color: string) => void) {
-    if (this.enabled) this.picker = callback
+    if (!this.enabled) return
+    if (this.picker) {
+      this.clearPicker()
+      return
+    }
+    this.picker = callback
+    this.canvas.classList.add('is-picking')
+    this.schedule(false)
+  }
+
+  private clearPicker() {
+    if (!this.picker) return
+    this.picker = undefined
+    this.canvas.classList.remove('is-picking')
   }
 
   accept(event: RoomEvent) {
     switch (event.type) {
       case 'board':
+        this.cancelPendingTouch()
         this.finishGesture(true, false)
         for (const id of this.previews.keys()) this.removePreview(id)
+        this.localUndo.length = 0
         this.localRedo.length = 0
         this.marks.clear()
         for (const mark of event.marks) this.marks.set(mark.id, structuredClone(mark))
@@ -306,8 +292,18 @@ export class DrawingCanvas {
 
   clear() {
     if (!this.enabled) return
-    if (this.local) this.accept({ type: 'board', marks: [] })
-    else this.send({ type: 'clear' })
+    this.cancelPendingTouch()
+    this.finishGesture(true)
+    if (!this.local) {
+      this.send({ type: 'clear' })
+      return
+    }
+    if (!this.marks.size) return
+    this.localUndo.push({ type: 'clear', marks: structuredClone([...this.marks.values()]) })
+    this.localRedo.length = 0
+    this.marks.clear()
+    this.invalidateSettled()
+    this.schedule()
   }
 
   undo() {
@@ -316,11 +312,19 @@ export class DrawingCanvas {
       this.send({ type: 'undo' })
       return
     }
-    const mark = Array.from(this.marks.values()).at(-1)
-    if (mark) {
-      this.localRedo.push(mark)
-      this.accept({ type: 'remove', id: mark.id })
+    const entry = this.localUndo.pop()
+    if (!entry) return
+    if (entry.type === 'clear') {
+      for (const mark of entry.marks) this.marks.set(mark.id, structuredClone(mark))
+      this.localRedo.push(entry)
+      this.invalidateSettled()
+      this.schedule()
+      return
     }
+    this.marks.delete(entry.mark.id)
+    this.localRedo.push(entry)
+    this.invalidateSettled()
+    this.schedule()
   }
 
   redo() {
@@ -329,16 +333,27 @@ export class DrawingCanvas {
       this.send({ type: 'redo' })
       return
     }
-    const mark = this.localRedo.pop()
-    if (mark) this.accept({ type: 'mark', mark })
+    const entry = this.localRedo.pop()
+    if (!entry) return
+    if (entry.type === 'clear') {
+      this.localUndo.push(entry)
+      this.marks.clear()
+      this.invalidateSettled()
+      this.schedule()
+      return
+    }
+    this.marks.set(entry.mark.id, structuredClone(entry.mark))
+    this.localUndo.push(entry)
+    this.schedule()
   }
 
   setPenOnly(enabled: boolean) {
     this.penOnly = enabled
   }
 
-  nudge(x: number, y: number) {
-    this.setView(this.viewX + x, this.viewY + y)
+  finishActiveStroke() {
+    this.commitPendingTouch()
+    this.finishGesture(false)
   }
 
   snapshot() {
@@ -349,7 +364,7 @@ export class DrawingCanvas {
     const output = makeCanvas(2)
     const rendered = context(output)
     const dark = background === 'dark'
-    for (const mark of this.displayMarks()) drawMark(rendered, themedMark(mark, dark))
+    for (const mark of this.displayMarks()) drawMark(rendered, mark)
     rendered.globalCompositeOperation = 'destination-over'
     rendered.fillStyle = dark ? darkPaper : '#ffffff'
     rendered.fillRect(0, 0, output.width, output.height)
@@ -373,7 +388,7 @@ export class DrawingCanvas {
   }
 
   private invalidateSettled() {
-    this.settled.clearRect(0, 0, boardWidth, boardHeight)
+    this.settled.clearRect(0, 0, canvasWidth, canvasHeight)
     this.settledCount = 0
   }
 
@@ -393,28 +408,28 @@ export class DrawingCanvas {
       while (this.settledCount < ordered.length) {
         const mark = ordered[this.settledCount]
         if (!mark.complete || this.previews.has(mark.id)) break
-        drawMark(this.settled, themedMark(mark, this.darkCanvas))
+        drawMark(this.settled, mark)
         this.settledCount++
       }
-      this.ink.clearRect(0, 0, boardWidth, boardHeight)
+      this.ink.clearRect(0, 0, canvasWidth, canvasHeight)
       this.ink.drawImage(this.settled.canvas, 0, 0)
-      for (let index = this.settledCount; index < ordered.length; index++) drawMark(this.ink, themedMark(ordered[index], this.darkCanvas))
+      for (let index = this.settledCount; index < ordered.length; index++) drawMark(this.ink, ordered[index])
     }
 
-    this.display.clearRect(0, 0, boardWidth, boardHeight)
+    this.display.clearRect(0, 0, canvasWidth, canvasHeight)
     this.display.save()
-    this.display.translate(this.viewX, this.viewY)
+    this.display.translate(this.viewX * renderScale, this.viewY * renderScale)
     this.display.scale(this.zoom, this.zoom)
     this.display.drawImage(this.ink.canvas, 0, 0)
     drawGuide(this.display, this.guide)
     this.display.restore()
 
     if (this.hover && this.enabled && !this.hand && !this.spaceHeld && !this.pan && !this.picker && this.pen.brush !== 'fill') {
-      const radius = Math.min(60, Math.max(2, this.pen.width * brushWidths[this.pen.brush] * this.zoom / 2))
+      const radius = Math.min(60, Math.max(2, this.pen.width * brushWidths[this.pen.brush] * this.zoom / 2)) * renderScale
       this.display.save()
       this.display.beginPath()
-      this.display.arc(this.hover.x, this.hover.y, radius, 0, Math.PI * 2)
-      this.display.lineWidth = 1.2
+      this.display.arc(this.hover.x * renderScale, this.hover.y * renderScale, radius, 0, Math.PI * 2)
+      this.display.lineWidth = 1.2 * renderScale
       this.display.strokeStyle = this.pen.brush === 'eraser' ? '#8d98ad' : this.pen.color
       this.display.globalAlpha = 0.65
       this.display.stroke()
@@ -423,22 +438,25 @@ export class DrawingCanvas {
   }
 
   private viewport(event: Pick<MouseEvent, 'clientX' | 'clientY'>, bounds: DOMRect) {
-    return { x: (event.clientX - bounds.left) * boardWidth / bounds.width,
-      y: (event.clientY - bounds.top) * boardHeight / bounds.height }
+    return {
+      x: (event.clientX - bounds.left) * boardWidth / bounds.width,
+      y: (event.clientY - bounds.top) * boardHeight / bounds.height,
+    }
   }
 
   private point(event: PointerEvent, bounds: DOMRect, pen = this.pen, lastPressure = 1): Point {
     const { x, y } = this.viewport(event, bounds)
-    return [clampRatio((x - this.viewX) / (boardWidth * this.zoom)),
+    return [
+      clampRatio((x - this.viewX) / (boardWidth * this.zoom)),
       clampRatio((y - this.viewY) / (boardHeight * this.zoom)),
-      pen.pressure !== false && event.pointerType === 'pen' && event.type !== 'pointerup' ? clampRatio(event.pressure) : lastPressure]
+      pen.pressure !== false && event.pointerType === 'pen' && event.type !== 'pointerup' ? clampRatio(event.pressure) : lastPressure,
+    ]
   }
 
   private setView(x: number, y: number) {
-    const centerX = boardWidth * (1 - this.zoom) / 2
-    const centerY = boardHeight * (1 - this.zoom) / 2
-    this.viewX = centerX + Math.max(-boardWidth * 0.75, Math.min(boardWidth * 0.75, x - centerX))
-    this.viewY = centerY + Math.max(-boardHeight * 0.75, Math.min(boardHeight * 0.75, y - centerY))
+    const clamped = clampView(x, y, this.zoom, boardWidth, boardHeight)
+    this.viewX = clamped.x
+    this.viewY = clamped.y
     this.schedule(false)
   }
 
@@ -484,17 +502,51 @@ export class DrawingCanvas {
   private touchGeometry() {
     const [first, second] = this.touches.values()
     if (!first || !second) return
-    return { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2,
-      distance: Math.hypot(second.x - first.x, second.y - first.y) }
+    return {
+      x: (first.x + second.x) / 2, y: (first.y + second.y) / 2,
+      distance: Math.hypot(second.x - first.x, second.y - first.y),
+    }
+  }
+
+  private startStroke(pointer: number, pointerType: string, point: Point) {
+    const mark: Mark = { id: makeId(), owner: '', pen: { ...this.pen }, points: [point], complete: false }
+    if (!this.local && !this.send({ type: 'begin', id: mark.id, pen: mark.pen, point })) return
+    this.gesture = { pointer, pointerType, mark, pending: [], lastSent: performance.now() }
+    if (this.local) {
+      this.marks.set(mark.id, mark)
+      this.localUndo.push({ type: 'mark', mark })
+      this.localRedo.length = 0
+    } else this.watchPreview(mark)
+    this.canvas.setPointerCapture(pointer)
+    if (mark.pen.brush === 'fill' && pointerType !== 'touch') this.finishGesture(false)
+    this.schedule()
+  }
+
+  private commitPendingTouch() {
+    const pending = this.pendingTouch
+    if (!pending) return
+    clearTimeout(pending.timer)
+    this.pendingTouch = undefined
+    if (this.enabled && !this.touchNavigation && this.touches.size === 1) {
+      this.startStroke(pending.pointer, 'touch', pending.point)
+    }
+  }
+
+  private cancelPendingTouch() {
+    if (!this.pendingTouch) return
+    clearTimeout(this.pendingTouch.timer)
+    this.pendingTouch = undefined
   }
 
   private readonly pointerDown = (event: PointerEvent) => {
+    const bounds = this.canvas.getBoundingClientRect()
     if (event.pointerType === 'touch') {
       if (this.gesture?.pointerType === 'pen') return
       this.hover = undefined
-      this.touches.set(event.pointerId, this.viewport(event, this.canvas.getBoundingClientRect()))
+      this.touches.set(event.pointerId, this.viewport(event, bounds))
       if (this.touches.size > 1) {
         event.preventDefault()
+        this.cancelPendingTouch()
         this.finishGesture(true)
         if (this.pan) this.finishPan(this.pan.pointer)
         this.touchNavigation = true
@@ -503,11 +555,11 @@ export class DrawingCanvas {
       }
       this.canvas.setPointerCapture(event.pointerId)
     }
-    if (this.gesture || this.pan || ![0, 1, 2].includes(event.button)) return
+    if (this.gesture || this.pendingTouch || this.pan || ![0, 1, 2].includes(event.button)) return
     if (this.hand || this.spaceHeld || event.button !== 0) {
       event.preventDefault()
       this.canvas.focus({ preventScroll: true })
-      const { x, y } = this.viewport(event, this.canvas.getBoundingClientRect())
+      const { x, y } = this.viewport(event, bounds)
       this.pan = { pointer: event.pointerId, startX: x, startY: y, viewX: this.viewX, viewY: this.viewY }
       this.canvas.setPointerCapture(event.pointerId)
       return
@@ -515,15 +567,15 @@ export class DrawingCanvas {
     if (!this.enabled || (this.penOnly && event.pointerType !== 'pen' && !this.picker)) return
     event.preventDefault()
     this.canvas.focus({ preventScroll: true })
-    const point = this.point(event, this.canvas.getBoundingClientRect())
+    const point = this.point(event, bounds)
     if (this.picker) {
       const setColor = this.picker
-      this.picker = undefined
+      this.clearPicker()
       this.paint()
-      const x = Math.min(boardWidth - 1, Math.floor(point[0] * boardWidth))
-      const y = Math.min(boardHeight - 1, Math.floor(point[1] * boardHeight))
+      const x = Math.min(canvasWidth - 1, Math.floor(point[0] * canvasWidth))
+      const y = Math.min(canvasHeight - 1, Math.floor(point[1] * canvasHeight))
       const color = this.ink.getImageData(x, y, 1, 1).data
-      const paper = this.darkCanvas ? [23, 34, 53] : [255, 255, 255]
+      const paper = this.darkPaper ? [23, 34, 53] : [255, 255, 255]
       const opacity = color[3] / 255
       const hex = paper.map((channel, index) =>
         Math.round(channel * (1 - opacity) + color[index] * opacity).toString(16).padStart(2, '0'),
@@ -532,16 +584,14 @@ export class DrawingCanvas {
       return
     }
 
-    const mark: Mark = { id: makeId(), owner: '', pen: { ...this.pen }, points: [point], complete: false }
-    if (!this.local && !this.send({ type: 'begin', id: mark.id, pen: mark.pen, point })) return
-    this.gesture = { pointer: event.pointerId, pointerType: event.pointerType, mark, pending: [], lastSent: performance.now() }
-    if (this.local) {
-      this.marks.set(mark.id, mark)
-      this.localRedo.length = 0
-    } else this.watchPreview(mark)
-    this.canvas.setPointerCapture(event.pointerId)
-    if (mark.pen.brush === 'fill' && event.pointerType !== 'touch') this.finishGesture(false)
-    this.schedule()
+    if (event.pointerType === 'touch' && this.pen.brush !== 'fill') {
+      const pos = this.viewport(event, bounds)
+      const timer = window.setTimeout(() => this.commitPendingTouch(), touchCommitDelay)
+      this.pendingTouch = { pointer: event.pointerId, startX: pos.x, startY: pos.y, point, timer }
+      return
+    }
+
+    this.startStroke(event.pointerId, event.pointerType, point)
   }
 
   private readonly pointerMove = (event: PointerEvent) => {
@@ -562,6 +612,14 @@ export class DrawingCanvas {
           this.setView(current.x - (prior.x - this.viewX) * ratio, current.y - (prior.y - this.viewY) * ratio)
         }
         return
+      }
+      if (this.pendingTouch?.pointer === event.pointerId) {
+        const pos = this.viewport(event, bounds)
+        if (Math.hypot(pos.x - this.pendingTouch.startX, pos.y - this.pendingTouch.startY) > 4) {
+          this.commitPendingTouch()
+        } else {
+          return
+        }
       }
     }
     const pan = this.pan
@@ -585,6 +643,9 @@ export class DrawingCanvas {
   }
 
   private readonly pointerUp = (event: PointerEvent) => {
+    if (this.pendingTouch?.pointer === event.pointerId) {
+      this.commitPendingTouch()
+    }
     if (this.finishTouch(event)) return
     if (this.finishPan(event.pointerId)) return
     const gesture = this.gesture
@@ -594,6 +655,7 @@ export class DrawingCanvas {
   }
 
   private readonly pointerCancel = (event: PointerEvent) => {
+    if (this.pendingTouch?.pointer === event.pointerId) this.cancelPendingTouch()
     if (this.finishTouch(event)) return
     if (this.finishPan(event.pointerId)) return
     if (event.pointerId === this.gesture?.pointer) this.finishGesture(true)
@@ -651,8 +713,11 @@ export class DrawingCanvas {
 
     const { mark } = gesture
     if (this.local) {
-      if (cancel) this.marks.delete(mark.id)
-      else mark.complete = true
+      if (cancel) {
+        this.marks.delete(mark.id)
+        const last = this.localUndo.at(-1)
+        if (last?.type === 'mark' && last.mark.id === mark.id) this.localUndo.pop()
+      } else mark.complete = true
     } else if (notify) {
       const saved = !cancel && this.flush(gesture) && this.send({ type: 'end', id: mark.id })
       if (saved) mark.complete = true
