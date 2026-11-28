@@ -1002,3 +1002,6 @@ dialog [data-close] { min-height: 34px; padding-inline: 12px; }
 .profile-stats strong { color: var(--ink); font-size: 15px; margin-left: 4px; }
 .profile-form { padding: 18px; }
 .checkbox-row { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+
+.featured-mini-card { display: flex; flex-direction: column; gap: 6px; width: 160px; }
+.featured-mini-card .gallery-thumb { width: 100%; height: auto; border-radius: 8px; cursor: pointer; }

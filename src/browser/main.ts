@@ -386,9 +386,36 @@ async function loadHome() {
   const result = await api<{ announcement: string; categories: string[]; featured: Review[]; maxLocalReviews: number }>('home')
   maxLocalReviews = result.maxLocalReviews
   el('featured-shelf').hidden = !result.featured.length
-  el('featured-cards').replaceChildren(...result.featured.slice(0, 12).map(review => {
+  el('featured-cards').replaceChildren(...result.featured.slice(0, 6).map(review => {
     const item = document.createElement('li')
-    item.append(makeButton(review.title, () => { void replay.openCloud(review.id).catch(showError) }, '回放 ' + review.title))
+    item.className = 'featured-mini-card'
+    const thumb = document.createElement('canvas')
+    thumb.className = 'gallery-thumb'
+    thumb.width = 320
+    thumb.height = 240
+    thumb.addEventListener('click', () => { void replay.openCloud(review.id).catch(showError) })
+    const btn = makeButton(review.title, () => { void replay.openCloud(review.id).catch(showError) }, '回放 ' + review.title)
+    btn.className = 'quiet compact-btn'
+    item.append(thumb, btn)
+    void api<{ review: Review & { marks: Mark[] } }>('reviews/' + review.id).then(({ review: full }) => {
+      const tctx = thumb.getContext('2d', { willReadFrequently: true })
+      if (!tctx) return
+      tctx.fillStyle = '#ffffff'
+      tctx.fillRect(0, 0, thumb.width, thumb.height)
+      for (const mark of full.marks) {
+        if (!mark.points.length) continue
+        if (mark.pen.brush === 'fill' && mark.complete) {
+          const x = Math.min(thumb.width - 1, Math.floor(mark.points[0][0] * thumb.width))
+          const y = Math.min(thumb.height - 1, Math.floor(mark.points[0][1] * thumb.height))
+          const img = tctx.getImageData(0, 0, thumb.width, thumb.height)
+          if (toleranceFloodFill(img.data, thumb.width, thumb.height, x, y, mark.pen.color, mark.pen.opacity ?? 1)) {
+            tctx.putImageData(img, 0, 0)
+          }
+          continue
+        }
+        drawStroke(tctx, mark, 800)
+      }
+    }).catch(() => undefined)
     return item
   }))
   renderAnnouncement(el('announcement'), result.announcement)

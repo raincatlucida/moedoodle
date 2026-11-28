@@ -519,6 +519,7 @@ export function createHost(options: HostOptions) {
       z.object({ type: z.literal('account-remove'), id: z.uuid() }),
       z.object({ type: z.literal('email-verify'), id: z.uuid(), enabled: z.boolean() }),
       z.object({ type: z.literal('ban'), id: z.uuid(), enabled: z.boolean() }),
+      z.object({ type: z.literal('user-batch-ban'), ids: z.array(z.uuid()).min(1).max(200), enabled: z.boolean() }),
       z.object({ type: z.literal('review-remove'), id: numericId }),
       z.object({ type: z.literal('feature'), id: numericId, enabled: z.boolean() }),
       wordEntry.extend({ type: z.literal('word-add'), category }),
@@ -581,6 +582,19 @@ export function createHost(options: HostOptions) {
             if (client.user.id === action.id && !store.authenticate(client.token)) {
               client.room?.remove(action.id, '账号已封禁')
               socket.close(4003, 'session ended')
+            }
+          }
+        }
+        break
+      case 'user-batch-ban':
+        for (const id of action.ids) {
+          store.setBan(id, action.enabled)
+          if (action.enabled) {
+            for (const [socket, client] of clients) {
+              if (client.user.id === id && !store.authenticate(client.token)) {
+                client.room?.remove(id, '账号已封禁')
+                socket.close(4003, 'session ended')
+              }
             }
           }
         }

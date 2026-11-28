@@ -369,9 +369,21 @@ export function setupAdmin(host: AdminHost) {
     roleSelect.value = userRoleFilter
     roleSelect.addEventListener('change', () => { userRoleFilter = roleSelect.value; renderUsersTable(container) })
 
+    const selectedUserIds = new Set<string>()
+    const batchBanBtn = makeButton('批量封禁', () => {
+      if (!selectedUserIds.size) return
+      void manage({ type: 'user-batch-ban', ids: [...selectedUserIds], enabled: true }).catch(showError)
+    })
+    const batchUnbanBtn = makeButton('批量解封', () => {
+      if (!selectedUserIds.size) return
+      void manage({ type: 'user-batch-ban', ids: [...selectedUserIds], enabled: false }).catch(showError)
+    })
+    batchBanBtn.disabled = true
+    batchUnbanBtn.disabled = true
+
     const countSpan = document.createElement('span')
     countSpan.textContent = `显示 ${filtered.length} / ${managedUsers.length} 位成员`
-    toolbar.append(searchInput, roleSelect, countSpan)
+    toolbar.append(searchInput, roleSelect, countSpan, batchBanBtn, batchUnbanBtn)
 
     const tableWrap = document.createElement('div')
     tableWrap.className = 'admin-table-wrap'
@@ -379,6 +391,27 @@ export function setupAdmin(host: AdminHost) {
     table.className = 'admin-table'
     const thead = document.createElement('thead')
     const headRow = document.createElement('tr')
+    const checkAllUsers = document.createElement('input')
+    checkAllUsers.type = 'checkbox'
+    const userChecks: HTMLInputElement[] = []
+    const syncUserSel = () => {
+      const count = selectedUserIds.size
+      batchBanBtn.disabled = !count
+      batchUnbanBtn.disabled = !count
+      batchBanBtn.textContent = count ? `批量封禁 (${count})` : '批量封禁'
+      batchUnbanBtn.textContent = count ? `批量解封 (${count})` : '批量解封'
+    }
+    checkAllUsers.addEventListener('change', () => {
+      selectedUserIds.clear()
+      for (const cb of userChecks) {
+        cb.checked = checkAllUsers.checked
+        if (cb.checked) selectedUserIds.add(cb.value)
+      }
+      syncUserSel()
+    })
+    const thUCheck = document.createElement('th')
+    thUCheck.append(checkAllUsers)
+    headRow.append(thUCheck)
     for (const col of ['昵称', '用户名', '身份', '积分 / 花', '对局数', '注册时间', '上次登录', '状态', '操作']) {
       const th = document.createElement('th')
       th.textContent = col
@@ -390,6 +423,20 @@ export function setupAdmin(host: AdminHost) {
     const tbody = document.createElement('tbody')
     for (const account of filtered) {
       const tr = document.createElement('tr')
+      const tdUCheck = document.createElement('td')
+      if (account.role !== 'admin') {
+        const cb = document.createElement('input')
+        cb.type = 'checkbox'
+        cb.value = account.id
+        cb.addEventListener('change', () => {
+          if (cb.checked) selectedUserIds.add(account.id)
+          else selectedUserIds.delete(account.id)
+          checkAllUsers.checked = userChecks.length > 0 && selectedUserIds.size === userChecks.length
+          syncUserSel()
+        })
+        userChecks.push(cb)
+        tdUCheck.append(cb)
+      }
       const tdName = document.createElement('td')
       tdName.textContent = account.name
       const tdUser = document.createElement('td')
@@ -427,7 +474,7 @@ export function setupAdmin(host: AdminHost) {
         }))
       }
       tdAct.append(actWrap)
-      tr.append(tdName, tdUser, tdRole, tdScore, tdGames, tdCreated, tdLogin, tdStatus, tdAct)
+      tr.append(tdUCheck, tdName, tdUser, tdRole, tdScore, tdGames, tdCreated, tdLogin, tdStatus, tdAct)
       tbody.append(tr)
     }
     if (!filtered.length) {
@@ -589,7 +636,17 @@ export function setupAdmin(host: AdminHost) {
       batchFeatureBtn.disabled = true
       batchUnfeatureBtn.disabled = true
       batchDeleteBtn.disabled = true
-      toolbar.append(document.createTextNode(`共 ${data.reviews.length} 条投稿与精选`), batchFeatureBtn, batchUnfeatureBtn, batchDeleteBtn)
+      const selectPendingBtn = makeButton('全选待审核', () => {
+        selectedIds.clear()
+        for (const cb of rowChecks) {
+          const isPending = cb.dataset.pending === '1'
+          cb.checked = isPending
+          if (isPending) selectedIds.add(Number(cb.value))
+        }
+        checkAll.checked = rowChecks.length > 0 && selectedIds.size === rowChecks.length
+        syncSel()
+      })
+      toolbar.append(document.createTextNode(`共 ${data.reviews.length} 条投稿与精选`), selectPendingBtn, batchFeatureBtn, batchUnfeatureBtn, batchDeleteBtn)
 
       const tableWrap = document.createElement('div')
       tableWrap.className = 'admin-table-wrap'
@@ -634,6 +691,7 @@ export function setupAdmin(host: AdminHost) {
         const cb = document.createElement('input')
         cb.type = 'checkbox'
         cb.value = String(review.id)
+        cb.dataset.pending = review.featured ? '0' : '1'
         cb.addEventListener('change', () => {
           if (cb.checked) selectedIds.add(review.id)
           else selectedIds.delete(review.id)
