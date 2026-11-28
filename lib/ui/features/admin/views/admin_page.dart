@@ -34,7 +34,7 @@ class _AdminPageState extends State<AdminPage>
   @override
   void initState() {
     super.initState();
-    _tabCtrl = TabController(length: 5, vsync: this);
+    _tabCtrl = TabController(length: 6, vsync: this);
     _refresh();
   }
 
@@ -189,6 +189,7 @@ class _AdminPageState extends State<AdminPage>
             Tab(icon: Icon(Icons.people_rounded), text: '用户管理'),
             Tab(icon: Icon(Icons.library_books_rounded), text: '云端词库'),
             Tab(icon: Icon(Icons.play_circle_outline_rounded), text: '复盘与精选'),
+            Tab(icon: Icon(Icons.storage_rounded), text: '数据管理'),
             Tab(icon: Icon(Icons.tune_rounded), text: '服务配置'),
           ],
         ),
@@ -253,6 +254,7 @@ class _AdminPageState extends State<AdminPage>
                           _buildUsersTab(),
                           _buildWordsTab(),
                           _buildReviewsTab(),
+                          _buildDataTab(),
                           _buildSettingsTab(),
                         ],
                       ),
@@ -305,6 +307,8 @@ class _AdminPageState extends State<AdminPage>
         final username = u['username'] as String;
         final isAdmin = u['role'] == 'admin';
         final banned = u['banned'] == true;
+        final email = (u['email'] as String?) ?? '';
+        final emailVerified = u['emailVerified'] == true;
         return Card(
           margin: const EdgeInsets.only(bottom: 10),
           child: ListTile(
@@ -313,11 +317,20 @@ class _AdminPageState extends State<AdminPage>
             ),
             title: Text('${u['nickname']} (@$username)'),
             subtitle: Text(
-              '${isAdmin ? '管理员' : '普通用户'} · ${banned ? '已封禁' : '正常'}',
+              '${isAdmin ? '管理员' : '普通用户'} · ${banned ? '已封禁' : '正常'}'
+              '${email.isNotEmpty ? ' · $email(${emailVerified ? '已验证' : '未验证'})' : ' · 未绑定邮箱'}',
             ),
             trailing: Wrap(
               spacing: 8,
               children: [
+                OutlinedButton(
+                  onPressed: () async {
+                    await widget.cloudService
+                        .adminSetEmailVerified(username, !emailVerified);
+                    _refresh();
+                  },
+                  child: Text(emailVerified ? '取消邮箱验证' : '标记已验证'),
+                ),
                 OutlinedButton(
                   onPressed: () async {
                     await widget.cloudService
@@ -333,6 +346,15 @@ class _AdminPageState extends State<AdminPage>
                   },
                   child: Text(banned ? '解封' : '封禁'),
                 ),
+                if (!isAdmin)
+                  IconButton(
+                    tooltip: '注销用户',
+                    icon: const Icon(Icons.delete_outline_rounded),
+                    onPressed: () async {
+                      await widget.cloudService.adminDeleteUser(username);
+                      _refresh();
+                    },
+                  ),
               ],
             ),
           ),
@@ -503,8 +525,11 @@ class _AdminPageState extends State<AdminPage>
                 const SizedBox(height: 8),
                 TextField(
                   controller: _noticeCtrl,
+                  minLines: 3,
+                  maxLines: 6,
                   decoration: const InputDecoration(
-                    labelText: '主页常驻公告（留空不显示）',
+                    labelText: '主页常驻公告（支持 Markdown，留空不显示）',
+                    hintText: '支持 # 标题、**粗体**、*斜体*、- 列表、`代码`',
                   ),
                 ),
                 const SizedBox(height: 16),
@@ -531,6 +556,127 @@ class _AdminPageState extends State<AdminPage>
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildDataTab() {
+    final dbBytes = (_overview['dbSizeBytes'] as num?)?.toInt() ?? 0;
+    final dbKb = (dbBytes / 1024).toStringAsFixed(1);
+    return ListView(
+      padding: const EdgeInsets.all(14),
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '数据库与存储概览',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 10),
+                Text('SQLite 数据库体积：$dbKb KB'),
+                Text('单人练习复盘：${_overview['soloReviews'] ?? 0} 条'),
+                Text('多人对局复盘：${_overview['multiReviews'] ?? 0} 条'),
+                Text('精选画作：${_overview['featuredReviews'] ?? 0} 条'),
+                Text('云端词库：${_overview['totalWords'] ?? 0} 条'),
+                Text('对局日志：${_overview['totalMatches'] ?? 0} 条'),
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: () => _confirmCleanup(
+                        'non_featured_reviews',
+                        '确认清理所有非精选复盘记录？精选画作将保留。',
+                      ),
+                      icon: const Icon(Icons.cleaning_services_rounded),
+                      label: const Text('清理非精选复盘'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => _confirmCleanup(
+                        'match_logs',
+                        '确认清空所有历史对局日志？',
+                      ),
+                      icon: const Icon(Icons.delete_outline_rounded),
+                      label: const Text('清空对局日志'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => _confirmCleanup(
+                        'all_reviews',
+                        '确认清空全部云端复盘记录（含精选）？此操作不可恢复。',
+                      ),
+                      icon: const Icon(Icons.delete_forever_rounded),
+                      label: const Text('清空全部复盘'),
+                    ),
+                    FilledButton.icon(
+                      onPressed: _showExportSnapshotDialog,
+                      icon: const Icon(Icons.download_rounded),
+                      label: const Text('导出数据快照 (JSON)'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _confirmCleanup(String mode, String prompt) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('数据清理确认'),
+        content: Text(prompt),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('确认清理'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final deleted = await widget.cloudService.cleanupAdminData(mode);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已清理 $deleted 条记录')),
+    );
+    _refresh();
+  }
+
+  Future<void> _showExportSnapshotDialog() async {
+    final jsonText = await widget.cloudService.exportAdminData();
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('服务端数据快照 (JSON)'),
+        content: SizedBox(
+          width: 560,
+          height: 360,
+          child: SingleChildScrollView(
+            child: SelectableText(
+              jsonText,
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
     );
   }
 }

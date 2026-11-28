@@ -152,7 +152,9 @@ class _SketchCanvasState extends State<SketchCanvas> {
           child: Focus(
             focusNode: _focusNode,
             onKeyEvent: (_, event) {
-              if (!widget.interactive || widget.onViewportChanged == null) {
+              if (!widget.interactive ||
+                  widget.onViewportChanged == null ||
+                  !_focusNode.hasPrimaryFocus) {
                 return KeyEventResult.ignored;
               }
               if (event.logicalKey == LogicalKeyboardKey.space) {

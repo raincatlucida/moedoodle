@@ -3,7 +3,6 @@ import 'dart:math';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../../../../data/repositories/brush_settings_repository.dart';
 import '../../../../data/repositories/review_history_repository.dart';
@@ -13,6 +12,7 @@ import '../../../../data/services/ipv4_match_service.dart';
 import '../../../../domain/models/match_state.dart';
 import '../../../../domain/models/review_session.dart';
 import '../../../core/app_theme.dart';
+import '../../../core/simple_markdown_view.dart';
 import '../../../core/web_keep_alive.dart';
 import '../../admin/views/admin_page.dart';
 import '../../studio/view_models/studio_view_model.dart';
@@ -43,9 +43,6 @@ class _HomePageState extends State<HomePage> {
   BrushSettingsData _settings = const BrushSettingsData();
   int _artworkIndex = 0;
   Timer? _artworkTimer;
-  final FocusNode _keyboardFocusNode = FocusNode();
-  String _debugKeyBuffer = '';
-  bool _launchingDebugMatch = false;
   CloudHomeFeed _homeFeed = const CloudHomeFeed();
 
   @override
@@ -188,44 +185,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     _artworkTimer?.cancel();
-    _keyboardFocusNode.dispose();
     super.dispose();
-  }
-
-  Future<void> _enterDebugMultiplayer() async {
-    if (_launchingDebugMatch) return;
-    _launchingDebugMatch = true;
-    var port = _settings.customPort;
-    try {
-      try {
-        await widget.matchService.host(port);
-      } catch (_) {
-        port = port < 65535 ? port + 1 : 17777;
-        await widget.matchService.host(port);
-      }
-      final bot = Ipv4MatchService();
-      await bot.join(Ipv4Endpoint(host: '127.0.0.1', port: port));
-      bot.send({'type': 'hello', 'name': '调试机器人'});
-      if (!mounted) {
-        await bot.dispose();
-        return;
-      }
-      await _openStudio(
-        StudioMode.multiplayer,
-        matchConfig: const MatchConfig(maxPlayers: 8, rounds: 2, drawSeconds: 60),
-      );
-      await bot.dispose();
-      await widget.matchService.disconnect();
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('进入调试多人模式失败：$e')),
-        );
-      }
-      await widget.matchService.disconnect();
-    } finally {
-      _launchingDebugMatch = false;
-    }
   }
 
   Future<void> _openStudio(
@@ -748,6 +708,47 @@ class _HomePageState extends State<HomePage> {
     passCtrl.dispose();
   }
 
+  Future<void> _showLeaderboardDialog() async {
+    final rows = await widget.cloudService.fetchLeaderboard();
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('🏆 全站积分与小红花榜'),
+        content: SizedBox(
+          width: 420,
+          height: 360,
+          child: rows.isEmpty
+              ? const Center(child: Text('暂无排行数据，快去开一局吧～'))
+              : ListView.separated(
+                  itemCount: rows.length,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (_, i) {
+                    final r = rows[i];
+                    return ListTile(
+                      leading: CircleAvatar(
+                        child: Text('${i + 1}'),
+                      ),
+                      title: Text('${r['nickname'] ?? r['username']}'),
+                      subtitle: Text('@${r['username']}'),
+                      trailing: Text(
+                        '${r['totalScore'] ?? 0} 分 · 🌸 ${r['flowersReceived'] ?? 0}',
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                    );
+                  },
+                ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _showSettingsDialog() async {
     final nameCtrl = TextEditingController(text: _settings.displayName);
     final portCtrl = TextEditingController(text: _settings.customPort.toString());
@@ -838,24 +839,7 @@ class _HomePageState extends State<HomePage> {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
 
-    return KeyboardListener(
-      focusNode: _keyboardFocusNode,
-      autofocus: true,
-      onKeyEvent: (event) {
-        if (event is! KeyDownEvent) return;
-        final ch = event.character?.toLowerCase();
-        if (ch == null || ch.isEmpty) return;
-        _debugKeyBuffer = (_debugKeyBuffer + ch);
-        if (_debugKeyBuffer.length > 10) {
-          _debugKeyBuffer =
-              _debugKeyBuffer.substring(_debugKeyBuffer.length - 10);
-        }
-        if (_debugKeyBuffer.endsWith('debug')) {
-          _debugKeyBuffer = '';
-          _enterDebugMultiplayer();
-        }
-      },
-      child: Scaffold(
+    return Scaffold(
       body: Stack(
         fit: StackFit.expand,
         children: [
@@ -1007,6 +991,16 @@ class _HomePageState extends State<HomePage> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 IconButton(
+                  tooltip: '全站积分榜',
+                  style: IconButton.styleFrom(
+                    backgroundColor:
+                        colorScheme.surfaceContainerHigh.withValues(alpha: 0.78),
+                  ),
+                  icon: const Icon(Icons.emoji_events_rounded, size: 18),
+                  onPressed: _showLeaderboardDialog,
+                ),
+                const SizedBox(width: 8),
+                IconButton(
                   tooltip: '切换明暗界面',
                   style: IconButton.styleFrom(
                     backgroundColor:
@@ -1086,16 +1080,45 @@ class _HomePageState extends State<HomePage> {
             Positioned(
               top: 18,
               left: 20,
-              child: ActionChip(
-                avatar: Icon(
-                  Icons.campaign_rounded,
-                  size: 16,
-                  color: colorScheme.primary,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(
+                  maxWidth: 420,
+                  maxHeight: 220,
                 ),
-                label: Text(_homeFeed.notice),
-                backgroundColor:
-                    colorScheme.surfaceContainerHigh.withValues(alpha: 0.85),
-                onPressed: _loadHomeFeed,
+                child: Material(
+                  color: colorScheme.surfaceContainerHigh.withValues(alpha: 0.88),
+                  borderRadius: BorderRadius.circular(18),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(18),
+                    onTap: _loadHomeFeed,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                      child: SingleChildScrollView(
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.only(top: 2),
+                              child: Icon(
+                                Icons.campaign_rounded,
+                                size: 17,
+                                color: colorScheme.primary,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: SimpleMarkdownView(
+                                data: _homeFeed.notice,
+                                compact: true,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               ),
             ),
           Positioned(
@@ -1181,7 +1204,6 @@ class _HomePageState extends State<HomePage> {
             ),
           ),
         ],
-      ),
       ),
     );
   }

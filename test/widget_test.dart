@@ -9,6 +9,7 @@ import 'package:moewdoodle/data/services/ipv4_match_service.dart';
 import 'package:moewdoodle/domain/models/stroke.dart';
 import 'package:moewdoodle/ui/core/app_theme.dart';
 import 'package:moewdoodle/ui/core/image_exporter.dart';
+import 'package:moewdoodle/ui/core/simple_markdown_view.dart';
 import 'package:moewdoodle/ui/features/studio/view_models/studio_view_model.dart';
 import 'package:moewdoodle/ui/features/studio/views/studio_page.dart';
 
@@ -120,5 +121,21 @@ void main() {
     expect(await file.exists(), isTrue);
     expect(await file.length(), greaterThan(100));
     await file.delete();
+  });
+
+  testWidgets('SimpleMarkdownView renders headings, bold, and bullet lists',
+      (WidgetTester tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: SimpleMarkdownView(
+            data: '# 欢迎来到喵朵朵\n- 支持 **Markdown** 公告\n> 开心画画',
+          ),
+        ),
+      ),
+    );
+    expect(find.textContaining('欢迎来到喵朵朵'), findsOneWidget);
+    expect(find.textContaining('Markdown'), findsOneWidget);
+    expect(find.textContaining('开心画画'), findsOneWidget);
   });
 }

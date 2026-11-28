@@ -135,6 +135,16 @@ class MoewDoodleCloudServer {
     if (!cols.contains('banned')) {
       _db.execute('ALTER TABLE users ADD COLUMN banned INTEGER NOT NULL DEFAULT 0');
     }
+    for (final col in const [
+      "ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''",
+      'ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0',
+      "ALTER TABLE users ADD COLUMN verification_token TEXT NOT NULL DEFAULT ''",
+      'ALTER TABLE users ADD COLUMN verification_expires INTEGER NOT NULL DEFAULT 0',
+    ]) {
+      try {
+        _db.execute(col);
+      } catch (_) {}
+    }
 
     _db.execute('''
       CREATE TABLE IF NOT EXISTS sessions (
@@ -179,6 +189,14 @@ class MoewDoodleCloudServer {
         created_at INTEGER NOT NULL
       );
     ''');
+    for (final col in const [
+      'ALTER TABLE users ADD COLUMN total_score INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE users ADD COLUMN flowers_received INTEGER NOT NULL DEFAULT 0',
+    ]) {
+      try {
+        _db.execute(col);
+      } catch (_) {}
+    }
 
     final defaults = {
       'max_solo_reviews': '20',
@@ -524,6 +542,153 @@ class MoewDoodleCloudServer {
         return;
       }
 
+      if (req.method == 'POST' && path == '/api/user/bind-email') {
+        final user = _authenticate(_bearerToken(req));
+        if (user == null || (user['username'] as String).startsWith('guest_')) {
+          await _sendJson(req.response, 401, {'error': '请先登录正式账号'});
+          return;
+        }
+        final body = await _readJsonBody(req);
+        final email = (body['email'] as String? ?? '').trim().toLowerCase();
+        final valid = RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(email);
+        if (!valid) {
+          await _sendJson(req.response, 400, {'error': '邮箱格式不正确'});
+          return;
+        }
+        final token = _randomHex(16);
+        final expires =
+            DateTime.now().add(const Duration(minutes: 30)).millisecondsSinceEpoch;
+        _db.execute(
+          'UPDATE users SET email = ?, email_verified = 0, verification_token = ?, verification_expires = ? WHERE username = ?',
+          [email, token, expires, user['username']],
+        );
+        await _sendJson(req.response, 200, {
+          'ok': true,
+          'email': email,
+          'emailVerified': false,
+          'status': 'pending_smtp_integration',
+        });
+        return;
+      }
+
+      if (req.method == 'POST' &&
+          path == '/api/user/request-email-verification') {
+        final user = _authenticate(_bearerToken(req));
+        if (user == null || (user['username'] as String).startsWith('guest_')) {
+          await _sendJson(req.response, 401, {'error': '请先登录正式账号'});
+          return;
+        }
+        final row = _db.select(
+          'SELECT email, email_verified FROM users WHERE username = ?',
+          [user['username']],
+        ).firstOrNull;
+        final email = (row?['email'] as String?) ?? '';
+        if (email.isEmpty) {
+          await _sendJson(req.response, 400, {'error': '请先绑定邮箱'});
+          return;
+        }
+        final token = _randomHex(16);
+        final expires =
+            DateTime.now().add(const Duration(minutes: 30)).millisecondsSinceEpoch;
+        _db.execute(
+          'UPDATE users SET verification_token = ?, verification_expires = ? WHERE username = ?',
+          [token, expires, user['username']],
+        );
+        await _sendJson(req.response, 200, {
+          'ok': true,
+          'email': email,
+          'status': 'pending_smtp_integration',
+        });
+        return;
+      }
+
+      if (req.method == 'POST' && path == '/api/user/verify-email') {
+        final user = _authenticate(_bearerToken(req));
+        if (user == null) {
+          await _sendJson(req.response, 401, {'error': '请先登录'});
+          return;
+        }
+        final body = await _readJsonBody(req);
+        final inputToken = (body['token'] as String? ?? '').trim();
+        final row = _db.select(
+          'SELECT verification_token, verification_expires FROM users WHERE username = ?',
+          [user['username']],
+        ).firstOrNull;
+        final storedToken = (row?['verification_token'] as String?) ?? '';
+        final expires = (row?['verification_expires'] as int?) ?? 0;
+        final now = DateTime.now().millisecondsSinceEpoch;
+        if (inputToken.isEmpty ||
+            storedToken.isEmpty ||
+            inputToken != storedToken ||
+            now > expires) {
+          await _sendJson(req.response, 400, {'error': '验证码无效或已过期'});
+          return;
+        }
+        _db.execute(
+          "UPDATE users SET email_verified = 1, verification_token = '', verification_expires = 0 WHERE username = ?",
+          [user['username']],
+        );
+        await _sendJson(req.response, 200, {'ok': true, 'emailVerified': true});
+        return;
+      }
+
+      if (req.method == 'POST' && path == '/api/user/change-password') {
+        final user = _authenticate(_bearerToken(req));
+        if (user == null || (user['username'] as String).startsWith('guest_')) {
+          await _sendJson(req.response, 401, {'error': '请先登录正式账号'});
+          return;
+        }
+        final body = await _readJsonBody(req);
+        final oldPassword = (body['oldPassword'] as String? ?? '');
+        final newPassword = (body['newPassword'] as String? ?? '');
+        if (newPassword.length < 4) {
+          await _sendJson(req.response, 400, {'error': '新密码至少需要 4 位'});
+          return;
+        }
+        final row = _db.select(
+          'SELECT salt, password_hash FROM users WHERE username = ?',
+          [user['username']],
+        ).firstOrNull;
+        if (row == null ||
+            _hashPassword(oldPassword, row['salt'] as String) !=
+                row['password_hash']) {
+          await _sendJson(req.response, 403, {'error': '原密码不正确'});
+          return;
+        }
+        final newSalt = _randomHex(16);
+        final newHash = _hashPassword(newPassword, newSalt);
+        _db.execute(
+          'UPDATE users SET salt = ?, password_hash = ? WHERE username = ?',
+          [newSalt, newHash, user['username']],
+        );
+        if (body['revokeOtherSessions'] == true) {
+          _db.execute(
+            'DELETE FROM sessions WHERE username = ? AND token != ?',
+            [user['username'], _bearerToken(req) ?? ''],
+          );
+        }
+        await _sendJson(req.response, 200, {'ok': true});
+        return;
+      }
+
+      if (req.method == 'GET' && path == '/api/leaderboard') {
+        final rows = _db.select(
+          'SELECT username, nickname, total_score, flowers_received FROM users WHERE is_banned = 0 ORDER BY total_score DESC, flowers_received DESC LIMIT 20',
+        );
+        await _sendJson(req.response, 200, {
+          'leaderboard': [
+            for (final r in rows)
+              {
+                'username': r['username'],
+                'nickname': r['nickname'],
+                'totalScore': r['total_score'],
+                'flowersReceived': r['flowers_received'],
+              },
+          ],
+        });
+        return;
+      }
+
       if (req.method == 'GET' && path == '/api/rooms') {
         final list = _rooms.values
             .where((r) => r.members.isNotEmpty || r.phase == 'lobby')
@@ -654,6 +819,25 @@ class MoewDoodleCloudServer {
           _db.select('SELECT COUNT(*) AS c FROM cloud_reviews').first['c']
                   as int? ??
               0;
+      final soloReviews = _db
+              .select("SELECT COUNT(*) AS c FROM cloud_reviews WHERE mode = 'solo'")
+              .first['c'] as int? ??
+          0;
+      final multiReviews = _db
+              .select("SELECT COUNT(*) AS c FROM cloud_reviews WHERE mode = 'multiplayer'")
+              .first['c'] as int? ??
+          0;
+      final featuredReviews = _db
+              .select('SELECT COUNT(*) AS c FROM cloud_reviews WHERE featured = 1')
+              .first['c'] as int? ??
+          0;
+      var dbSizeBytes = 0;
+      try {
+        final dbFile = File('server/data/moewdoodle.db');
+        if (dbFile.existsSync()) {
+          dbSizeBytes = dbFile.lengthSync();
+        }
+      } catch (_) {}
       final onlinePlayers =
           _rooms.values.fold<int>(0, (sum, r) => sum + r.members.length);
       await _sendJson(req.response, 200, {
@@ -663,8 +847,59 @@ class MoewDoodleCloudServer {
         'totalWords': totalWords,
         'totalMatches': totalMatches,
         'totalReviews': totalReviews,
+        'soloReviews': soloReviews,
+        'multiReviews': multiReviews,
+        'featuredReviews': featuredReviews,
+        'dbSizeBytes': dbSizeBytes,
         'uptimeSeconds': DateTime.now().difference(_startedAt).inSeconds,
         'rooms': _rooms.values.map((r) => r.toSummaryJson()).toList(),
+      });
+      return;
+    }
+
+    if (req.method == 'POST' && path == '/api/admin/data/cleanup') {
+      final body = await _readJsonBody(req);
+      final mode = (body['mode'] as String? ?? '').trim();
+      var deleted = 0;
+      if (mode == 'non_featured_reviews') {
+        final before = _db
+                .select('SELECT COUNT(*) AS c FROM cloud_reviews WHERE featured = 0')
+                .first['c'] as int? ??
+            0;
+        _db.execute('DELETE FROM cloud_reviews WHERE featured = 0');
+        deleted = before;
+      } else if (mode == 'all_reviews') {
+        final before = _db
+                .select('SELECT COUNT(*) AS c FROM cloud_reviews')
+                .first['c'] as int? ??
+            0;
+        _db.execute('DELETE FROM cloud_reviews');
+        deleted = before;
+      } else if (mode == 'match_logs') {
+        final before = _db
+                .select('SELECT COUNT(*) AS c FROM match_logs')
+                .first['c'] as int? ??
+            0;
+        _db.execute('DELETE FROM match_logs');
+        deleted = before;
+      } else {
+        await _sendJson(req.response, 400, {'error': '未知清理类型'});
+        return;
+      }
+      await _sendJson(req.response, 200, {'ok': true, 'deleted': deleted});
+      return;
+    }
+
+    if (req.method == 'GET' && path == '/api/admin/data/export') {
+      final words = _db.select('SELECT id, word, category, created_at FROM word_bank ORDER BY id ASC');
+      final logs = _db.select('SELECT id, room_code, title, player_count, winner, created_at FROM match_logs ORDER BY id DESC LIMIT 200');
+      final reviews = _db.select('SELECT id, mode, word, author, room_code, featured, created_at FROM cloud_reviews ORDER BY id DESC LIMIT 200');
+      await _sendJson(req.response, 200, {
+        'exportedAt': DateTime.now().toIso8601String(),
+        'settings': _loadSettings(),
+        'words': [for (final w in words) Map<String, dynamic>.from(w)],
+        'matchLogs': [for (final l in logs) Map<String, dynamic>.from(l)],
+        'reviews': [for (final r in reviews) Map<String, dynamic>.from(r)],
       });
       return;
     }
@@ -757,7 +992,7 @@ class MoewDoodleCloudServer {
 
     if (req.method == 'GET' && path == '/api/admin/users') {
       final rows = _db.select(
-        'SELECT id, username, nickname, role, banned, created_at FROM users ORDER BY id ASC',
+        'SELECT id, username, nickname, role, banned, email, email_verified, total_score, flowers_received, created_at FROM users ORDER BY id ASC',
       );
       await _sendJson(req.response, 200, {
         'users': [
@@ -768,10 +1003,50 @@ class MoewDoodleCloudServer {
               'nickname': r['nickname'],
               'role': r['role'],
               'banned': (r['banned'] as int? ?? 0) != 0,
+              'email': r['email'] ?? '',
+              'emailVerified': (r['email_verified'] as int? ?? 0) != 0,
+              'totalScore': r['total_score'] ?? 0,
+              'flowersReceived': r['flowers_received'] ?? 0,
               'createdAt': r['created_at'],
             },
         ],
       });
+      return;
+    }
+
+    if (req.method == 'POST' && path == '/api/admin/users/verify-email') {
+      final body = await _readJsonBody(req);
+      final target = (body['username'] as String? ?? '').trim();
+      final verified = body['verified'] == true ? 1 : 0;
+      _db.execute(
+        'UPDATE users SET email_verified = ? WHERE username = ?',
+        [verified, target],
+      );
+      await _sendJson(req.response, 200, {'ok': true});
+      return;
+    }
+
+    if (req.method == 'DELETE' && path == '/api/admin/users') {
+      final target = (req.uri.queryParameters['username'] ?? '').trim();
+      if (target.isEmpty || target == user['username']) {
+        await _sendJson(req.response, 400, {'error': '不能删除当前管理员自己'});
+        return;
+      }
+      final row = _db.select(
+        'SELECT role FROM users WHERE username = ?',
+        [target],
+      ).firstOrNull;
+      if (row == null) {
+        await _sendJson(req.response, 404, {'error': '用户不存在'});
+        return;
+      }
+      if (row['role'] == 'admin') {
+        await _sendJson(req.response, 400, {'error': '请先取消管理员权限再删除账号'});
+        return;
+      }
+      _db.execute('DELETE FROM sessions WHERE username = ?', [target]);
+      _db.execute('DELETE FROM users WHERE username = ?', [target]);
+      await _sendJson(req.response, 200, {'ok': true});
       return;
     }
 
@@ -979,6 +1254,19 @@ class MoewDoodleCloudServer {
               });
             }
             return;
+          } else if (type == 'send_flower') {
+            final toUser = (msg['toUsername'] as String?) ?? '';
+            if (toUser.isNotEmpty) {
+              _db.execute(
+                'UPDATE users SET flowers_received = flowers_received + 1 WHERE username = ?',
+                [toUser],
+              );
+            }
+            room.broadcast({
+              'type': 'system_notice',
+              'text': '🌸 ${member.nickname} 给画师送出了一朵小红花！',
+            });
+            return;
           } else if (type == 'roster' && member.isHost) {
             final rawPlayers = (msg['players'] as List?) ?? const [];
             for (final item in rawPlayers.whereType<Map<String, dynamic>>()) {
@@ -993,6 +1281,14 @@ class MoewDoodleCloudServer {
             }
           } else if (type == 'results' && member.isHost) {
             room.phase = 'results';
+            for (final m in room.members) {
+              if (m.score > 0 && !m.username.startsWith('guest_')) {
+                _db.execute(
+                  'UPDATE users SET total_score = total_score + ? WHERE username = ?',
+                  [m.score, m.username],
+                );
+              }
+            }
             final sorted = List<_RoomMember>.from(room.members)
               ..sort((a, b) => b.score.compareTo(a.score));
             final winner = sorted.isNotEmpty ? sorted.first.nickname : '';

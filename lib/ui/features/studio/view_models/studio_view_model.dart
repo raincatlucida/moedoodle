@@ -636,6 +636,12 @@ class StudioViewModel extends ChangeNotifier {
     pushSystemChat('🗳️ 你已投票跳过本轮', '🗳️ 已投票跳过');
   }
 
+  void sendFlower() {
+    if (!isCloudMode) return;
+    _sendNet({'type': 'send_flower'});
+    SoundFx.click(enabled: settings.soundEnabled);
+  }
+
   void rematchMultiplayer() {
     if (!canStartMatch) return;
     final resetPlayers = [

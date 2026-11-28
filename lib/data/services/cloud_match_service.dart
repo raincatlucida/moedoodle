@@ -11,12 +11,16 @@ class CloudUser {
     required this.username,
     required this.nickname,
     this.role = 'user',
+    this.email = '',
+    this.emailVerified = false,
   });
 
   final String token;
   final String username;
   final String nickname;
   final String role;
+  final String email;
+  final bool emailVerified;
 
   bool get isAdmin => role == 'admin';
 }
@@ -654,5 +658,101 @@ class CloudMatchService {
       headers: _authHeaders,
     );
     if (res.statusCode != 200) throw Exception('删除复盘失败');
+  }
+
+  Future<List<Map<String, dynamic>>> fetchLeaderboard() async {
+    final res = await http.get(_apiUri('/api/leaderboard'));
+    if (res.statusCode != 200) return const [];
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    return ((data['leaderboard'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .toList();
+  }
+
+  Future<int> cleanupAdminData(String mode) async {
+    final res = await http.post(
+      _apiUri('/api/admin/data/cleanup'),
+      headers: _authHeaders,
+      body: jsonEncode({'mode': mode}),
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) {
+      throw Exception(data['error'] ?? '清理失败');
+    }
+    return (data['deleted'] as num?)?.toInt() ?? 0;
+  }
+
+  Future<String> exportAdminData() async {
+    final res = await http.get(
+      _apiUri('/api/admin/data/export'),
+      headers: _authHeaders,
+    );
+    if (res.statusCode != 200) throw Exception('导出数据失败');
+    return const JsonEncoder.withIndent('  ').convert(jsonDecode(res.body));
+  }
+
+  Future<void> bindEmail(String email) async {
+    final res = await http.post(
+      _apiUri('/api/user/bind-email'),
+      headers: _authHeaders,
+      body: jsonEncode({'email': email}),
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) throw Exception(data['error'] ?? '绑定邮箱失败');
+  }
+
+  Future<void> requestEmailVerification() async {
+    final res = await http.post(
+      _apiUri('/api/user/request-email-verification'),
+      headers: _authHeaders,
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) throw Exception(data['error'] ?? '请求验证失败');
+  }
+
+  Future<void> verifyEmail(String token) async {
+    final res = await http.post(
+      _apiUri('/api/user/verify-email'),
+      headers: _authHeaders,
+      body: jsonEncode({'token': token}),
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) throw Exception(data['error'] ?? '邮箱验证失败');
+  }
+
+  Future<void> changePassword(
+    String oldPassword,
+    String newPassword, {
+    bool revokeOtherSessions = true,
+  }) async {
+    final res = await http.post(
+      _apiUri('/api/user/change-password'),
+      headers: _authHeaders,
+      body: jsonEncode({
+        'oldPassword': oldPassword,
+        'newPassword': newPassword,
+        'revokeOtherSessions': revokeOtherSessions,
+      }),
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) throw Exception(data['error'] ?? '修改密码失败');
+  }
+
+  Future<void> adminSetEmailVerified(String username, bool verified) async {
+    final res = await http.post(
+      _apiUri('/api/admin/users/verify-email'),
+      headers: _authHeaders,
+      body: jsonEncode({'username': username, 'verified': verified}),
+    );
+    if (res.statusCode != 200) throw Exception('更新邮箱验证状态失败');
+  }
+
+  Future<void> adminDeleteUser(String username) async {
+    final res = await http.delete(
+      _apiUri('/api/admin/users', {'username': username}),
+      headers: _authHeaders,
+    );
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    if (res.statusCode != 200) throw Exception(data['error'] ?? '删除用户失败');
   }
 }

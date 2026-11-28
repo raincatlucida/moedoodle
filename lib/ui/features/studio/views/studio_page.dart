@@ -319,6 +319,12 @@ class StudioPage extends StatelessWidget {
             onPressed: viewModel.voteSkipTurn,
           ),
         ],
+        if (viewModel.isCloudMode)
+          IconButton(
+            tooltip: '给画师送小红花',
+            icon: const Icon(Icons.local_florist_rounded, size: 20),
+            onPressed: viewModel.sendFlower,
+          ),
         PopupMenuButton<bool>(
           enabled: viewModel.marks.isNotEmpty,
           tooltip: '导出高清 PNG',
