@@ -1,0 +1,176 @@
+.stats-panel { min-width: 0; }
+.stats-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.stats-heading select { max-width: 100%; width: auto; }
+.stats-personal { padding: 18px; }
+
+.stats-status, .stats-period, .stats-history-note, .stats-empty {
+  margin-block: 8px;
+  font-size: .84rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.stats-status:empty { display: none; }
+.stats-empty { padding-block: 4px; }
+.stats-period { font-variant-numeric: tabular-nums; }
+
+.stats-public-groups, .stats-report-ranks, .stats-totals {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: start;
+  gap: 10px;
+}
+.stats-report-ranks {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-block: 14px;
+}
+.stats-totals {
+  margin-block: 12px;
+}
+.stats-totals > div, .stats-report-ranks > section {
+  min-width: 0;
+  padding: 12px;
+  background: var(--surface-low);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+}
+.stats-totals dt {
+  color: var(--muted);
+  font-size: .8rem;
+}
+.stats-totals dd {
+  margin: 4px 0 0;
+  font-size: 1.32rem;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.stats-rank h3, .stats-games h3 {
+  margin: 0 0 7px;
+  font-size: .94rem;
+}
+.stats-rank ol, .stats-results {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.stats-rank ol { display: grid; gap: 7px; }
+.stats-rank li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 3px 5px;
+  font-size: .81rem;
+}
+.stats-rank-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-wrap: anywhere;
+}
+.stats-rank-count {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.stats-rank-count small {
+  margin-inline-start: 6px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.stats-swatch {
+  display: inline-block;
+  width: .84em;
+  height: .84em;
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+}
+.stats-meter, .stats-meter > span {
+  display: block;
+  height: 4px;
+  border-radius: 4px;
+}
+.stats-meter {
+  grid-column: 1 / -1;
+  background: var(--surface-high);
+}
+.stats-meter > span { background: var(--accent); }
+
+.stats-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  background: var(--panel);
+  font-size: .83rem;
+  font-variant-numeric: tabular-nums;
+}
+.stats-table th, .stats-table td {
+  padding: 8px;
+  border-bottom: 1px solid var(--line);
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.stats-table th {
+  color: var(--muted);
+  background: var(--surface-low);
+}
+.stats-table th:first-child { width: 17%; }
+.stats-table small {
+  display: block;
+  color: var(--muted);
+  font-size: .75rem;
+}
+.stats-results {
+  display: grid;
+  gap: 2px;
+  font-size: .76rem;
+}
+
+@media (max-width: 1080px) {
+  .stats-public-groups { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 660px) {
+  .stats-report-ranks { grid-template-columns: minmax(0, 1fr); }
+  #admin-stats .stats-table, #admin-stats .stats-table tbody { display: block; }
+  #admin-stats .stats-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  #admin-stats .stats-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px 12px;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-small);
+  }
+  #admin-stats .stats-table tbody tr + tr { margin-top: 7px; }
+  #admin-stats .stats-table td {
+    display: block;
+    padding: 0;
+    border: none;
+  }
+  #admin-stats .stats-table td:first-child { grid-column: 1 / -1; font-weight: 700; }
+  #admin-stats .stats-table td:not(:first-child)::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--muted);
+    font-size: .74rem;
+  }
+}
+@media (max-width: 420px) {
+  .stats-public-groups { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .stats-totals { gap: 5px; }
+  .stats-totals > div { padding: 8px; }
+  .stats-personal { padding: 13px; }
+}

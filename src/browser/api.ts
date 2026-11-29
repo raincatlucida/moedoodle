@@ -9,7 +9,6 @@ export const input = (id: string) => el<HTMLInputElement>(id)
 export const select = (id: string) => el<HTMLSelectElement>(id)
 
 let feedbackTimer = 0
-let audio: AudioContext | undefined
 
 export function readPreference(key: string) {
   try { return localStorage.getItem(key) ?? legacyDrawingPreference(key) } catch { return null }
@@ -17,31 +16,6 @@ export function readPreference(key: string) {
 
 export function writePreference(key: string, value: string) {
   try { localStorage.setItem(key, value) } catch { /* 本次会话仍可应用偏好。 */ }
-}
-
-export let soundEnabled = readPreference('moew-sound') !== 'off'
-export function setSoundEnabled(enabled: boolean) {
-  soundEnabled = enabled
-  writePreference('moew-sound', enabled ? 'on' : 'off')
-}
-
-export function initAudio() {
-  document.addEventListener('pointerdown', () => {
-    try { audio ??= new AudioContext(); void audio.resume().catch(() => undefined) } catch { /* optional sound */ }
-  }, { once: true })
-}
-
-export function tone(frequency: number, delay = 0) {
-  if (!audio || audio.state !== 'running' || !soundEnabled) return
-  const oscillator = audio.createOscillator()
-  const gain = audio.createGain()
-  const start = audio.currentTime + delay
-  oscillator.frequency.value = frequency
-  gain.gain.setValueAtTime(.045, start)
-  gain.gain.exponentialRampToValueAtTime(.001, start + .15)
-  oscillator.connect(gain).connect(audio.destination)
-  oscillator.start(start)
-  oscillator.stop(start + .16)
 }
 
 export function feedback(message: string) {
@@ -60,11 +34,15 @@ export class AccountBannedLoginError extends Error {
   constructor(readonly ban: AccountBan) { super('账号已封禁') }
 }
 
-export async function api<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
+export class ApiResponseError extends Error {
+  constructor(readonly status: number, readonly code: string | undefined, message: string) { super(message) }
+}
+
+export async function api<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal, headers?: Record<string, string>): Promise<T> {
   const response = await fetch('/api/' + path, {
     method,
     signal,
-    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+    headers: body === undefined ? headers : { 'Content-Type': 'application/json', ...headers },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const contentType = response.headers.get('content-type') ?? ''
@@ -76,7 +54,8 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
       && typeof ban?.reason === 'string' && (ban.expiresAt === null || Number.isSafeInteger(ban.expiresAt))) {
       throw new AccountBannedLoginError({ reason: ban.reason, expiresAt: ban.expiresAt })
     }
-    throw new Error(typeof result?.error === 'string' ? result.error : '请求失败')
+    throw new ApiResponseError(response.status, typeof result?.code === 'string' ? result.code : undefined,
+      typeof result?.error === 'string' ? result.error : '请求失败')
   }
   return result as T
 }

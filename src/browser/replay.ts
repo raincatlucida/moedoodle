@@ -58,6 +58,7 @@ export interface ReplayHost {
   onRemix?: (record: { title: string; marks: Mark[]; background?: string }) => void
   onAuthorClick?: (authorId: string, authorName: string) => void
   onLikeToggle?: (reviewId: number, liked: boolean, likes: number) => void
+  minigameHistory?: { loadHistory: () => Promise<void>; hideHistory: () => void; resetHistory: () => void }
 }
 
 export function createReplayController(host: ReplayHost) {
@@ -355,14 +356,26 @@ export function createReplayController(host: ReplayHost) {
 
   async function loadReviews(resetList = true) {
     const key = reviewListKey()
-    if (!resetList && reviewSnapshot !== key) resetList = true
-    if (!resetList && (reviewLoading || !reviewCursor)) return
     const source = select('review-source').value
     const query = input('review-search').value.trim()
     const list = el('review-list')
     const count = el('review-count')
     const more = button('review-more')
     const retry = button('review-retry')
+    const showMinigames = source === 'minigames' && Boolean(host.minigameHistory)
+    list.hidden = showMinigames
+    count.hidden = showMinigames
+    if (showMinigames) {
+      invalidateReviews()
+      retry.hidden = true
+      more.hidden = true
+      button('review-clear').hidden = false
+      await host.minigameHistory?.loadHistory()
+      return
+    }
+    host.minigameHistory?.hideHistory()
+    if (!resetList && reviewSnapshot !== key) resetList = true
+    if (!resetList && (reviewLoading || !reviewCursor)) return
     if (resetList) {
       invalidateReviews()
       localReviewRows = []
@@ -568,6 +581,7 @@ export function createReplayController(host: ReplayHost) {
     cancelReviewSearch()
     input('review-search').value = ''
     select('review-source').value = 'all'
+    host.minigameHistory?.resetHistory()
     input('review-search').focus({ preventScroll: true })
     return loadReviews()
   })

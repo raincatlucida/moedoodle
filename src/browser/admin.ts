@@ -1,6 +1,10 @@
+import type { CleanupCounts, CleanupPreview, CleanupScope, ReviewBatchOperation, ReviewBatchPreview, ReviewBatchRequest } from '../shared/admin-data.js'
 import { modeLabels, type AdminAuditEntry, type DrawingActivity, type GalleryPeriod, type MatchLogEntry, type Review, type ReviewMode, type Role, type RoomSummary, type User } from '../shared/protocol.js'
-import { api, bind, button, dialog, el, feedback, form, input, makeButton, select, showError, submit } from './api.js'
+import { api, ApiResponseError, bind, button, dialog, el, feedback, form, input, makeButton, select, showError, submit } from './api.js'
 import { watchListSearch } from './list-search.js'
+import { renderAdminAudio } from './admin-audio.js'
+import { renderAdminPlugins } from './admin-plugins.js'
+import { setupStatsReport } from './stats.js'
 
 export interface AdminUser {
   id: string
@@ -62,6 +66,22 @@ interface AdminLogFilters {
 
 const defaultLogFilters: AdminLogFilters = { q: '', period: 'all', offset: 0 }
 
+interface MemberAudit {
+  id: string
+  name: string
+  filters: AdminLogFilters
+}
+
+const cleanupLabels: Record<CleanupScope, string> = {
+  unfeatured: '清理非精选复盘', all: '清空全部复盘', logs: '清空对局日志',
+}
+
+const cleanupReviewCounts: [keyof CleanupCounts, string][] = [
+  ['reviews', '复盘总数'], ['soloReviews', '单人复盘'], ['multiplayerReviews', '多人复盘'],
+  ['pendingReviews', '待审核投稿'], ['featuredReviews', '已精选'], ['reviewLikes', '点赞记录'], ['reviewAccess', '复盘访问记录'],
+  ['reviewCategories', '个人分类引用'],
+]
+
 interface WordSuggestion {
   id: number
   answer: string
@@ -109,12 +129,14 @@ export function buildAdminReviewsQuery(opts: {
 export function buildAdminAuditQuery(opts: {
   q?: string
   action?: string
+  memberId?: string
   period?: GalleryPeriod
   limit?: number
   offset?: number
 }): string {
   const params = new URLSearchParams()
   if (opts.action && opts.action !== 'all') params.set('action', opts.action)
+  if (opts.memberId) params.set('memberId', opts.memberId)
   if (opts.period && opts.period !== 'all') params.set('period', opts.period)
   if (typeof opts.limit === 'number') params.set('limit', String(opts.limit))
   if (typeof opts.offset === 'number') params.set('offset', String(opts.offset))
@@ -141,8 +163,18 @@ export function buildAdminMatchesQuery(opts: {
 const adminActionLabels: Record<string, string> = {
   announcement: '更新公告',
   broadcast: '全服广播',
+  'audio-plugin-install': '安装音频插件',
+  'audio-plugin-enable': '启用音频插件',
+  'audio-plugin-disable': '停用音频插件',
+  'audio-plugin-remove': '移除音频插件',
+  'audio-default-track': '设置推荐曲目',
+  'tool-plugin-install': '安装工具插件',
+  'tool-plugin-enable': '启用工具插件',
+  'tool-plugin-disable': '停用工具插件',
+  'tool-plugin-remove': '移除工具插件',
   feature: '切换精选状态',
   'review-batch-feature': '批量切换精选',
+  'review-batch-unfeature': '批量取消精选',
   'review-reject': '驳回投稿',
   'review-remove': '删除作品',
   'review-batch-remove': '批量删除作品',
@@ -158,7 +190,10 @@ const adminActionLabels: Record<string, string> = {
   'word-remove': '删除词条',
   'word-batch-remove': '批量删除词条',
   'word-batch-add': '批量导入词条',
+  'word-category-rename': '重命名题库分类',
+  'word-category-merge': '合并题库分类',
   'room-close': '关闭画室',
+  'data-backup': '下载 SQLite 备份',
   'cleanup-reviews': '清理数据记录',
   'service-settings': '修改服务配置',
   'suggestion-remove': '忽略词条建议',
@@ -219,6 +254,18 @@ function cardCell(label: string) {
   return cell
 }
 
+function setCountTiles(list: HTMLElement, items: Iterable<readonly [string, number]>) {
+  list.replaceChildren(...Array.from(items, ([name, count]) => {
+    const tile = document.createElement('div')
+    const label = document.createElement('dt')
+    const value = document.createElement('dd')
+    label.textContent = name
+    value.textContent = String(count)
+    tile.append(label, value)
+    return tile
+  }))
+}
+
 function listStatus() {
   const state = document.createElement('div')
   state.className = 'admin-list-status'
@@ -227,10 +274,10 @@ function listStatus() {
   return state
 }
 
-function setListStatus(status: HTMLElement, message: string, retry?: () => void) {
+function setListStatus(status: HTMLElement, message: string, retry?: () => void, retryLabel = '重试') {
   status.textContent = message
   status.hidden = !message
-  if (retry) status.append(makeButton('重试', retry))
+  if (retry) status.append(makeButton(retryLabel, retry))
 }
 
 function buildPager(move: (direction: -1 | 1) => void) {
@@ -291,8 +338,141 @@ function createAdminList(
   }
 }
 
+const reviewBatchLabels: Record<ReviewBatchOperation, string> = {
+  feature: '批量同意精选', unfeature: '批量取消精选', reject: '批量驳回投稿', delete: '批量删除作品',
+}
+
+function createReviewBatchDialog(signal: AbortSignal, onApplied: () => Promise<unknown>) {
+  const modal = document.createElement('dialog')
+  modal.id = 'admin-review-batch-dialog'
+  const title = document.createElement('h2')
+  title.id = 'admin-review-batch-title'
+  modal.setAttribute('aria-labelledby', title.id)
+  const status = document.createElement('p')
+  status.className = 'admin-dialog-status'
+  status.setAttribute('role', 'status')
+  const counts = document.createElement('dl')
+  counts.className = 'data-counts'
+  const list = document.createElement('ul')
+  list.className = 'admin-review-batch-items'
+  list.setAttribute('aria-label', '所选作品')
+  const actions = document.createElement('div')
+  actions.className = 'actions'
+  const cancel = makeButton('取消', close)
+  cancel.autofocus = true
+  const retry = makeButton('重新预览', () => { void loadPreview() })
+  const confirm = makeButton('确认执行', () => { void apply() })
+  confirm.className = 'primary'
+  actions.append(cancel, retry, confirm)
+  const content = document.createElement('div')
+  content.className = 'dialog-form'
+  content.append(status, counts, list, actions)
+  modal.append(title, content)
+  document.body.append(modal)
+
+  let session: { batch: ReviewBatchRequest; controller: AbortController } | undefined
+  let preview: ReviewBatchPreview | undefined
+  function close() {
+    session?.controller.abort()
+    session = undefined
+    if (modal.open) modal.close()
+  }
+  signal.addEventListener('abort', () => { close(); modal.remove() }, { once: true })
+  modal.addEventListener('close', () => { if (!modal.open) close() })
+  modal.addEventListener('cancel', event => { if (cancel.disabled) event.preventDefault() })
+
+  async function loadPreview() {
+    if (!session) return
+    const { batch, controller } = session
+    preview = undefined
+    confirm.disabled = true
+    retry.hidden = true
+    counts.hidden = true
+    list.hidden = true
+    status.textContent = '正在读取所选作品…'
+    try {
+      const data = await api<ReviewBatchPreview>('admin/reviews/batch-preview', 'POST', batch,
+        AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]))
+      if (controller.signal.aborted) return
+      preview = data
+      const numbers: [string, number][] = [['实际影响', data.counts.affected], ['跳过', data.items.length - data.counts.affected]]
+      if (batch.operation === 'delete') {
+        numbers.push(['点赞', data.counts.reviewLikes], ['访问授权', data.counts.reviewAccess], ['个人分类关联', data.counts.reviewCategories])
+      }
+      setCountTiles(counts, numbers)
+      counts.hidden = false
+      const names = { pending: '待审核', featured: '已精选', saved: '未投稿', missing: '已不存在' }
+      list.replaceChildren(...data.items.map(item => {
+        const row = document.createElement('li')
+        const name = document.createElement('strong')
+        name.textContent = item.title ?? `作品 #${item.id}`
+        const detail = document.createElement('small')
+        detail.textContent = `${names[item.status]} · ${item.affected ? '将处理' : '跳过'}`
+        row.append(name, detail)
+        return row
+      }))
+      list.hidden = false
+      confirm.disabled = !data.counts.affected
+      status.textContent = !data.counts.affected ? '没有适合此操作的作品。'
+        : batch.operation === 'delete' ? '删除后无法撤销。' : ''
+    } catch (error) {
+      if (controller.signal.aborted) return
+      status.textContent = error instanceof ApiResponseError ? error.message : '读取预览失败，请重试。'
+      retry.hidden = false
+    }
+  }
+
+  async function apply() {
+    if (!session || !preview || confirm.disabled) return
+    const { batch, controller } = session
+    const revision = preview.revision
+    confirm.disabled = true
+    cancel.disabled = true
+    status.textContent = '正在执行…'
+    let affected: number
+    try {
+      const result = await api<{ affected: number }>('admin/reviews/batch', 'POST', { ...batch, revision, confirmed: true },
+        AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]))
+      affected = result.affected
+    } catch (error) {
+      if (controller.signal.aborted) return
+      preview = undefined
+      counts.hidden = true
+      list.hidden = true
+      status.textContent = error instanceof ApiResponseError && error.status === 409
+        ? error.message : '无法确认操作结果，请重新预览。'
+      retry.hidden = false
+      retry.focus()
+      return
+    } finally {
+      cancel.disabled = false
+    }
+    if (controller.signal.aborted) return
+    close()
+    feedback(`已处理 ${affected} 件作品`)
+    void onApplied().catch(showError)
+  }
+
+  return {
+    open(operation: ReviewBatchOperation, ids: number[]) {
+      if (signal.aborted || modal.open || !ids.length) return
+      session = { batch: { operation, ids }, controller: new AbortController() }
+      title.textContent = reviewBatchLabels[operation]
+      confirm.textContent = operation === 'delete' ? '确认删除' : '确认执行'
+      confirm.dataset.destructive = String(operation === 'delete')
+      void loadPreview()
+      modal.showModal()
+    },
+    close,
+  }
+}
+
 export function setupAdmin(host: AdminHost) {
   let adminTab = 'rooms'
+  const activityStats = setupStatsReport('admin', () => {
+    const account = host.getUser()
+    return host.getView() === 'admin' && adminTab === 'stats' && account?.role === 'admin' ? account.id : undefined
+  })
   let managedWords: AdminOverview['words'] = []
   let selectedWordCategory: string | null = null
   let userFilters = { ...defaultUsersFilter }
@@ -308,7 +488,11 @@ export function setupAdmin(host: AdminHost) {
   let reviewOffset = 0
   const auditFilters = { ...defaultLogFilters, action: 'all' }
   const matchesFilters = { ...defaultLogFilters }
+  let memberAudit: MemberAudit | undefined
   let tabController: AbortController | undefined
+  let cleanupController: AbortController | undefined
+  let cleanupPreview: CleanupPreview | undefined
+  let categorySource: string | undefined
   let editingWord: number | undefined
   let editingSuggestion: number | undefined
   let banTarget: BanTarget | undefined
@@ -333,12 +517,20 @@ export function setupAdmin(host: AdminHost) {
 
   function openMemberDetail(account: AdminUser) {
     const roleLabel = accountRoles[account.role as Role] ?? account.role
+    const name = document.createElement('strong')
+    name.textContent = account.name
+    const role = document.createElement('span')
+    role.className = 'admin-badge'
+    role.textContent = roleLabel
+    const status = document.createElement('span')
+    status.className = 'admin-badge'
+    status.dataset.status = account.banned ? 'banned' : 'active'
+    status.textContent = account.banned ? '已封禁' : '正常'
+    el('member-detail-summary').replaceChildren(name, role, status)
+
     const entries: [string, string][] = [
       ['用户 ID', account.id],
-      ['昵称', account.name],
       ['用户名', account.username ?? '—'],
-      ['身份角色', roleLabel],
-      ['账号状态', account.banned ? '已封禁' : '正常'],
       ['累计积分', String(account.score ?? 0)],
       ['小红花', String(account.flowers ?? 0)],
       ['对局次数', String(account.gamesPlayed ?? 0)],
@@ -358,7 +550,13 @@ export function setupAdmin(host: AdminHost) {
       dd.textContent = v
       return [dt, dd]
     }))
-    dialog('member-detail-dialog').showModal()
+    const details = dialog('member-detail-dialog')
+    const auditLink = makeButton('查看相关审计', () => {
+      details.close()
+      switchAdminTab('audit', { id: account.id, name: account.name, filters: { ...defaultLogFilters, action: 'all' } })
+    })
+    el('member-detail-actions').replaceChildren(auditLink)
+    details.showModal()
   }
 
   function syncBanDuration() {
@@ -395,6 +593,28 @@ export function setupAdmin(host: AdminHost) {
 
   function downloadCsv(filename: string, rows: string[][]) {
     downloadTextFile(filename, serializeCsvRows(rows), 'text/csv;charset=utf-8')
+  }
+
+  function syncCategoryMode() {
+    const merging = select('word-category-mode').value === 'merge'
+    el('word-category-new-field').hidden = merging
+    input('word-category-new').disabled = merging
+    el('word-category-target-field').hidden = !merging
+    select('word-category-target').disabled = !merging
+  }
+
+  function openCategoryEditor(source: string, count: number) {
+    categorySource = source
+    form('word-category-form').reset()
+    const choices = [...new Set(managedWords.map(word => word.category))]
+      .filter(category => category !== source && category !== '全部').sort((a, b) => a.localeCompare(b, 'zh-CN'))
+    select('word-category-target').replaceChildren(...choices.map(category => new Option(category, category)))
+    const merge = select('word-category-mode').querySelector<HTMLOptionElement>('option[value="merge"]')
+    if (merge) merge.disabled = choices.length === 0
+    el('word-category-source').textContent = `「${source}」含 ${count} 条词目`
+    el('word-category-status').textContent = ''
+    syncCategoryMode()
+    dialog('word-category-dialog').showModal()
   }
 
   function renderManagedWords() {
@@ -479,6 +699,7 @@ export function setupAdmin(host: AdminHost) {
             downloadCsv(`默认_${cat}.csv`, [['分类', '题目', '同义词'], ...items.map(w => [w.category, w.word, (w.aliases ?? []).join('|')])])
           }),
         )
+        if (cat !== '全部') acts.append(makeButton('重命名或合并', () => openCategoryEditor(cat, items.length), `重命名或合并「${cat}」`))
         li.append(info, acts)
         fileList.append(li)
       }
@@ -504,6 +725,10 @@ export function setupAdmin(host: AdminHost) {
 
     if (selectedWordCategory) {
       leftGroup.append(makeButton('‹ 返回文件列表', () => { selectedWordCategory = null; renderManagedWords() }))
+      const category = selectedWordCategory
+      if (category !== '全部') {
+        leftGroup.append(makeButton('重命名或合并', () => openCategoryEditor(category, managedWords.filter(word => word.category === category).length)))
+      }
     }
     const countBadge = document.createElement('span')
     countBadge.textContent = `${selectedWordCategory ? `默认_${selectedWordCategory}.csv · ` : ''}共 ${words.length} 条`
@@ -551,16 +776,25 @@ export function setupAdmin(host: AdminHost) {
     const tableWrap = document.createElement('div')
     tableWrap.className = 'admin-table-wrap'
     const table = document.createElement('table')
-    table.className = 'admin-table'
+    table.className = 'admin-table admin-card-table admin-words-table'
+    table.setAttribute('role', 'table')
     const thead = document.createElement('thead')
+    thead.setAttribute('role', 'rowgroup')
     const headRow = document.createElement('tr')
+    headRow.setAttribute('role', 'row')
     const checkAll = document.createElement('input')
     checkAll.type = 'checkbox'
-    checkAll.setAttribute('aria-label', '全选题目')
+    const selection = document.createElement('label')
+    selection.className = 'admin-page-selection'
+    selection.append(checkAll, '全选匹配题目')
+    checkAll.disabled = !words.length
+    leftGroup.append(selection)
 
     const syncSelection = () => {
       batchDeleteBtn.disabled = !selectedIds.size
       batchDeleteBtn.textContent = selectedIds.size ? `批量删除 (${selectedIds.size})` : '批量删除所选'
+      checkAll.checked = rowChecks.length > 0 && selectedIds.size === rowChecks.length
+      checkAll.indeterminate = selectedIds.size > 0 && selectedIds.size < rowChecks.length
     }
 
     const rowChecks: HTMLInputElement[] = []
@@ -573,39 +807,39 @@ export function setupAdmin(host: AdminHost) {
       syncSelection()
     })
 
-    const thCheck = document.createElement('th')
-    thCheck.append(checkAll)
-    headRow.append(thCheck)
-    for (const col of ['分类', '题目', '同义词（均算答对）', '操作']) {
+    for (const col of ['选择', '分类', '题目', '同义词（均算答对）', '操作']) {
       const th = document.createElement('th')
+      th.setAttribute('role', 'columnheader')
       th.textContent = col
       headRow.append(th)
     }
     thead.append(headRow)
 
     const tbody = document.createElement('tbody')
+    tbody.setAttribute('role', 'rowgroup')
     for (const word of words) {
       const tr = document.createElement('tr')
-      const tdCheck = document.createElement('td')
+      tr.setAttribute('role', 'row')
+      const tdCheck = cardCell('选择')
       const cb = document.createElement('input')
       cb.type = 'checkbox'
       cb.value = String(word.id)
+      cb.setAttribute('aria-label', '选择 ' + word.word)
       cb.addEventListener('change', () => {
         if (cb.checked) selectedIds.add(word.id)
         else selectedIds.delete(word.id)
-        checkAll.checked = rowChecks.length > 0 && selectedIds.size === rowChecks.length
         syncSelection()
       })
       rowChecks.push(cb)
       tdCheck.append(cb)
 
-      const tdCat = document.createElement('td')
+      const tdCat = cardCell('分类')
       tdCat.textContent = word.category
-      const tdWord = document.createElement('td')
+      const tdWord = cardCell('题目')
       tdWord.textContent = word.word
-      const tdAliases = document.createElement('td')
+      const tdAliases = cardCell('同义词')
       tdAliases.textContent = (word.aliases ?? []).join('、') || '—'
-      const tdAct = document.createElement('td')
+      const tdAct = cardCell('操作')
       const actWrap = document.createElement('div')
       actWrap.className = 'admin-table-actions'
       actWrap.append(
@@ -616,20 +850,14 @@ export function setupAdmin(host: AdminHost) {
       tr.append(tdCheck, tdCat, tdWord, tdAliases, tdAct)
       tbody.append(tr)
     }
-    if (!words.length) {
-      const tr = document.createElement('tr')
-      const td = document.createElement('td')
-      td.colSpan = 5
-      td.textContent = '没有匹配的题目'
-      tr.append(td)
-      tbody.append(tr)
-    }
     table.append(thead, tbody)
     tableWrap.append(table)
 
     const heading = document.createElement('h2')
     heading.textContent = '全站默认题库（批量表格管理）'
-    area.replaceChildren(heading, toolbar, batchBox, tableWrap)
+    const empty = listStatus()
+    setListStatus(empty, '没有匹配的题目')
+    area.replaceChildren(heading, toolbar, batchBox, words.length ? tableWrap : empty)
   }
 
   function renderUsersTable(container: HTMLElement, signal: AbortSignal) {
@@ -956,6 +1184,7 @@ export function setupAdmin(host: AdminHost) {
 
   function renderReviewsTab(area: HTMLElement, activities: DrawingActivity[], signal: AbortSignal) {
     const selectedIds = new Set<number>()
+    const batchDialog = createReviewBatchDialog(signal, () => Promise.all([loadReviewsTab(), host.reloadHome()]))
     const headingRow = document.createElement('div')
     headingRow.className = 'section-head'
     const heading = document.createElement('h2')
@@ -1022,27 +1251,12 @@ export function setupAdmin(host: AdminHost) {
     const actionGroup = document.createElement('div')
     actionGroup.className = 'admin-toolbar-group'
 
-    const batchFeatureBtn = makeButton('批量同意精选', () => {
-      if (!selectedIds.size) return
-      void manage({ type: 'review-batch-feature', ids: [...selectedIds], enabled: true }).catch(showError)
+    const batchButtons = (['feature', 'unfeature', 'reject', 'delete'] as const).map(operation => {
+      const label = reviewBatchLabels[operation]
+      const action = makeButton(label, () => batchDialog.open(operation, [...selectedIds]))
+      action.disabled = true
+      return { action, label }
     })
-    const batchUnfeatureBtn = makeButton('批量取消精选', () => {
-      if (!selectedIds.size) return
-      void manage({ type: 'review-batch-feature', ids: [...selectedIds], enabled: false }).catch(showError)
-    })
-    const batchRejectBtn = makeButton('批量驳回投稿', () => {
-      if (!selectedIds.size) return
-      void manage({ type: 'review-reject', ids: [...selectedIds] }).catch(showError)
-    })
-    const batchDeleteBtn = makeButton('批量删除所选', () => {
-      if (!selectedIds.size) return
-      if (!window.confirm(`确认删除选中的 ${selectedIds.size} 条投稿/精选？`)) return
-      void manage({ type: 'review-batch-remove', ids: [...selectedIds] }).catch(showError)
-    })
-    batchFeatureBtn.disabled = true
-    batchUnfeatureBtn.disabled = true
-    batchRejectBtn.disabled = true
-    batchDeleteBtn.disabled = true
 
     let rowChecks: HTMLInputElement[] = []
     const checkAll = document.createElement('input')
@@ -1057,14 +1271,10 @@ export function setupAdmin(host: AdminHost) {
       checkAll.checked = count > 0 && count === rowChecks.length
       checkAll.indeterminate = count > 0 && count < rowChecks.length
       selectPendingBtn.disabled = !rowChecks.some(cb => cb.dataset.pending === '1')
-      batchFeatureBtn.disabled = !count
-      batchUnfeatureBtn.disabled = !count
-      batchRejectBtn.disabled = !count
-      batchDeleteBtn.disabled = !count
-      batchFeatureBtn.textContent = count ? `批量同意精选 (${count})` : '批量同意精选'
-      batchUnfeatureBtn.textContent = count ? `批量取消精选 (${count})` : '批量取消精选'
-      batchRejectBtn.textContent = count ? `批量驳回投稿 (${count})` : '批量驳回投稿'
-      batchDeleteBtn.textContent = count ? `批量删除 (${count})` : '批量删除所选'
+      for (const { action, label } of batchButtons) {
+        action.disabled = !count
+        action.textContent = count ? `${label} (${count})` : label
+      }
     }
 
     const selectPendingBtn = makeButton('全选待审核', () => {
@@ -1077,7 +1287,7 @@ export function setupAdmin(host: AdminHost) {
       syncSel()
     })
 
-    actionGroup.append(selection, selectPendingBtn, batchFeatureBtn, batchUnfeatureBtn, batchRejectBtn, batchDeleteBtn)
+    actionGroup.append(selection, selectPendingBtn, ...batchButtons.map(({ action }) => action))
     toolbar.append(filterGroup, actionGroup)
 
     const tableWrap = document.createElement('div')
@@ -1117,6 +1327,7 @@ export function setupAdmin(host: AdminHost) {
     })
     const status = listStatus()
     const list = createAdminList(signal, status, tableWrap, pager, () => {
+      batchDialog.close()
       selectedIds.clear()
       rowChecks = []
       tbody.replaceChildren()
@@ -1282,6 +1493,7 @@ export function setupAdmin(host: AdminHost) {
     recordKey: 'entries' | 'matches'
     state: AdminLogFilters
     actionSelect?: HTMLSelectElement
+    context?: HTMLElement
     csv?: { columns: string[]; cells: (row: Row) => string[] }
   }) {
     const { state, actionSelect } = options
@@ -1341,16 +1553,21 @@ export function setupAdmin(host: AdminHost) {
     const tableWrap = document.createElement('div')
     tableWrap.className = 'admin-table-wrap'
     const table = document.createElement('table')
-    table.className = 'admin-table'
+    table.className = 'admin-table admin-card-table admin-log-table'
+    table.setAttribute('role', 'table')
     const thead = document.createElement('thead')
+    thead.setAttribute('role', 'rowgroup')
     const headings = document.createElement('tr')
+    headings.setAttribute('role', 'row')
     for (const column of options.columns) {
       const th = document.createElement('th')
+      th.setAttribute('role', 'columnheader')
       th.textContent = column
       headings.append(th)
     }
     thead.append(headings)
     const tbody = document.createElement('tbody')
+    tbody.setAttribute('role', 'rowgroup')
     table.append(thead, tbody)
     tableWrap.append(table)
 
@@ -1368,6 +1585,7 @@ export function setupAdmin(host: AdminHost) {
       exportJsonBtn.disabled = true
     })
     area.replaceChildren(headingRow, toolbar, status, tableWrap, pager)
+    if (options.context) headingRow.after(options.context)
 
     async function load() {
       syncClear()
@@ -1389,11 +1607,12 @@ export function setupAdmin(host: AdminHost) {
       exportJsonBtn.disabled = !loaded.length
       tbody.replaceChildren(...loaded.map(row => {
         const tr = document.createElement('tr')
-        for (const text of options.cells(row)) {
-          const td = document.createElement('td')
+        tr.setAttribute('role', 'row')
+        options.cells(row).forEach((text, index) => {
+          const td = cardCell(options.columns[index])
           td.textContent = text
           tr.append(td)
-        }
+        })
         return tr
       }))
       list.show(loaded.length > 0, options.empty)
@@ -1424,9 +1643,19 @@ export function setupAdmin(host: AdminHost) {
   }
 
   function renderAuditTab(area: HTMLElement, signal: AbortSignal) {
+    const member = memberAudit
+    const state = member?.filters ?? auditFilters
+    let context: HTMLDivElement | undefined
+    if (member) {
+      context = document.createElement('div')
+      context.className = 'admin-member-audit'
+      const caption = document.createElement('span')
+      caption.textContent = `与「${member.name}」相关的操作`
+      context.append(caption, makeButton('返回用户管理', () => switchAdminTab('users')))
+    }
     const actionSelect = filterSelect('admin-audit-action', '按操作筛选', [
       ['all', '全部操作'], ...Object.entries(adminActionLabels),
-    ], auditFilters.action)
+    ], state.action ?? 'all')
     renderLogTab<AdminAuditEntry>(area, signal, {
       tab: 'audit',
       title: '管理员操作审计',
@@ -1440,10 +1669,11 @@ export function setupAdmin(host: AdminHost) {
         formatTime(entry.createdAt), entry.actorName ? `${entry.actorName} (${entry.actor})` : entry.actor,
         `${formatAdminActionLabel(entry.action)} (${entry.action})`, entry.target ?? '—',
       ],
-      buildQuery: buildAdminAuditQuery,
+      buildQuery: filters => buildAdminAuditQuery({ ...filters, memberId: member?.id }),
       recordKey: 'entries',
-      state: auditFilters,
+      state,
       actionSelect,
+      context,
       csv: {
         columns: ['时间', '操作人', '操作人 ID', '动作', '目标'],
         cells: entry => [
@@ -1659,14 +1889,22 @@ export function setupAdmin(host: AdminHost) {
   }
 
   function leave() {
+    activityStats.clear()
     tabController?.abort()
     tabController = undefined
     refreshReviewsActive = null
     refreshUsersActive = null
+    cleanupController?.abort()
+    cleanupController = undefined
+    cleanupPreview = undefined
+    for (const id of ['cleanup-dialog', 'word-category-dialog']) {
+      if (dialog(id).open) dialog(id).close()
+    }
   }
 
   function reset() {
     leave()
+    activityStats.reset()
     adminTab = 'rooms'
     userFilters = { ...defaultUsersFilter }
     userOffset = 0
@@ -1681,15 +1919,21 @@ export function setupAdmin(host: AdminHost) {
     reviewOffset = 0
     Object.assign(auditFilters, defaultLogFilters, { action: 'all' })
     Object.assign(matchesFilters, defaultLogFilters)
+    memberAudit = undefined
     managedWords = []
     selectedWordCategory = null
     input('word-filter').value = ''
     resetWordEditor()
-    for (const id of ['admin-lists', 'member-detail-body', 'data-preview-content', 'data-stats', 'data-counts']) el(id).replaceChildren()
+    for (const id of [
+      'admin-lists', 'member-detail-summary', 'member-detail-body', 'member-detail-actions',
+      'data-preview-content', 'data-stats', 'data-counts', 'cleanup-counts', 'cleanup-status',
+      'word-category-source', 'word-category-status',
+    ]) el(id).replaceChildren()
     for (const id of ['member-detail-dialog', 'admin-ban-dialog', 'data-preview-dialog', 'activity-dialog', 'activity-award-dialog']) {
       if (dialog(id).open) dialog(id).close()
     }
     banTarget = undefined
+    categorySource = undefined
     editingActivityId = undefined
     awardingReviewId = undefined
   }
@@ -1710,11 +1954,29 @@ export function setupAdmin(host: AdminHost) {
     form('word-form').hidden = tab !== 'words'
     el('word-filter-label').hidden = tab !== 'words'
     el('admin-data').hidden = tab !== 'data'
+    el('admin-stats').hidden = tab !== 'stats'
+    el('admin-audio').hidden = tab !== 'audio'
+    el('admin-plugins').hidden = tab !== 'plugins'
     const area = el('admin-lists')
 
+    if (tab === 'plugins') {
+      area.replaceChildren()
+      await renderAdminPlugins(signal)
+      return
+    }
+    if (tab === 'audio') {
+      area.replaceChildren()
+      await renderAdminAudio(signal)
+      return
+    }
     if (tab === 'users') { renderUsersTable(area, signal); return }
     if (tab === 'audit') { renderAuditTab(area, signal); return }
     if (tab === 'matches') { renderMatchesTab(area, signal); return }
+    if (tab === 'stats') {
+      area.replaceChildren()
+      await activityStats.load()
+      return
+    }
 
     const status = listStatus()
     area.replaceChildren(status)
@@ -1735,17 +1997,10 @@ export function setupAdmin(host: AdminHost) {
         const names: Record<string, string> = {
           accounts: '账号', web_sessions: '登录会话', web_reviews: '云端复盘', drawing_activities: '主题活动', custom_words: '题库词条',
           word_suggestions: '词条建议', match_logs: '对局日志', room_presets: '画室预设', admin_audit: '管理记录',
-          solo_reviews: '单人复盘', multi_reviews: '多人复盘', featured_reviews: '首页精选',
+          solo_reviews: '单人复盘', multi_reviews: '多人复盘', featured_reviews: '首页精选', cloud_drafts: '云端草稿',
+          minigame_replays: '小游戏回放',
         }
-        el('data-counts').replaceChildren(...Object.entries(data.counts).map(([key, count]) => {
-          const tile = document.createElement('div')
-          const label = document.createElement('dt')
-          const value = document.createElement('dd')
-          label.textContent = names[key] ?? key
-          value.textContent = String(count)
-          tile.append(label, value)
-          return tile
-        }))
+        setCountTiles(el('data-counts'), Object.entries(data.counts).map(([key, count]) => [names[key] ?? key, count]))
         status.remove()
       } else if (tab === 'settings') {
         const [settings, home] = await Promise.all([get<Record<string, boolean | number>>('admin/settings'), get<{ announcement: string }>('home')])
@@ -1785,26 +2040,108 @@ export function setupAdmin(host: AdminHost) {
     }
   }
 
-  for (const control of document.querySelectorAll<HTMLButtonElement>('[data-admin]')) {
-    control.addEventListener('click', () => { adminTab = control.dataset.admin!; void renderAdmin().catch(showError) })
+  function switchAdminTab(tab: string, member?: MemberAudit) {
+    memberAudit = member
+    adminTab = tab
+    el('admin').scrollTop = 0
+    void renderAdmin().catch(showError)
+    document.querySelector<HTMLButtonElement>('[data-admin][aria-pressed="true"]')?.focus({ preventScroll: true })
   }
 
-  async function cleanupReviews(scope: 'all' | 'unfeatured' | 'logs') {
-    const label = scope === 'logs' ? '清空对局日志' : scope === 'all' ? '清空全部云端复盘' : '清理非精选云端复盘'
-    if (!window.confirm(label + '？') || !window.confirm('再次确认。删除后无法恢复。')) return
-    const result = await api<{ deleted: number }>('admin/data/cleanup', 'POST', { scope, confirmed: true })
-    feedback('已删除 ' + result.deleted + ' 条记录')
-    await renderAdmin()
+  for (const control of document.querySelectorAll<HTMLButtonElement>('[data-admin]')) {
+    control.addEventListener('click', () => switchAdminTab(control.dataset.admin!))
+  }
+
+  async function loadCleanupPreview(scope: CleanupScope) {
+    cleanupController?.abort()
+    cleanupController = new AbortController()
+    const signal = cleanupController.signal
+    cleanupPreview = undefined
+    const counts = el('cleanup-counts')
+    const status = el('cleanup-status')
+    const confirm = button('cleanup-confirm')
+    counts.hidden = true
+    confirm.disabled = true
+    setListStatus(status, '正在计算清理范围…')
+    try {
+      const preview = await api<CleanupPreview>('admin/data/cleanup-preview?scope=' + scope, 'GET', undefined, signal)
+      if (signal.aborted || !dialog('cleanup-dialog').open) return
+      cleanupPreview = preview
+      const rows: [keyof CleanupCounts, string][] = scope === 'logs' ? [['logs', '对局日志']] : cleanupReviewCounts
+      setCountTiles(counts, rows.map(([key, label]) => [label, preview.counts[key]]))
+      counts.hidden = false
+      const empty = rows.every(([key]) => preview.counts[key] === 0)
+      confirm.disabled = empty
+      setListStatus(status, empty ? '这个范围内没有记录可清理' : '')
+    } catch (error) {
+      if (!signal.aborted && dialog('cleanup-dialog').open) {
+        setListStatus(status, error instanceof Error ? error.message : '无法预览清理范围', () => { void loadCleanupPreview(scope) }, '重新预览')
+      }
+    }
+  }
+
+  function openCleanup(scope: CleanupScope) {
+    el('cleanup-heading').textContent = cleanupLabels[scope]
+    el('cleanup-note').textContent = scope === 'logs'
+      ? '将删除现有对局日志，清理后无法恢复。'
+      : scope === 'unfeatured' ? '将删除所有非精选复盘，包括尚未审核的投稿。清理后无法恢复。'
+        : '将删除所有云端复盘，包括待审核投稿与已精选作品。清理后无法恢复。'
+    dialog('cleanup-dialog').showModal()
+    void loadCleanupPreview(scope)
+  }
+
+  async function applyCleanup() {
+    const preview = cleanupPreview
+    if (!preview || button('cleanup-confirm').disabled) return
+    const controller = cleanupController
+    const accountId = host.getUser()?.id
+    const { scope, revision } = preview
+    const status = el('cleanup-status')
+    cleanupPreview = undefined
+    button('cleanup-confirm').disabled = true
+    setListStatus(status, '正在清理…')
+    let result: { deleted: number }
+    try {
+      result = await api('admin/data/cleanup', 'POST', { scope, revision, confirmed: true })
+    } catch (error) {
+      if (cleanupController === controller && dialog('cleanup-dialog').open) {
+        el('cleanup-counts').hidden = true
+        setListStatus(status, error instanceof Error ? error.message : '无法完成清理', () => { void loadCleanupPreview(scope) }, '重新预览')
+      }
+      return
+    }
+    if (host.getUser()?.id !== accountId) return
+    const stillShowingPreview = cleanupController === controller && dialog('cleanup-dialog').open
+    if (stillShowingPreview) dialog('cleanup-dialog').close()
+    feedback(`已清理 ${result.deleted} 条${scope === 'logs' ? '对局日志' : '复盘'}`)
+    const refresh = host.getView() === 'admin' && adminTab === 'data' && (!dialog('cleanup-dialog').open || stillShowingPreview)
+    await Promise.all([refresh ? renderAdmin() : undefined, scope === 'logs' ? undefined : host.reloadHome()])
   }
 
   bind('preview-data', async () => {
-    const data = await api('admin/data/export')
-    el('data-preview-content').textContent = JSON.stringify(data, null, 2)
-    dialog('data-preview-dialog').showModal()
+    const signal = tabController?.signal
+    try {
+      const data = await api('admin/data/export', 'GET', undefined, signal)
+      if (signal?.aborted) return
+      el('data-preview-content').textContent = JSON.stringify(data, null, 2)
+      dialog('data-preview-dialog').showModal()
+    } catch (error) {
+      if (!signal?.aborted) throw error
+    }
   })
-  bind('cleanup-unfeatured', () => cleanupReviews('unfeatured'))
-  bind('cleanup-logs', () => cleanupReviews('logs'))
-  bind('cleanup-all', () => cleanupReviews('all'))
+  bind('cleanup-unfeatured', () => openCleanup('unfeatured'))
+  bind('cleanup-logs', () => openCleanup('logs'))
+  bind('cleanup-all', () => openCleanup('all'))
+  form('cleanup-form').addEventListener('submit', event => {
+    event.preventDefault()
+    void applyCleanup().catch(showError)
+  })
+  dialog('cleanup-dialog').addEventListener('close', () => {
+    if (dialog('cleanup-dialog').open) return
+    cleanupController?.abort()
+    cleanupController = undefined
+    cleanupPreview = undefined
+  })
   select('admin-ban-duration').addEventListener('change', syncBanDuration)
   dialog('admin-ban-dialog').addEventListener('close', () => {
     if (!dialog('admin-ban-dialog').open) banTarget = undefined
@@ -1853,6 +2190,44 @@ export function setupAdmin(host: AdminHost) {
   submit('notice-form', fields => manage({ type: 'announcement', value: fields.get('value') }))
   submit('broadcast-form', async fields => { await manage({ type: 'broadcast', value: fields.get('value') }); form('broadcast-form').reset() })
   watchListSearch(input('word-filter'), renderManagedWords, 0)
+  select('word-category-mode').addEventListener('change', syncCategoryMode)
+  dialog('word-category-dialog').addEventListener('close', () => {
+    if (!dialog('word-category-dialog').open) categorySource = undefined
+  })
+  submit('word-category-form', async fields => {
+    const source = categorySource
+    if (!source) return
+    const mode = fields.get('mode') === 'merge' ? 'merge' : 'rename'
+    const target = String(fields.get(mode === 'merge' ? 'target' : 'name') ?? '').trim()
+    const status = el('word-category-status')
+    if (!target || target === source || target === '全部') {
+      status.textContent = '请选择与原分类不同的有效名称。'
+      return
+    }
+    if (mode === 'rename' && managedWords.some(word => word.category === target)) {
+      status.textContent = '该分类已存在，可以选择合并到现有分类。'
+      return
+    }
+    const accountId = host.getUser()?.id
+    status.textContent = '正在保存分类…'
+    let result: { words: number; presets: number; rooms: number }
+    try {
+      result = await api('admin/words/category', 'POST', { source, target, mode })
+    } catch (error) {
+      if (dialog('word-category-dialog').open && categorySource === source) {
+        status.textContent = error instanceof Error ? error.message : '无法保存分类'
+      }
+      return
+    }
+    if (host.getUser()?.id !== accountId) return
+    if (selectedWordCategory === source) selectedWordCategory = target
+    if (dialog('word-category-dialog').open && categorySource === source) dialog('word-category-dialog').close()
+    feedback(`已更新 ${result.words} 条词目、${result.presets} 个预设、${result.rooms} 间画室`)
+    await Promise.all([
+      host.getView() === 'admin' && adminTab === 'words' && !dialog('word-category-dialog').open ? renderAdmin() : undefined,
+      host.reloadHome(),
+    ])
+  })
   bind('cancel-word-edit', resetWordEditor)
   submit('word-form', async fields => {
     const aliases = String(fields.get('aliases') ?? '').split(/[,，]/).map(alias => alias.trim()).filter(Boolean)

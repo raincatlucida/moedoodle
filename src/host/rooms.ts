@@ -1,7 +1,12 @@
-import { randomInt, scryptSync, randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomInt, randomUUID, scryptSync, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { WebSocket } from 'ws'
+import { isMinigame, lightningDuration, minigameDrawingSeconds, minigameMinimum, type MinigamePlayer, type MinigameReplayStep, type MinigameResult, type MinigameScore, type MinigameView } from '../shared/minigames.js'
 import type { ChatLine, Command, Mark, Player, RoomConfig, RoomEditableConfig, RoomEvent, RoomOptions, RoomState, RoomSummary, RoomVoteState, RoomWordbank, RoomWordbankSummary, RoundAction, User, VoiceMember, VoteKind } from '../shared/protocol.js'
 import { normalizeWord, validatePrivateWords } from '../shared/validation.js'
+import { createChainGame } from './chain-games.js'
+import { createDuetGame } from './duet-game.js'
+import { lightningGuessPoints } from './lightning-game.js'
+import type { MinigameDriver } from './minigame-driver.js'
 import type { Store } from './store.js'
 
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -21,6 +26,23 @@ const unavailableRoundAction: Record<RoundAction, string> = {
 type RoomCommand = Exclude<Command, { type: 'join' }>
 type RevealTransition = 'advance' | 'reroll' | 'restart' | 'finish'
 interface Question { word: string; aliases: string[]; category?: string }
+interface DrawingBoard { marks: Map<string, Mark>; points: number }
+const newBoard = (): DrawingBoard => ({ marks: new Map(), points: 0 })
+const isGuessMode = (mode: RoomConfig['mode']) => mode === 'guess' || mode === 'lightning'
+const isFreeDrawMode = (mode: RoomConfig['mode']) => mode === 'together' || mode === 'host'
+
+function roomRules(config: RoomConfig): RoomConfig {
+  if (config.mode === 'duet' && config.capacity !== 2) throw new Error('双人默契画只支持 2 人')
+  if (config.mode === 'telephone' && config.capacity < 3) throw new Error('画猜接龙至少需要 3 个席位')
+  if (config.mode === 'lightning') return { ...config, seconds: lightningDuration, artistOrder: 'rotate' }
+  if (isMinigame(config.mode)) {
+    return {
+      ...config, rounds: 1, seconds: minigameDrawingSeconds[config.mode],
+      artistOrder: 'rotate', hints: 'off', wordSource: 'default', privateWords: [],
+    }
+  }
+  return config
+}
 
 function questions(config: RoomConfig, store: Store) {
   validatePrivateWords(config)
@@ -35,6 +57,10 @@ function questions(config: RoomConfig, store: Store) {
   return [...byAnswer.values()]
 }
 
+function minigameWords(config: RoomConfig, store: Store) {
+  return questions({ ...config, wordSource: 'default', privateWords: [] }, store)
+}
+
 function summarizeWordbank({ category, wordSource, privateWords }: RoomWordbank): RoomWordbankSummary {
   return { category, wordSource, privateWordCount: privateWords.length }
 }
@@ -44,6 +70,8 @@ interface Member extends Player {
   socket?: WebSocket
   disconnectedAt?: number
   active?: string
+  activeBoard?: string
+  visibleBoard?: string | null
   redo: Mark[]
   muted: boolean
 }
@@ -76,15 +104,24 @@ export function sendRaw(socket: WebSocket, payload: string, ephemeral = false) {
   }
 }
 
+// 笔迹点是画布增量，漏掉任何一帧都会让接收端的画布不完整。
+function canDrop(event: RoomEvent) { return event.type === 'guess-feedback' }
+
 export function send(socket: WebSocket, event: RoomEvent) {
-  const ephemeral = event.type === 'points' || event.type === 'guess-feedback'
-  sendRaw(socket, JSON.stringify(event), ephemeral)
+  sendRaw(socket, JSON.stringify(event), canDrop(event))
 }
 
 export class Room {
   private readonly members = new Map<string, Member>()
   private readonly voice = new Map<string, VoiceMember>()
-  private readonly marks = new Map<string, Mark>()
+  private readonly board = newBoard()
+  private readonly minigameBoards = new Map<string, DrawingBoard>()
+  private minigame?: MinigameDriver
+  private replayId?: string
+  private lightning?: {
+    id: string; scores: MinigameScore[]; steps: MinigameReplayStep[]; departed: Set<string>
+    endedEarly: boolean; archivedStep?: string
+  }
   private readonly messages: ChatLine[] = []
   private readonly votes = new Map<string, VoteEntry>()
   private activeVoteKey: string | null = null
@@ -111,7 +148,6 @@ export class Room {
   private hintLevel = 0
   private wordHintAt = 0
   private chatId = 0
-  private pointCount = 0
   private lastArchived = ''
   private host: string
   private options: RoomConfig
@@ -128,7 +164,7 @@ export class Room {
     private readonly idleTimeoutMs = 30 * 60 * 1000,
   ) {
     this.host = host.id
-    this.options = options
+    this.options = roomRules(options)
     this.password = this.hashPassword(password)
     this.members.set(host.id, this.newMember(host))
   }
@@ -164,15 +200,37 @@ export class Room {
     return { ...this.options, hasPassword: this.password !== null }
   }
 
+  remapWordCategory(source: string, target: string) {
+    const changedPool = this.options.category === source
+    if (changedPool) {
+      this.options = { ...this.options, category: target }
+      if (isGuessMode(this.options.mode) && this.options.wordSource !== 'private' && this.gameWords.length) {
+        // Keep the current offer and answer; only refresh the pool used for subsequent offers.
+        this.gameWords = questions(this.options, this.store)
+      }
+    }
+    const vote = this.votes.get('wordbank')
+    const changedVote = vote?.wordbank?.category === source
+    if (changedVote && vote?.wordbank) vote.wordbank = { ...vote.wordbank, category: target }
+    if (changedPool || changedVote) this.broadcastStates()
+    return changedPool || changedVote
+  }
+
   updateConfig({ password, ...config }: RoomConfig & { password?: string }): RoomEditableConfig {
     if (!['lobby', 'finished'].includes(this.phase)) throw new Error('对局进行中，暂不能修改规则')
     if (config.capacity < this.members.size) throw new Error('人数上限不能低于已占用名额')
-    if (config.mode === 'guess') questions(config, this.store)
+    config = roomRules(config)
+    if (isGuessMode(config.mode)) questions(config, this.store)
+    else if (isMinigame(config.mode)) minigameWords(config, this.store)
     else validatePrivateWords(config)
     this.lastActivityAt = Date.now()
     if (password !== undefined) this.password = this.hashPassword(password)
     if (this.options.mode !== config.mode) {
       this.phase = 'lobby'
+      this.minigame = undefined
+      this.lightning = undefined
+      this.replayId = undefined
+      this.minigameBoards.clear()
       this.artist = null
       this.word = null
       this.round = 0
@@ -189,12 +247,15 @@ export class Room {
       this.activeVoteKey = null
       for (const member of this.members.values()) {
         this.endMark(member)
+        member.visibleBoard = undefined
         member.score = 0
         member.guessed = false
       }
     }
     this.clearVote('wordbank')
+    const changedMode = this.options.mode !== config.mode
     this.options = config
+    if (changedMode) this.resetBoard()
     this.broadcastStates()
     return this.config()
   }
@@ -205,7 +266,9 @@ export class Room {
 
   summary(): RoomSummary {
     return { id: this.id, title: this.options.title, mode: this.options.mode, count: this.members.size,
-      capacity: this.options.capacity, locked: this.password !== null, visibility: this.options.visibility }
+      capacity: this.options.capacity, locked: this.password !== null, visibility: this.options.visibility,
+      ...((isMinigame(this.options.mode) || this.options.mode === 'guess')
+        && this.phase !== 'lobby' && this.phase !== 'finished' ? { inProgress: true } : {}) }
   }
 
   onlineCount() {
@@ -249,7 +312,9 @@ export class Room {
     member.socket = socket
     member.online = true
     member.disconnectedAt = undefined
-    send(socket, { type: 'board', marks: [...this.marks.values()] })
+    const roundScore = this.lightning?.scores.find(player => player.id === user.id)
+    if (roundScore) member.score = roundScore.score
+    this.syncBoard(member, true)
     for (const line of this.messages) send(socket, { type: 'message', line })
     if (this.waitingForReconnect) this.advance(Date.now())
     else this.broadcastStates()
@@ -273,6 +338,7 @@ export class Room {
   announce(message: string) { this.say(message) }
 
   close(message: string) {
+    this.finishMinigame(Date.now())
     for (const member of this.members.values()) {
       if (!member.socket) continue
       send(member.socket, { type: 'closed', message })
@@ -281,7 +347,8 @@ export class Room {
     this.voice.clear()
     this.votes.clear()
     this.activeVoteKey = null
-    this.marks.clear()
+    this.board.marks.clear()
+    this.minigameBoards.clear()
     this.messages.length = 0
     this.choices = []
     this.correctPlayers.clear()
@@ -291,7 +358,7 @@ export class Room {
     this.flowers.clear()
     this.halfGuessed.clear()
     this.members.clear()
-    this.pointCount = 0
+    this.board.points = 0
   }
 
   remove(id: string, message: string) {
@@ -299,6 +366,11 @@ export class Room {
     if (!member) return
     this.endMark(member)
     this.members.delete(id)
+    const minigameId = this.minigame?.id ?? this.lightning?.id
+    if (minigameId && this.phase !== 'finished') {
+      this.recordMinigameStats(() => this.store.stats.games.leave(minigameId, id))
+    }
+    if (this.lightning && this.phase !== 'finished' && this.roundPlayers.includes(id)) this.lightning.departed.add(id)
     const voiceChanged = this.voice.delete(id)
     if (member.socket) {
       send(member.socket, { type: 'closed', message })
@@ -317,9 +389,20 @@ export class Room {
       }
       this.host = successorId ?? this.members.keys().next().value!
     }
-    if (this.artist === id && this.phase === 'drawing') {
+    if (this.minigame && this.minigame.phase !== 'finished') {
+      const now = Date.now()
+      if (this.minigame.deadline !== null && now >= this.minigame.deadline) {
+        for (const participant of this.members.values()) this.endMark(participant)
+      }
+      this.minigame.remove(id, now)
+      if (!this.members.size && this.minigame.deadline !== null) this.finishMinigame(now)
+      else this.syncMinigame(now)
+    } else if (this.lightning && !this.replayId && !this.members.size) {
+      this.finishMinigame(Date.now())
+    } else if (this.artist === id && this.phase === 'drawing') {
       this.reveal(Date.now(), 'advance', member.name)
     } else if (this.artist === id && this.phase === 'choosing') {
+      this.archiveLightning('left', member.name)
       this.round--
       this.advance(Date.now())
     } else if (this.waitingForReconnect) {
@@ -349,6 +432,14 @@ export class Room {
       this.close('画室长时间未活动，已自动关闭')
       return false
     }
+    if (this.minigame) {
+      if (this.minigame.deadline !== null && now >= this.minigame.deadline) {
+        for (const member of this.members.values()) this.endMark(member)
+        this.minigame.tick(now)
+        this.syncMinigame(now)
+      }
+      return true
+    }
     if (this.deadline !== null && now >= this.deadline) {
       if (this.phase === 'choosing') this.offerChoices(now, this.choices)
       else if (this.phase === 'drawing') this.reveal(now)
@@ -369,6 +460,18 @@ export class Room {
     if (this.deadline !== null && now >= this.deadline) this.tick(now)
     if (member.socket !== socket || !this.members.has(id)) throw new Error('请重新加入房间')
     if (command.type === 'leave') return this.remove(id, '已离开画室')
+    if (command.type === 'minigame-action') {
+      if (this.minigame) {
+        const view = this.minigame.view(id)
+        if (command.action === 'submit' && view.task === 'draw' && view.stepId === command.stepId) this.endMark(member)
+        this.minigame.submit(id, command, now)
+        return this.syncMinigame(now)
+      }
+      if (this.lightning && command.action === 'guess' && command.text && command.stepId === this.lightningStepId()) {
+        return this.guessLightning(member, command.text, now)
+      }
+      throw new Error('当前无法提交，请确认本轮任务')
+    }
     if (command.type === 'choose') {
       if (this.phase !== 'choosing' || id !== this.artist || !this.choices[command.index]) throw new Error('当前无法选择该题目')
       if (choicesExpired || (command.choiceSetId !== undefined && command.choiceSetId !== this.choiceSetId)) {
@@ -376,7 +479,10 @@ export class Room {
       }
       return this.beginDrawing(command.index, now)
     }
-    if (command.type === 'chat') return this.chat(member, command.text)
+    if (command.type === 'chat') {
+      if (this.minigamePrivacy()) throw new Error('当前阶段暂停聊天')
+      return this.chat(member, command.text)
+    }
     if (command.type === 'vote') {
       const kind = command.action ?? command.kind
       if (!kind) throw new Error('请指定投票类型')
@@ -386,6 +492,7 @@ export class Room {
     if (command.type === 'host-kick') return this.hostKick(member, command.target)
     if (command.type === 'host-round-action') {
       if (!this.canModerate(member)) throw new Error('只有房主或管理员可以直接调整对局')
+      if (this.minigame && command.action === 'end' && this.minigame.phase !== 'finished') return this.finishMinigame(now)
       this.requireRoundAction(command.action)
       this.clearVote(command.action)
       return this.applyRoundAction(command.action, member.id === this.host ? '房主' : '管理员')
@@ -395,14 +502,14 @@ export class Room {
       return this.proposeWordbank(member, { category, wordSource, privateWords })
     }
     if (command.type === 'hint') {
-      if (this.phase === 'drawing' && this.options.hints !== 'off' && this.hintLevel < 2) {
+      if (isGuessMode(this.options.mode) && this.phase === 'drawing' && this.options.hints !== 'off' && this.hintLevel < 2) {
         const maximum = this.options.hints === 'manual' ? 2 : 1
         if (this.hintLevel < maximum) this.hint(this.hintLevel + 1)
       }
       return
     }
     if (command.type === 'toggle-host-draw') {
-      if (id !== this.host || this.options.mode === 'guess') throw new Error('只有自由画室的房主可以切换权限')
+      if (id !== this.host || !isFreeDrawMode(this.options.mode)) throw new Error('只有自由画室的房主可以切换权限')
       const mode = this.options.mode === 'host' ? 'together' : 'host'
       for (const participant of this.members.values()) this.endMark(participant)
       this.options = { ...this.options, mode }
@@ -410,7 +517,7 @@ export class Room {
       return
     }
     if (command.type === 'flower') {
-      if (this.artist && this.artist !== id && this.phase === 'drawing' && !this.flowers.has(id)) {
+      if (this.options.mode === 'guess' && this.artist && this.artist !== id && this.phase === 'drawing' && !this.flowers.has(id)) {
         this.flowers.add(id)
         this.recordRanking(this.artist, 0, 1)
         this.say(`${member.name} 送出一朵小红花 🌸`)
@@ -418,13 +525,15 @@ export class Room {
       return
     }
     if (command.type === 'start') {
-      if (id !== this.host || this.options.mode !== 'guess' || !['lobby', 'finished'].includes(this.phase)) {
+      if (id !== this.host || isFreeDrawMode(this.options.mode) || !['lobby', 'finished'].includes(this.phase)) {
         throw new Error('当前无法开始游戏')
       }
-      this.start()
+      if (isGuessMode(this.options.mode)) this.start()
+      else this.startMinigame(now)
       return
     }
     if (command.type === 'voice-join') {
+      if (this.minigamePrivacy()) throw new Error('当前阶段暂停语音')
       if (!this.voice.has(id)) {
         this.voice.set(id, { id, name: member.name, muted: Boolean(member.muted), speaking: false })
         this.broadcastVoiceState()
@@ -467,6 +576,7 @@ export class Room {
       return
     }
     if (command.type === 'voice-signal') {
+      if (this.minigamePrivacy()) throw new Error('当前阶段暂停语音')
       if (!this.voice.has(id)) throw new Error('请先加入语音频道')
       if (command.to === id || !this.voice.has(command.to)) return
       const target = this.members.get(command.to)
@@ -474,57 +584,70 @@ export class Room {
       return
     }
     if (!this.canDraw(id)) throw new Error('当前轮到其他人作画')
+    const key = this.minigame?.drawingBoard(id) ?? undefined
+    const board = key === undefined ? this.board : this.minigameBoard(key)
     if (command.type === 'begin') {
-      if (member.active || this.marks.has(command.id)) throw new Error('笔画已存在')
-      if (this.marks.size >= maxMarks || this.pointCount >= maxBoardPoints) throw new Error('画布已满，可撤销或清空')
+      if (member.active || board.marks.has(command.id)) throw new Error('笔画已存在')
+      if (board.marks.size >= maxMarks || board.points >= maxBoardPoints) throw new Error('画布已满，可撤销笔画')
       const mark: Mark = { id: command.id, owner: id, pen: command.pen, points: [command.point], complete: false }
       member.redo = []
-      this.marks.set(mark.id, mark)
-      this.pointCount++
+      board.marks.set(mark.id, mark)
+      board.points++
       member.active = mark.id
-      this.broadcast({ type: 'mark', mark })
+      member.activeBoard = key
+      this.boardEvent({ type: 'mark', mark }, key)
     } else if (command.type === 'points') {
-      const mark = this.marks.get(command.id)
+      const mark = board.marks.get(command.id)
       if (!mark || member.active !== mark.id || mark.pen.brush === 'fill') return
-      const points = command.points.slice(0, Math.min(2048 - mark.points.length, maxBoardPoints - this.pointCount))
+      const points = command.points.slice(0, Math.min(2048 - mark.points.length, maxBoardPoints - board.points))
       if (points.length) {
         mark.points.push(...points)
-        this.pointCount += points.length
-        this.broadcast({ type: 'points', id: mark.id, points })
+        board.points += points.length
+        this.boardEvent({ type: 'points', id: mark.id, points }, key)
       }
     } else if (command.type === 'end' || command.type === 'cancel') {
       if (member.active === command.id) {
         if (command.type === 'end') this.endMark(member)
         else {
           member.active = undefined
-          this.removeMark(command.id)
+          member.activeBoard = undefined
+          this.removeMark(command.id, board, key)
         }
       }
     } else if (command.type === 'undo') {
       if (member.active) return
       let latest: Mark | undefined
-      for (const mark of this.marks.values()) {
+      for (const mark of board.marks.values()) {
         if (mark.owner === id && mark.complete) latest = mark
       }
       if (latest) {
         member.redo.push(latest)
-        this.removeMark(latest.id)
+        this.removeMark(latest.id, board, key)
       }
     } else if (command.type === 'redo') {
       const mark = member.redo.at(-1)
-      if (mark && this.marks.size < maxMarks && this.pointCount + mark.points.length <= maxBoardPoints) {
+      if (mark && board.marks.size < maxMarks && board.points + mark.points.length <= maxBoardPoints) {
         member.redo.pop()
-        this.marks.set(mark.id, mark)
-        this.pointCount += mark.points.length
-        this.broadcast({ type: 'mark', mark })
+        board.marks.set(mark.id, mark)
+        board.points += mark.points.length
+        this.boardEvent({ type: 'mark', mark }, key)
       }
     } else if (command.type === 'save') {
       if (this.options.mode === 'guess') throw new Error('猜画回合结束后自动保存')
+      if (!isFreeDrawMode(this.options.mode)) throw new Error('本玩法结束后会自动保存')
       if (this.archive()) this.say(`${member.name} 保存了画板复盘。`)
       else throw new Error('暂无新的已完成笔画')
     } else if (command.type === 'clear') {
+      if (this.options.mode === 'relay') throw new Error('接龙共画不能清空共用画布')
+      if (this.minigame && key !== undefined) {
+        this.endMark(member)
+        board.marks.clear()
+        board.points = 0
+        member.redo = []
+        return this.boardEvent({ type: 'board', marks: [] }, key)
+      }
       if (id !== this.host && id !== this.artist) throw new Error('只有房主或当前画师可以清空画布')
-      this.archive()
+      if (!this.lightning) this.archive()
       this.resetBoard()
     }
   }
@@ -546,9 +669,125 @@ export class Room {
   }
 
   private canDraw(id: string) {
+    if (this.minigame) return this.minigame.drawingBoard(id) !== null
     if (this.options.mode === 'together') return true
     if (this.options.mode === 'host') return id === this.host
     return this.phase === 'drawing' && id === this.artist
+  }
+
+  private startMinigame(now: number) {
+    const mode = this.options.mode
+    if (mode !== 'relay' && mode !== 'duet' && mode !== 'telephone') return
+    const participants = this.onlinePlayers()
+    if (participants.length < minigameMinimum[mode]) throw new Error(`至少需要 ${minigameMinimum[mode]} 位在线玩家`)
+    const words = minigameWords(this.options, this.store)
+    const prompt = words[randomInt(words.length)].word
+    for (const member of this.members.values()) {
+      this.endMark(member)
+      member.score = 0
+      member.guessed = false
+      member.redo = []
+    }
+    this.minigameBoards.clear()
+    this.replayId = undefined
+    this.votes.clear()
+    this.activeVoteKey = null
+    const options = {
+      id: randomUUID(), participants, prompt, now,
+      readBoard: (key: string) => [...(this.minigameBoards.get(key)?.marks.values() ?? [])].filter(mark => mark.complete),
+    }
+    this.minigame = mode === 'duet' ? createDuetGame(options) : createChainGame({ ...options, mode })
+    this.recordMinigameStats(() => this.store.stats.games.start(options.id, mode, participants.map(player => player.id), now))
+    this.pauseMinigameVoice()
+    this.syncMinigame(now, true)
+  }
+
+  private onlinePlayers(): MinigamePlayer[] {
+    return [...this.members.values()].filter(member => member.online).map(({ id, name }) => ({ id, name }))
+  }
+
+  private minigamePrivacy() {
+    return (this.options.mode === 'lightning' || this.options.mode === 'duet' || this.options.mode === 'telephone')
+      && (this.phase === 'choosing' || this.phase === 'drawing')
+  }
+
+  private pauseMinigameVoice() {
+    if (!this.voice.size) return
+    const mode = this.options.mode
+    if (mode !== 'lightning' && mode !== 'duet' && mode !== 'telephone') return
+    this.voice.clear()
+    this.broadcastVoiceState()
+  }
+
+  private syncMinigame(now: number, newMatch = false) {
+    const game = this.minigame
+    if (!game) return
+    const view = game.view('')
+    this.phase = game.phase === 'finished' ? 'finished' : 'drawing'
+    this.artist = view.actorId ?? null
+    this.round = view.step
+    this.deadline = game.deadline
+    for (const member of this.members.values()) this.syncBoard(member, newMatch)
+    if (game.result && !this.replayId) this.saveMinigame(game.id, game.participants, game.result, now)
+    this.broadcastStates()
+  }
+
+  private finishMinigame(now: number) {
+    if (this.minigame && this.minigame.phase !== 'finished') {
+      for (const member of this.members.values()) this.endMark(member)
+      this.minigame.finish(now)
+      this.syncMinigame(now)
+    } else if (this.lightning && this.phase !== 'finished') {
+      for (const member of this.members.values()) this.endMark(member)
+      this.lightning.endedEarly = true
+      this.archiveLightning('ended')
+      this.finishMatch()
+    }
+  }
+
+  private saveMinigame(id: string, participants: MinigamePlayer[], result: MinigameResult, now: number) {
+    if (!isMinigame(this.options.mode)) return
+    this.recordMinigameStats(() => this.store.stats.games.finish(id, result.endedEarly, now))
+    try {
+      this.store.minigameReplays.save(id, this.options.mode, this.options.title, participants.map(player => player.id),
+        result, now, this.store.serviceSettings().maxCloudReviews)
+      this.replayId = id
+    } catch (error) {
+      console.error('小游戏回放保存失败', error)
+      this.say('本次小游戏回放保存失败。')
+    }
+  }
+
+  private recordMinigameStats(write: () => void) {
+    try { write() }
+    catch (error) { console.error('小游戏统计记录失败', error) }
+  }
+
+  private minigameBoard(key: string) {
+    let board = this.minigameBoards.get(key)
+    if (!board) {
+      board = newBoard()
+      this.minigameBoards.set(key, board)
+    }
+    return board
+  }
+
+  private syncBoard(member: Member, force = false) {
+    const key = this.minigame?.boardKey(member.id)
+    if (!force && member.visibleBoard === key) return
+    if (member.visibleBoard !== key) member.redo = []
+    member.visibleBoard = key
+    if (!member.socket) return
+    const board = key === undefined ? this.board : key === null ? undefined : this.minigameBoards.get(key)
+    send(member.socket, { type: 'board', marks: board ? [...board.marks.values()] : [] })
+  }
+
+  private boardEvent(event: RoomEvent, key: string | undefined) {
+    if (key === undefined) { this.broadcast(event); return }
+    // 独立画布的笔画和重连快照使用同一套可见性规则。
+    for (const member of this.members.values()) {
+      if (member.socket && this.minigame?.boardKey(member.id) === key) send(member.socket, event)
+    }
   }
 
   private voiceMembers(): VoiceMember[] {
@@ -569,7 +808,7 @@ export class Room {
     }
     if (!hasOpen) return
     const payload = JSON.stringify(event)
-    const ephemeral = event.type === 'points' || event.type === 'guess-feedback'
+    const ephemeral = canDrop(event)
     for (const member of this.members.values()) {
       if (member.socket) sendRaw(member.socket, payload, ephemeral)
     }
@@ -607,10 +846,14 @@ export class Room {
       const isArtist = member.id === this.artist
       const canDraw = this.canDraw(member.id)
       const canModerate = this.canModerate(member)
-      const cacheKey = `${isArtist ? 1 : 0}:${canDraw ? 1 : 0}:${canModerate ? 1 : 0}`
+      const cacheKey = this.minigame || this.lightning ? member.id
+        : `${isArtist ? 1 : 0}:${canDraw ? 1 : 0}:${canModerate ? 1 : 0}`
       let payload = serialized.get(cacheKey)
       if (!payload) {
         const prompt = this.phase === 'drawing' && !isArtist ? null : this.word?.word ?? null
+        const minigame = this.minigame?.view(member.id) ?? this.lightningView(member)
+        const participants = this.minigame?.participants ?? this.lightning?.scores
+        if (minigame && this.replayId && participants?.some(player => player.id === member.id)) minigame.replayId = this.replayId
         const state: RoomState = {
           room,
           host: this.host,
@@ -622,15 +865,16 @@ export class Room {
           ...(choices && isArtist ? { choices, choiceSetId: this.choiceSetId } : {}),
           ...(reveal ? { reveal } : {}),
           ...(wordbank ? { wordbank } : {}),
-          rounds: this.options.rounds,
+          rounds: minigame?.totalSteps ?? this.options.rounds,
           artistOrder: this.options.artistOrder,
           hints: this.options.hints,
           deadline: this.deadline,
-          prompt,
+          prompt: this.minigame ? null : prompt,
           canDraw,
           canModerate,
           voice,
           vote,
+          ...(minigame ? { minigame } : {}),
         }
         payload = JSON.stringify({ type: 'state', state })
         serialized.set(cacheKey, payload)
@@ -639,11 +883,11 @@ export class Room {
     }
   }
 
-  private say(text: string, member?: Member) {
+  private say(text: string, member?: Member, cue?: ChatLine['cue']) {
     const line = { id: ++this.chatId, from: member?.id ?? null, name: member?.name ?? '喵朵朵', text }
     this.messages.push(line)
     if (this.messages.length > 40) this.messages.shift()
-    this.broadcast({ type: 'message', line })
+    this.broadcast({ type: 'message', line: cue ? { ...line, cue } : line })
   }
 
   private recordRanking(id: string, score: number, flowers: number) {
@@ -652,7 +896,65 @@ export class Room {
   }
 
   private isSpectator(id: string) {
-    return this.options.mode === 'guess' && this.phase !== 'lobby' && !this.roundPlayers.includes(id)
+    if (this.minigame) return !this.minigame.participants.some(player => player.id === id)
+    return isGuessMode(this.options.mode) && this.phase !== 'lobby'
+      && (!this.roundPlayers.includes(id) || Boolean(this.lightning?.departed.has(id)))
+  }
+
+  private lightningStepId() {
+    return `${this.lightning?.id}:${this.round}:${this.choiceSetId}`
+  }
+
+  private lightningScores() {
+    return [...(this.lightning?.scores ?? [])].sort((a, b) => b.score - a.score)
+  }
+
+  private lightningView(member: Member): MinigameView | undefined {
+    const game = this.lightning
+    const phase = this.phase
+    if (!game || phase === 'lobby') return
+    const artist = member.id === this.artist
+    const task = phase === 'finished' ? 'finished'
+      : phase !== 'drawing' || member.guessed || this.isSpectator(member.id) ? 'wait'
+        : artist ? 'draw' : 'guess'
+    return {
+      id: game.id, mode: 'lightning', phase, task, stepId: this.lightningStepId(),
+      step: this.round, totalSteps: this.options.rounds,
+      ...(this.artist ? { actorId: this.artist } : {}),
+      ...(phase === 'drawing' && artist && this.word ? { prompt: this.word.word } : {}),
+      ...(member.guessed ? { submitted: true } : {}),
+      scores: this.lightningScores(),
+    }
+  }
+
+  private guessLightning(member: Member, text: string, now: number) {
+    const game = this.lightning
+    if (member.muted) throw new Error('你已被禁言，暂时无法猜词')
+    if (!game || this.phase !== 'drawing' || !this.word || this.deadline === null
+      || this.isSpectator(member.id) || member.id === this.artist || this.correctPlayers.has(member.id)) {
+      throw new Error('当前无法提交答案')
+    }
+    if (!member.socket) return
+    const points = lightningGuessPoints(now, this.deadline)
+    if (!points) throw new Error('本轮时间已到')
+    const value = normalizeWord(text)
+    if (![this.word.word, ...this.word.aliases].some(answer => this.isCloseMatch(value, normalizeWord(answer)))) {
+      send(member.socket, { type: 'guess-feedback', feedback: 'wrong' })
+      return
+    }
+    for (const player of game.scores) {
+      const amount = player.id === member.id ? points : player.id === this.artist ? 3 : 0
+      player.score += amount
+      const participant = this.members.get(player.id)
+      if (participant) participant.score = player.score
+    }
+    member.guessed = true
+    this.correctPlayers.set(member.id, { id: member.id, name: member.name })
+    this.say(`${member.name} 猜中了！+${points} 分（画师 +3 分）`, undefined, 'correct')
+    if ([...this.members.values()].every(player =>
+      !player.online || player.id === this.artist || this.isSpectator(player.id) || player.guessed)) {
+      this.reveal(now)
+    } else this.broadcastStates()
   }
 
   private isCloseMatch(guess: string, candidate: string) {
@@ -696,7 +998,7 @@ export class Room {
           this.recordRanking(artist.id, artistPoints, 0)
         }
         this.recordRanking(member.id, points, 0)
-        this.say(`${member.name} 猜中了！+${points} 分${alreadyHalf ? '（补全满分 5 分）' : ''}（画师 +${artistPoints} 分）`)
+        this.say(`${member.name} 猜中了！+${points} 分${alreadyHalf ? '（补全满分 5 分）' : ''}（画师 +${artistPoints} 分）`, undefined, 'correct')
         let allGuessed = true
         for (const player of this.members.values()) {
           if (player.online && player.id !== this.artist && !this.isSpectator(player.id) && !player.guessed) {
@@ -758,7 +1060,8 @@ export class Room {
     if (kind === 'skip') return this.options.mode === 'guess' && this.phase === 'drawing'
     if (kind === 'restart') return this.options.mode === 'guess' && this.phase !== 'lobby'
     if (kind === 'reroll') return this.options.mode === 'guess' && ['choosing', 'drawing'].includes(this.phase)
-    if (kind === 'end') return this.options.mode === 'guess' && ['choosing', 'drawing', 'reveal'].includes(this.phase)
+    if (kind === 'end') return (isGuessMode(this.options.mode) || Boolean(this.minigame))
+      && ['choosing', 'drawing', 'reveal'].includes(this.phase)
     if (kind === 'wordbank') return this.canEditWordbank()
     return true
   }
@@ -884,7 +1187,7 @@ export class Room {
   }
 
   private canEditWordbank() {
-    return this.options.mode === 'guess'
+    return isGuessMode(this.options.mode)
   }
 
   private updateWordbank(wordbank: RoomWordbank, notice: string) {
@@ -1052,12 +1355,17 @@ export class Room {
   private applyRoundAction(action: RoundAction, source: '房主' | '管理员' | '投票') {
     const label = { skip: '跳过本轮', reroll: '更换本轮题目', restart: '重开对局', end: '提前结束对局' }[action]
     this.say(source === '投票' ? `${label}的投票已通过。` : `${source}已选择${label}。`)
+    if (action === 'end' && this.minigame) return this.finishMinigame(Date.now())
     if (action === 'skip') this.reveal()
     else this.requestTransition(action === 'end' ? 'finish' : action)
   }
 
   private requestTransition(transition: Exclude<RevealTransition, 'advance'>) {
     const now = Date.now()
+    if (this.lightning && transition === 'finish') {
+      this.lightning.endedEarly = true
+      if (this.phase === 'choosing') this.archiveLightning('ended')
+    }
     if (this.phase === 'drawing') {
       this.reveal(now, transition)
       return
@@ -1105,11 +1413,18 @@ export class Room {
         winner = member.name
       }
     }
-    try {
-      this.store.logMatch(this.options.title, this.roundPlayers.length, this.completedRounds, this.id, winner)
-      this.store.incrementGamesPlayed(this.roundPlayers)
-    } catch (error) {
-      console.error('保存对局日志失败', error)
+    if (this.lightning) {
+      this.saveMinigame(this.lightning.id, this.lightning.scores, {
+        steps: this.lightning.steps, scores: this.lightningScores(),
+        endedEarly: this.lightning.endedEarly || this.completedRounds < this.options.rounds,
+      }, Date.now())
+    } else {
+      try {
+        this.store.logMatch(this.options.title, this.roundPlayers.length, this.completedRounds, this.id, winner)
+        this.store.incrementGamesPlayed(this.roundPlayers)
+      } catch (error) {
+        console.error('保存对局日志失败', error)
+      }
     }
     this.phase = 'finished'
     this.artist = null
@@ -1123,7 +1438,8 @@ export class Room {
   }
 
   private start(reuseQuestions = false) {
-    this.lastActivityAt = Date.now()
+    const now = Date.now()
+    this.lastActivityAt = now
     const online = [...this.members.values()].filter(member => member.online)
     if (online.length < 2) throw new Error('至少需要两位玩家')
     const fixedArtist = reuseQuestions ? this.fixedArtist : this.options.artistOrder === 'host' ? this.host : null
@@ -1133,17 +1449,27 @@ export class Room {
     this.gameWords = gameWords
     this.fixedArtist = fixedArtist
     this.roundPlayers = online.map(member => member.id)
+    if (this.options.mode === 'lightning') {
+      const id = randomUUID()
+      this.lightning = {
+        id, scores: online.map(({ id, name }) => ({ id, name, score: 0 })), steps: [],
+        departed: new Set(), endedEarly: false,
+      }
+      this.recordMinigameStats(() => this.store.stats.games.start(id, 'lightning', this.roundPlayers, now))
+      this.replayId = undefined
+      this.pauseMinigameVoice()
+    }
     this.nextArtistIndex = 0
     this.playedWords.clear()
     this.round = 0
     this.completedRounds = 0
     for (const member of this.members.values()) member.score = 0
-    this.advance(Date.now())
+    this.advance(now)
   }
 
   private advance(now: number) {
     this.lastActivityAt = now
-    const artists = this.roundPlayers.filter(id => this.members.get(id)?.online)
+    const artists = this.roundPlayers.filter(id => this.members.get(id)?.online && !this.lightning?.departed.has(id))
     const fixedArtist = this.fixedArtist
     const enoughPlayers = artists.length >= 2
     const artistAvailable = !fixedArtist || artists.includes(fixedArtist)
@@ -1177,7 +1503,7 @@ export class Room {
   }
 
   private canResumeAfterReconnect(online: string[], fixedArtist: string | null) {
-    const reserved = this.roundPlayers.filter(id => this.members.get(id)?.disconnectedAt !== undefined)
+    const reserved = this.roundPlayers.filter(id => this.members.get(id)?.disconnectedAt !== undefined && !this.lightning?.departed.has(id))
     return online.length + reserved.length >= 2 &&
       (!fixedArtist || online.includes(fixedArtist) || reserved.includes(fixedArtist))
   }
@@ -1200,7 +1526,7 @@ export class Room {
     this.hintLevel = level
     const letters = [...this.word.word]
     this.say(level === 2 && letters.length > 1 ? `线索：${letters.length} 个字，开头是「${letters[0]}」。` :
-      `线索：${letters.length} 个字${this.word.category ? '，分类为' + this.word.category : ''}。`)
+      `线索：${letters.length} 个字${this.word.category ? '，分类为' + this.word.category : ''}。`, undefined, 'hint')
   }
 
   private reveal(now = Date.now(), transition: RevealTransition = 'advance', authorName?: string) {
@@ -1209,17 +1535,33 @@ export class Room {
     this.phase = 'reveal'
     this.afterReveal = transition
     this.completedRounds = Math.max(this.completedRounds, this.round)
+    const timedOut = this.deadline !== null && now >= this.deadline
     this.deadline = now + revealDuration
     for (const key of ['skip', 'reroll']) this.clearVote(key)
     for (const member of this.members.values()) this.endMark(member)
-    this.archive(this.word.word, authorName)
+    if (this.lightning) this.archiveLightning(authorName ? 'left' : transition === 'finish' ? 'ended' : timedOut ? 'timeout' : 'submitted', authorName)
+    else this.archive(this.word.word, authorName)
     this.say(`答案是「${this.word.word}」。`)
     if (!this.reconcileVotes()) this.broadcastStates()
   }
 
+  private archiveLightning(status: MinigameReplayStep['status'], authorName?: string) {
+    const game = this.lightning
+    const artist = this.artist
+    const key = this.lightningStepId()
+    if (!game || !artist || game.archivedStep === key) return
+    game.archivedStep = key
+    game.steps.push({
+      kind: 'drawing', playerId: artist,
+      playerName: authorName ?? game.scores.find(player => player.id === artist)?.name ?? '画师',
+      status, prompt: this.word?.word, marks: structuredClone([...this.board.marks.values()].filter(mark => mark.complete)),
+      correctPlayers: [...this.correctPlayers.values()].map(player => player.name),
+    })
+  }
+
   private archive(answer: string | null = null, authorName?: string) {
     try {
-      const completed = [...this.marks.values()].filter(mark => mark.complete)
+      const completed = [...this.board.marks.values()].filter(mark => mark.complete)
       const signature = completed.map(mark => mark.id).join(',')
       if (!signature || signature === this.lastArchived) return false
       const authorId = this.artist ?? this.host
@@ -1237,30 +1579,36 @@ export class Room {
   }
 
   private resetBoard() {
-    this.marks.clear()
-    this.pointCount = 0
+    this.board.marks.clear()
+    this.board.points = 0
     for (const member of this.members.values()) {
       member.active = undefined
+      member.activeBoard = undefined
       member.redo = []
     }
     this.broadcast({ type: 'board', marks: [] })
   }
 
-  private removeMark(id: string) {
-    const mark = this.marks.get(id)
+  private removeMark(id: string, board: DrawingBoard, key: string | undefined) {
+    const mark = board.marks.get(id)
     if (!mark) return
-    this.pointCount -= mark.points.length
-    this.marks.delete(id)
-    this.broadcast({ type: 'remove', id })
+    board.points -= mark.points.length
+    board.marks.delete(id)
+    this.boardEvent({ type: 'remove', id }, key)
   }
 
   private endMark(member: Member) {
     if (!member.active) return
-    const mark = this.marks.get(member.active)
+    const key = member.activeBoard
+    const board = key === undefined ? this.board : this.minigameBoards.get(key)
+    const mark = board?.marks.get(member.active)
     member.active = undefined
+    member.activeBoard = undefined
     if (!mark) return
+    if (mark.complete) return
     mark.complete = true
-    this.broadcast({ type: 'end', id: mark.id })
+    this.boardEvent({ type: 'end', id: mark.id }, key)
+    this.store.stats.recordOnline(member.id, { id: mark.id, brush: mark.pen.brush, color: mark.pen.color })
   }
 }
 
@@ -1274,7 +1622,9 @@ export class Rooms {
 
   create(options: RoomOptions, user: User) {
     if (this.active.size >= this.store.serviceSettings().maxRooms) throw new Error('服务器画室已满')
-    if (options.mode === 'guess') questions(options, this.store)
+    roomRules(options)
+    if (isGuessMode(options.mode)) questions(options, this.store)
+    else if (isMinigame(options.mode)) minigameWords(options, this.store)
     else validatePrivateWords(options)
     let id: string
     do {

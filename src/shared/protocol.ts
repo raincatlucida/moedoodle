@@ -1,10 +1,15 @@
 import type { z } from 'zod'
 import type { commandSchema, penSchema, pointSchema, roomConfig, roomOptions, roundActionSchema, voiceSignalSchema, voteKindSchema } from './validation.js'
+import type { MinigameView } from './minigames.js'
 
 export const modeLabels = {
   guess: '你画我猜',
   together: '茶绘共画',
   host: '仅房主可画',
+  relay: '接龙共画',
+  lightning: '闪电猜画',
+  duet: '双人默契画',
+  telephone: '画猜接龙',
 } as const
 
 export const brushes = {
@@ -60,6 +65,7 @@ export interface Player {
 export type RoomPlayer = Player
 export interface RoomSummary {
   id: string; title: string; mode: RoomOptions['mode']; count: number; capacity: number; locked: boolean; visibility: RoomConfig['visibility']
+  inProgress?: boolean
 }
 export interface VoiceMember {
   id: string; name: string; muted: boolean; speaking: boolean;
@@ -78,8 +84,9 @@ export interface RoomState {
   deadline: number | null; prompt: string | null; canDraw: boolean;
   voice: VoiceMember[];
   vote?: RoomVoteState | null;
+  minigame?: MinigameView;
 }
-export interface ChatLine { id: number; from: string | null; name: string; text: string }
+export interface ChatLine { id: number; from: string | null; name: string; text: string; cue?: 'correct' | 'hint' }
 export type RoomEvent =
   | { type: 'state'; state: RoomState }
   | { type: 'message'; line: ChatLine }
@@ -116,13 +123,14 @@ export interface ActivityAward {
   authorId: string | null
   award: string
 }
-export type ReviewMode = 'solo' | 'multiplayer' | 'guess' | 'together' | 'host'
+export type ReviewMode = 'solo' | 'multiplayer' | RoomOptions['mode']
 export interface Review extends Partial<ReviewDownloads> {
   id: number; title: string; answer: string | null; createdAt: number; featured: number;
   mode?: ReviewMode; author?: string | null; authorId?: string | null; roomCode?: string | null;
   markCount?: number; previewMarks?: Mark[];
   likes?: number; views?: number; tags?: string[]; liked?: boolean;
   submitted?: number; submissionReason?: string | null;
+  categoryId?: string | null;
   activityId?: number | null; activityTitle?: string | null; activityAward?: string | null;
 }
 export type ReviewSummary = Review

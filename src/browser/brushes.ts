@@ -16,6 +16,8 @@ interface Sample {
   distance: number
 }
 
+type CanvasRegion = [x: number, y: number, width: number, height: number]
+
 const densePointThreshold = 1800
 const denseBlockSize = 8
 
@@ -480,6 +482,7 @@ export class LiveStrokeBuffer {
   private height = 0
   private dense = false
   private rawCount = 0
+  private inkBounds: { minX: number; minY: number; maxX: number; maxY: number } | undefined
   private stableRawCount = 0
   private denseBlockEnd = 0
   private readonly denseRaw: Sample[] = []
@@ -523,6 +526,7 @@ export class LiveStrokeBuffer {
     this.markId = undefined
     this.dense = false
     this.rawCount = 0
+    this.inkBounds = undefined
     this.stableRawCount = 0
     this.denseBlockEnd = 0
     this.denseRaw.length = 0
@@ -601,6 +605,30 @@ export class LiveStrokeBuffer {
     this.samples.push(point)
   }
 
+  private extendInkBounds(points: Mark['points']) {
+    const [x, y] = points[this.rawCount]
+    const bounds = this.inkBounds ??= { minX: x, minY: y, maxX: x, maxY: y }
+    for (let index = this.rawCount; index < points.length; index++) {
+      const [px, py] = points[index]
+      bounds.minX = Math.min(bounds.minX, px)
+      bounds.minY = Math.min(bounds.minY, py)
+      bounds.maxX = Math.max(bounds.maxX, px)
+      bounds.maxY = Math.max(bounds.maxY, py)
+    }
+  }
+
+  private inkRegion(width: number, height: number, base: number, scale: number): CanvasRegion | undefined {
+    if (!this.inkBounds) return
+    const { minX, minY, maxX, maxY } = this.inkBounds
+    // 平滑点始终在原始坐标范围内。为墨迹轮廓的连接、圆头和抗锯齿留出余量。
+    const padding = Math.max(0.6 * scale, base) + 2
+    const left = Math.max(0, Math.floor(minX * width - padding))
+    const top = Math.max(0, Math.floor(minY * height - padding))
+    const right = Math.min(width, Math.ceil(maxX * width + padding))
+    const bottom = Math.min(height, Math.ceil(maxY * height + padding))
+    return [left, top, right - left, bottom - top]
+  }
+
   private syncSamples(mark: Mark, width: number, height: number) {
     const totalPoints = mark.points.length
     const dense = totalPoints > densePointThreshold
@@ -610,6 +638,7 @@ export class LiveStrokeBuffer {
       this.dense = dense
     }
     if (totalPoints === this.rawCount) return
+    if (mark.pen.brush === 'round' || mark.pen.brush === 'fine') this.extendInkBounds(mark.points)
 
     const toSample = (index: number) => strokePoint(mark.points[index], width, height, mark.pen.pressure !== false)
     let readRaw = toSample
@@ -1016,9 +1045,14 @@ export class LiveStrokeBuffer {
     const tailSamples = this.samples.slice(tailFrom)
     const tailRadii = this.radii.slice(tailFrom)
 
-    frame.clearRect(0, 0, width, height)
+    const region = this.inkRegion(width, height, base, scale)
+    const clearRegion: CanvasRegion = region ?? [0, 0, width, height]
+    frame.clearRect(...clearRegion)
     frame.globalAlpha = 1
-    if (this.committedSampleEnd > 0) frame.drawImage(committed.canvas, 0, 0)
+    if (this.committedSampleEnd > 0) {
+      if (region) frame.drawImage(committed.canvas, ...region, ...region)
+      else frame.drawImage(committed.canvas, 0, 0)
+    }
     frame.fillStyle = brush === 'eraser' ? '#000000' : color
     frame.globalAlpha = 1
     frame.fill(inkPath(tailSamples, tailRadii))
@@ -1116,7 +1150,8 @@ export class LiveStrokeBuffer {
 
     target.globalCompositeOperation = brush === 'eraser' ? 'destination-out' : 'source-over'
     target.globalAlpha = opacity
-    target.drawImage(frame.canvas, 0, 0)
+    if (region) target.drawImage(frame.canvas, ...region, ...region)
+    else target.drawImage(frame.canvas, 0, 0)
     target.restore()
   }
 }

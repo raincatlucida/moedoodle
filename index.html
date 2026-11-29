@@ -7,8 +7,14 @@
   <meta name="description" content="喵朵朵多人画室，邀请好友一起画画。">
   <link rel="icon" href="/assets/favicon.png" type="image/png">
   <link rel="stylesheet" href="/src/browser/style.css">
+  <link rel="stylesheet" href="/src/browser/draft-library.css">
+  <link rel="stylesheet" href="/src/browser/admin.css">
   <link rel="stylesheet" href="/src/browser/material-palettes.css">
   <link rel="stylesheet" href="/src/browser/studio-rounds.css">
+  <link rel="stylesheet" href="/src/browser/studio-immersion.css">
+  <link rel="stylesheet" href="/src/browser/minigames.css">
+  <link rel="stylesheet" href="/src/browser/stats.css">
+  <link rel="stylesheet" href="/src/browser/tool-plugins.css">
   <title>喵朵朵 · 多人画室</title>
 </head>
 <body>
@@ -38,7 +44,7 @@
         <div class="lobby-hero-card">
           <p class="eyebrow">Raincat Studio</p>
           <h1>喵朵朵</h1>
-          <p class="hero-subtitle">联机你画我猜 · 茶绘共画 · 单人抽题练习</p>
+          <p class="hero-subtitle">邀请好友开房，或试试单人绘画</p>
           <div class="hero-grid-actions">
             <button id="create-link" class="entry-card primary">
               <strong>创建画室</strong>
@@ -64,8 +70,18 @@
               <strong>历史</strong>
               <span>回放本机与云端对局复盘</span>
             </button>
+            <button id="home-drafts" type="button" class="entry-card">
+              <strong>我的草稿</strong>
+              <span>继续编辑云端草稿</span>
+            </button>
           </div>
+          <button id="lobby-music-play" type="button" class="quiet compact-btn" hidden>播放背景音乐</button>
+          <button id="lobby-plugins" type="button" class="quiet compact-btn" aria-haspopup="dialog" aria-controls="plugins-dialog">工具插件</button>
           <button id="first-run-admin" type="button" class="primary first-run-admin" hidden>设置管理员</button>
+          <section class="minigame-shelf" aria-labelledby="minigame-shelf-title">
+            <h2 id="minigame-shelf-title">小游戏</h2>
+            <div id="minigame-lobby-cards" class="minigame-lobby-cards"></div>
+          </section>
         </div>
         <div class="lobby-float-col">
           <div id="announcement" class="notice announcement" hidden></div>
@@ -76,6 +92,12 @@
           <section id="featured-shelf" class="lobby-panel glass-panel" hidden>
             <h2>精选画作</h2>
             <ul id="featured-cards" class="featured-cards"></ul>
+          </section>
+          <section id="lobby-stats" class="lobby-panel glass-panel stats-panel stats-public" aria-labelledby="lobby-stats-title">
+            <h2 id="lobby-stats-title">近 7 天热门</h2>
+            <p id="lobby-stats-status" class="stats-status" role="status"></p>
+            <div id="lobby-stats-body"></div>
+            <button id="lobby-stats-retry" type="button" class="quiet compact-btn" hidden>重试加载热门统计</button>
           </section>
           <section class="lobby-panel glass-panel">
             <div class="section-head">
@@ -132,14 +154,29 @@
                 <span id="round-status" aria-live="polite">画室已就绪</span>
                 <span id="connection" role="status" hidden></span>
                 <span id="island-notice" role="status" hidden></span>
+                <span id="draft-sync-status" role="status" hidden></span>
+                <span id="draft-local-status" role="status" hidden></span>
               </span>
               <span id="chat-voice-pill" class="chat-voice-pill" hidden></span>
               <span id="island-vote-count" class="island-vote-count" hidden></span>
-              <span id="clock" class="clock" role="timer"></span>
+              <span id="clock" class="clock" role="timer" hidden></span>
               <span id="chat-unread" hidden></span>
               <span class="chat-chevron" aria-hidden="true">▾</span>
             </button>
-            <progress id="round-progress" value="0" max="1" aria-label="作画剩余时间" hidden></progress>
+            <button id="draft-sync-action" type="button" class="quiet compact-btn" hidden>重试</button>
+            <progress id="round-progress" value="0" max="1" aria-label="对局剩余时间" hidden></progress>
+          </div>
+          <div id="minigame-controls" class="minigame-controls" aria-label="小游戏操作" hidden>
+            <div id="minigame-choices" class="minigame-choices" hidden></div>
+            <div class="minigame-actions" hidden>
+              <button id="minigame-start" type="button" class="primary compact-btn" hidden>开始对局</button>
+              <button id="minigame-submit" type="button" class="primary compact-btn" hidden>交棒</button>
+              <button id="minigame-replay" type="button" class="quiet compact-btn" hidden>看回放</button>
+            </div>
+            <form id="minigame-guess-form" class="minigame-guess-form" hidden>
+              <input id="minigame-guess" name="text" type="text" maxlength="60" autocomplete="off" required aria-label="输入猜测" placeholder="输入猜测">
+              <button type="submit" class="primary compact-btn">提交</button>
+            </form>
           </div>
           <ol id="island-danmaku" class="island-danmaku" aria-live="polite"></ol>
           <div id="chat-panel" class="panel chat-island-panel" hidden>
@@ -150,6 +187,7 @@
                 <button id="chat-collapse" type="button" class="quiet compact-btn" aria-label="收起聊天岛">收起</button>
               </div>
             </div>
+            <p id="island-full-summary" hidden></p>
             <button id="room-reconnect" type="button" class="compact-btn" hidden>重新连接</button>
             <div id="vote-banner" class="vote-banner" role="status" aria-live="polite" hidden>
               <span id="vote-banner-text" class="vote-banner-text"></span>
@@ -168,6 +206,8 @@
               <ul id="phase-players" class="phase-players"></ul>
               <div id="round-results" hidden></div>
             </section>
+            <ol id="minigame-results" class="minigame-scores" aria-label="闪电猜画本局排名" hidden></ol>
+            <p id="minigame-chat-paused" class="minigame-chat-paused" hidden>保密阶段暂停聊天和语音</p>
             <div id="voice-bar" class="voice-bar" hidden>
               <div class="voice-bar-head">
                 <span id="voice-status" class="voice-status" aria-live="polite">语音未加入</span>
@@ -193,11 +233,18 @@
         </button>
         <div class="studio-title-wrap"><p id="room-mode" class="eyebrow"></p><h1 id="room-title"></h1></div>
         <div class="actions">
-          <button id="studio-layout-btn" type="button" class="quiet" title="编辑画室布局" aria-haspopup="dialog" aria-controls="studio-layout-editor">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="M3 9h18m-8 0v11"/></svg>
-            布局
+          <button id="studio-music-play" type="button" class="quiet studio-icon-button" title="播放背景音乐" aria-label="播放背景音乐" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 11-2v13M9 5v13"/><ellipse cx="6" cy="18" rx="3" ry="2.5"/><ellipse cx="17" cy="16" rx="3" ry="2.5"/></svg>
           </button>
-          <button id="studio-preferences" type="button" class="quiet studio-icon-button" title="设置" aria-label="设置">⚙</button>
+          <button id="studio-plugins" type="button" class="quiet studio-icon-button" aria-label="工具插件" title="工具插件" aria-haspopup="dialog" aria-controls="plugins-dialog">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h3v3a2 2 0 1 0 4 0V3h5v5h-3a2 2 0 1 0 0 4h3v5h-5v-2a2 2 0 1 0-4 0v2H6v-5h2a2 2 0 1 0 0-4H6V3Z"/></svg>
+          </button>
+          <button id="studio-layout-btn" type="button" class="quiet studio-icon-button" title="编辑画室布局" aria-label="编辑画室布局" aria-haspopup="dialog" aria-controls="studio-layout-editor">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="M3 9h18m-8 0v11"/></svg>
+          </button>
+          <button id="studio-preferences" type="button" class="quiet studio-icon-button" title="设置" aria-label="设置">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3h4l.8 3.2 2.8 1.6 3-.9 2 3.5-2.2 2.3v3.2l2.2 2.3-2 3.5-3-.9-2.8 1.6L14 23h-4l-.8-2.6-2.8-1.6-3 .9-2-3.5 2.2-2.3v-3.2L1.4 8.4l2-3.5 3 .9 2.8-1.6L10 3z" transform="translate(2 1) scale(.83)"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
           <button id="studio-pen-panel-toggle" type="button" class="quiet studio-icon-button" title="画笔和画布操作" aria-label="画笔和画布操作" aria-controls="pen-panel" aria-expanded="false" hidden>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15l-1 6z"/></svg>
           </button>
@@ -222,21 +269,14 @@
               <button id="hand-tool" type="button" class="quiet studio-icon-button has-tip" data-tip="抓手平移 (H)" aria-label="抓手平移" aria-pressed="false">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 13V5a1.5 1.5 0 0 1 3 0v6-8a1.5 1.5 0 0 1 3 0v8-6a1.5 1.5 0 0 1 3 0v7-4a1.5 1.5 0 0 1 3 0v7a7 7 0 0 1-7 7h-1a6 6 0 0 1-5-3l-4-6a1.6 1.6 0 0 1 2.5-2z"/></svg>
               </button>
-              <button id="zoom-out" type="button" class="quiet has-tip" data-tip="缩小画布" aria-label="缩小画布">−</button>
+              <button id="zoom-out" type="button" class="quiet has-tip" data-tip="缩小画布" aria-label="缩小画布" disabled>−</button>
               <button id="zoom-reset" type="button" class="quiet zoom-reset-chip has-tip" data-tip="点击复原 100%" aria-label="缩放比例，点击复原">100%</button>
               <button id="zoom-in" type="button" class="quiet has-tip" data-tip="放大画布" aria-label="放大画布">＋</button>
+              <button id="studio-enter-immersion" type="button" class="quiet studio-icon-button" title="全屏画板" aria-label="全屏画板" hidden>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5m11-5h5v5m0 6v5h-5m-6 0H4v-5"/></svg>
+              </button>
               <button id="room-settings" type="button" class="quiet studio-icon-button" title="画室设置" aria-label="画室设置" hidden>
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16M8 5v4m8 1v4m-5 1v4"/></svg>
-              </button>
-              <button id="solo-next" type="button" class="primary compact-btn" hidden>下一题</button>
-              <button id="mobile-solo-next" type="button" class="primary compact-btn" hidden>下一题</button>
-            </div>
-            <div class="dock-group mobile-quick-group">
-              <button id="mobile-undo" type="button" class="quiet studio-icon-button" aria-label="撤销" title="撤销">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5-5 5 5 5m-5-5h10a5 5 0 0 1 0 10"/></svg>
-              </button>
-              <button id="mobile-redo" type="button" class="quiet studio-icon-button" aria-label="重做" title="重做">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5 5 5-5 5m5-5H10a5 5 0 0 0 0 10"/></svg>
               </button>
             </div>
           </div>
@@ -327,7 +367,21 @@
       </aside>
       <div id="mobile-pen-island" class="mobile-pen-island" data-studio-card="mobilePen" role="group" aria-label="绘画快捷栏" hidden>
         <div id="mobile-pen-tools" class="mobile-pen-tools"></div>
+        <div class="studio-history-actions">
+          <button id="mobile-undo" type="button" class="quiet studio-icon-button" aria-label="撤销" title="撤销">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5-5 5 5 5m-5-5h10a5 5 0 0 1 0 10"/></svg>
+          </button>
+          <button id="mobile-redo" type="button" class="quiet studio-icon-button" aria-label="重做" title="重做">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5 5 5-5 5m5-5H10a5 5 0 0 0 0 10"/></svg>
+          </button>
+        </div>
+        <button id="solo-next" type="button" class="primary compact-btn" hidden>下一题</button>
+        <button id="mobile-solo-next" type="button" class="primary compact-btn" hidden>下一题</button>
       </div>
+      <button id="studio-exit-immersion" type="button" class="quiet studio-icon-button studio-immersion-exit" title="退出全屏 (Esc)" aria-label="退出全屏" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h5V4m6 0v5h5m0 6h-5v5m-6 0v-5H4"/></svg>
+        <span>退出全屏</span>
+      </button>
       <section id="studio-shortcut-panel" class="panel studio-shortcut-panel" aria-labelledby="studio-shortcut-title" hidden>
         <div class="section-head">
           <h2 id="studio-shortcut-title"></h2>
@@ -406,6 +460,19 @@
           <label class="checkbox-row"><input id="profile-online" type="checkbox" checked> 在大厅与画室中显示在线状态</label>
           <button type="submit" class="primary">保存个人设置</button>
         </form>
+        <section id="profile-stats" class="miuix-card stats-panel stats-report stats-personal" aria-labelledby="profile-stats-title" hidden>
+          <div class="stats-heading">
+            <h2 id="profile-stats-title">我的统计</h2>
+            <select id="profile-stats-range" aria-label="个人统计时间">
+              <option value="7d">近 7 天</option>
+              <option value="30d" selected>近 30 天</option>
+              <option value="all">累计</option>
+            </select>
+          </div>
+          <p id="profile-stats-status" class="stats-status" role="status"></p>
+          <div id="profile-stats-body"></div>
+          <button id="profile-stats-retry" type="button" class="quiet compact-btn" hidden>重试加载个人统计</button>
+        </section>
         <section class="miuix-card profile-works-section" aria-label="我的作品与投稿">
           <div class="section-head">
             <h3>我的作品与投稿</h3>
@@ -416,7 +483,17 @@
             <select id="profile-works-status" autocomplete="off" aria-label="按作品状态筛选">
               <option value="all">全部状态</option><option value="saved">云端存档</option><option value="pending">待审核</option><option value="featured">已精选</option>
             </select>
+            <select id="profile-works-category" aria-label="按个人分类筛选" hidden><option value="">全部分类</option><option value="uncategorized">未分类</option></select>
             <button id="profile-works-clear" type="button" class="quiet compact-btn" hidden>清除筛选</button>
+          </div>
+          <div class="actions profile-library-actions" id="profile-library-actions" hidden>
+            <button id="profile-drafts" type="button" class="quiet compact-btn">我的草稿</button>
+            <button id="profile-personal-categories" type="button" class="quiet compact-btn">管理个人分类</button>
+          </div>
+          <div id="profile-works-batch" class="library-batch" aria-label="批量整理作品" role="group" hidden>
+            <label class="checkbox-row"><input id="profile-works-batch-all" type="checkbox">全选已显示</label>
+            <span id="profile-works-batch-count" class="muted" role="status"></span>
+            <button id="profile-works-batch-move" type="button" class="quiet compact-btn" disabled>批量移动分类</button>
           </div>
           <ul id="profile-works" class="room-list"></ul>
           <div class="actions player-list-actions">
@@ -427,17 +504,52 @@
       </div>
     </section>
 
+    <section id="drafts" class="page miuix-page" aria-labelledby="drafts-title" hidden>
+      <div class="miuix-header">
+        <button id="drafts-back" type="button" class="miuix-back">‹ 返回</button>
+        <h1 id="drafts-title">我的草稿</h1>
+        <button id="drafts-new" type="button" class="primary compact-btn">新画一张</button>
+      </div>
+      <section id="draft-recovery" class="panel draft-recovery" aria-labelledby="draft-recovery-heading" hidden>
+        <h2 id="draft-recovery-heading">本机可恢复的草稿</h2>
+        <p id="draft-recovery-status" class="player-list-status" role="status"></p>
+        <ul id="draft-recovery-list" class="room-list"></ul>
+      </section>
+      <div class="player-filters draft-filters">
+        <input id="drafts-search" type="search" maxlength="60" autocomplete="off" placeholder="搜索草稿标题…" aria-label="搜索草稿标题">
+        <select id="drafts-category" aria-label="按个人分类筛选"><option value="">全部分类</option><option value="uncategorized">未分类</option></select>
+        <button id="drafts-clear" type="button" class="quiet compact-btn" hidden>清除筛选</button>
+        <button id="drafts-categories" type="button" class="quiet compact-btn">管理个人分类</button>
+      </div>
+      <p id="drafts-status" class="player-list-status" role="status"></p>
+      <div id="drafts-batch" class="library-batch" aria-label="批量整理云草稿" role="group" hidden>
+        <label class="checkbox-row"><input id="drafts-batch-all" type="checkbox">全选已显示</label>
+        <span id="drafts-batch-count" class="muted" role="status"></span>
+        <button id="drafts-batch-move" type="button" class="quiet compact-btn" disabled>批量移动分类</button>
+        <button id="drafts-batch-delete" type="button" class="quiet compact-btn" disabled>批量删除</button>
+      </div>
+      <ul id="drafts-list" class="room-list"></ul>
+      <button id="drafts-retry" type="button" class="quiet" hidden>重试</button>
+    </section>
+
     <section id="reviews" class="page" hidden>
       <div class="section-head"><h1>历史记录</h1></div>
       <div class="player-filters">
         <input id="review-search" type="search" maxlength="60" autocomplete="off" placeholder="搜索标题或题目…" aria-label="搜索历史记录">
-        <select id="review-source" autocomplete="off" aria-label="历史记录来源"><option value="all">全部记录</option><option value="local">本机记录</option><option value="featured">云端精选</option></select>
+        <select id="review-source" autocomplete="off" aria-label="历史记录来源"><option value="all">绘画记录</option><option value="local">本机记录</option><option value="featured">云端精选</option><option value="minigames">我的小游戏</option></select>
+        <select id="minigame-history-mode" aria-label="小游戏玩法" hidden><option value="">全部玩法</option></select>
         <button id="review-clear" type="button" class="quiet compact-btn" hidden>清除筛选</button>
       </div>
       <ul id="review-list" class="room-list"></ul>
       <p id="review-count" role="status"></p>
       <button id="review-retry" type="button" class="quiet" hidden>重试</button>
       <button id="review-more" type="button" class="quiet" hidden>加载更多</button>
+      <section id="minigame-history" aria-label="小游戏回放" hidden>
+        <ul id="minigame-history-list" class="room-list"></ul>
+        <p id="minigame-history-status" class="player-list-status" role="status"></p>
+        <button id="minigame-history-retry" type="button" class="quiet" hidden>重试</button>
+        <button id="minigame-history-more" type="button" class="quiet" hidden>加载更多</button>
+      </section>
     </section>
 
     <section id="settings" class="page miuix-page" hidden>
@@ -504,13 +616,45 @@
             </label>
           </div>
         </section>
-        <section class="miuix-group" aria-label="作画与交互">
-          <h2 class="miuix-group-title">作画与交互</h2>
+        <section class="miuix-group" aria-labelledby="settings-audio-heading">
+          <h2 id="settings-audio-heading" class="miuix-group-title">声音与音乐</h2>
           <div class="miuix-card">
             <label class="miuix-row">
               <span><strong>音效反馈</strong><small>回合切换、猜中与提示音</small></span>
               <input id="settings-sound" class="miuix-switch" type="checkbox">
             </label>
+            <label class="miuix-row">
+              <span><strong>音效音量</strong></span>
+              <input id="settings-sound-volume" type="range" min="0" max="100" value="70">
+            </label>
+            <label class="miuix-row">
+              <span><strong>音效包</strong></span>
+              <select id="settings-sound-pack"><option value="">内置音效</option></select>
+            </label>
+            <div class="miuix-row miuix-static-row">
+              <button id="settings-sound-preview" type="button" class="miuix-btn secondary">试听音效</button>
+            </div>
+            <label class="miuix-row">
+              <span><strong>背景音乐</strong><small>在前台大厅和画室播放</small></span>
+              <input id="settings-music" class="miuix-switch" type="checkbox">
+            </label>
+            <label class="miuix-row">
+              <span><strong>音乐曲目</strong></span>
+              <select id="settings-music-track"><option value="">跟随推荐曲目</option></select>
+            </label>
+            <label class="miuix-row">
+              <span><strong>音乐音量</strong></span>
+              <input id="settings-music-volume" type="range" min="0" max="100" value="30">
+            </label>
+            <div class="miuix-row miuix-static-row">
+              <button id="settings-music-preview" type="button" class="miuix-btn secondary">试听音乐</button>
+            </div>
+            <p id="settings-audio-status" class="feedback-line" role="status"></p>
+          </div>
+        </section>
+        <section class="miuix-group" aria-label="作画与交互">
+          <h2 class="miuix-group-title">作画与交互</h2>
+          <div class="miuix-card">
             <label class="miuix-row">
               <span><strong>仅用触控笔落笔</strong><small>开启后手指触摸仅用于缩放与平移</small></span>
               <input id="pen-only" class="miuix-switch" type="checkbox">
@@ -576,54 +720,146 @@
 
     <section id="admin" class="page" hidden>
       <h1>画室管理</h1>
-      <nav id="admin-tabs" class="actions" aria-label="管理功能">
-        <button data-admin="rooms" aria-pressed="true">房间与公告</button>
-        <button data-admin="users" aria-pressed="false">用户管理</button>
-        <button data-admin="words" aria-pressed="false">云端词库</button>
-        <button data-admin="reviews" aria-pressed="false">历史与精选</button>
-        <button data-admin="activities" aria-pressed="false">活动</button>
-        <button data-admin="audit" aria-pressed="false">操作审计</button>
-        <button data-admin="matches" aria-pressed="false">对局记录</button>
-        <button data-admin="data" aria-pressed="false">数据管理</button>
-        <button data-admin="settings" aria-pressed="false">服务配置</button>
-      </nav>
-      <form id="service-form" class="compact-form" hidden>
-        <label>最大并发房间数<input name="maxRooms" type="number" min="1" max="200" required></label>
-        <label>非精选云端多人复盘上限<input name="maxCloudReviews" type="number" min="1" max="1000" required></label>
-        <label>非精选云端单人复盘上限<input name="maxSoloCloudReviews" type="number" min="1" max="500" required></label>
-        <label>本机复盘上限<input name="maxLocalReviews" type="number" min="1" max="50" required></label>
-        <label><span><input name="showRooms" type="checkbox"> 首页展示公开房间</span></label>
-        <label><span><input name="showFeatured" type="checkbox"> 首页展示精选画作</span></label>
-        <button type="submit">保存服务配置</button>
-      </form>
-      <div id="admin-data" hidden>
-        <p id="data-stats" role="status"></p>
-        <dl id="data-counts" class="data-counts"></dl>
-        <div class="actions">
-          <button id="preview-data" type="button">查看数据快照</button>
-          <a href="/api/admin/data/export" download>下载 JSON</a>
-          <button id="cleanup-unfeatured">清理非精选复盘</button>
-          <button id="cleanup-all">清空全部复盘</button>
-          <button id="cleanup-logs">清空对局日志</button>
+      <div class="admin-layout">
+        <nav id="admin-tabs" aria-label="管理功能">
+          <div class="admin-nav-group" role="group" aria-labelledby="admin-nav-operations">
+            <p id="admin-nav-operations">日常运营</p>
+            <button type="button" data-admin="rooms" aria-pressed="true" aria-controls="admin-workspace">房间与公告</button>
+            <button type="button" data-admin="users" aria-pressed="false" aria-controls="admin-workspace">用户管理</button>
+            <button type="button" data-admin="reviews" aria-pressed="false" aria-controls="admin-workspace">历史与精选</button>
+            <button type="button" data-admin="stats" aria-pressed="false" aria-controls="admin-stats">游玩与创作统计</button>
+          </div>
+          <div class="admin-nav-group" role="group" aria-labelledby="admin-nav-content">
+            <p id="admin-nav-content">内容与记录</p>
+            <button type="button" data-admin="words" aria-pressed="false" aria-controls="admin-workspace">云端词库</button>
+            <button type="button" data-admin="activities" aria-pressed="false" aria-controls="admin-workspace">活动</button>
+            <button type="button" data-admin="audio" aria-pressed="false" aria-controls="admin-audio">音频与插件</button>
+            <button type="button" data-admin="plugins" aria-pressed="false" aria-controls="admin-plugins">工具插件</button>
+            <button type="button" data-admin="matches" aria-pressed="false" aria-controls="admin-workspace">对局记录</button>
+          </div>
+          <div class="admin-nav-group" role="group" aria-labelledby="admin-nav-system">
+            <p id="admin-nav-system">系统管理</p>
+            <button type="button" data-admin="audit" aria-pressed="false" aria-controls="admin-workspace">操作审计</button>
+            <button type="button" data-admin="data" aria-pressed="false" aria-controls="admin-workspace">数据管理</button>
+            <button type="button" data-admin="settings" aria-pressed="false" aria-controls="admin-workspace">服务配置</button>
+          </div>
+        </nav>
+        <div id="admin-workspace">
+          <section id="admin-stats" class="stats-panel stats-report" aria-labelledby="admin-stats-title" hidden>
+            <div class="stats-heading">
+              <h2 id="admin-stats-title">游玩与创作统计</h2>
+              <select id="admin-stats-range" aria-label="全站统计时间">
+                <option value="7d" selected>近 7 天</option>
+                <option value="30d">近 30 天</option>
+                <option value="all">累计</option>
+              </select>
+            </div>
+            <p id="admin-stats-status" class="stats-status" role="status"></p>
+            <div id="admin-stats-body"></div>
+            <button id="admin-stats-retry" type="button" class="quiet compact-btn" hidden>重试加载全站统计</button>
+          </section>
+          <section id="admin-plugins" aria-labelledby="admin-plugins-title" hidden>
+            <h2 id="admin-plugins-title">工具插件</h2>
+            <form id="admin-plugins-upload" class="compact-form">
+              <label>工具插件 ZIP<input id="admin-plugins-file" type="file" accept=".zip,application/zip" required></label>
+              <button type="submit">上传插件</button>
+              <a href="/plugins/palette-example.zip" download>下载示例包</a>
+            </form>
+            <p id="admin-plugins-status" role="status"></p>
+            <button id="admin-plugins-retry" class="quiet" type="button" hidden>重新加载工具插件</button>
+            <ul id="admin-plugins-list" class="admin-audio-plugins" aria-label="已安装的工具插件"></ul>
+            <dialog id="admin-plugins-remove" aria-labelledby="admin-plugins-remove-title" aria-describedby="admin-plugins-remove-text">
+              <h3 id="admin-plugins-remove-title">移除工具插件</h3>
+              <p id="admin-plugins-remove-text"></p>
+              <form method="dialog" class="actions">
+                <button type="submit" value="cancel" class="quiet" autofocus>取消</button>
+                <button type="submit" value="remove">确认移除</button>
+              </form>
+            </dialog>
+          </section>
+          <section id="admin-audio" aria-labelledby="admin-audio-title" hidden>
+            <h2 id="admin-audio-title">音频与插件</h2>
+            <form id="admin-audio-upload" class="compact-form">
+              <label>音频插件 ZIP<input id="admin-audio-file" type="file" accept=".zip,application/zip" required></label>
+              <button type="submit">上传插件</button>
+              <a href="/audio/audio-plugin-example.zip" download>下载示例包</a>
+            </form>
+            <form id="admin-audio-default" class="compact-form">
+              <label>全站推荐曲目<select id="admin-audio-track"></select></label>
+              <button type="submit">保存推荐曲目</button>
+            </form>
+            <p id="admin-audio-status" role="status"></p>
+            <button id="admin-audio-retry" class="quiet" type="button" hidden>重新加载音频插件</button>
+            <ul id="admin-audio-plugins" class="admin-audio-plugins" aria-label="已安装的音频插件"></ul>
+            <dialog id="admin-audio-remove" aria-labelledby="admin-audio-remove-title" aria-describedby="admin-audio-remove-description">
+              <h3 id="admin-audio-remove-title">移除音频插件</h3>
+              <p id="admin-audio-remove-description"></p>
+              <form method="dialog" class="actions">
+                <button type="submit" value="cancel" class="quiet" autofocus>取消</button>
+                <button type="submit" value="remove">确认移除</button>
+              </form>
+            </dialog>
+          </section>
+          <form id="service-form" class="compact-form" hidden>
+            <label>最大并发房间数<input name="maxRooms" type="number" min="1" max="200" required></label>
+            <label>非精选云端多人复盘上限<input name="maxCloudReviews" type="number" min="1" max="1000" required></label>
+            <label>非精选云端单人复盘上限<input name="maxSoloCloudReviews" type="number" min="1" max="500" required></label>
+            <label>本机复盘上限<input name="maxLocalReviews" type="number" min="1" max="50" required></label>
+            <label><span><input name="showRooms" type="checkbox"> 首页展示公开房间</span></label>
+            <label><span><input name="showFeatured" type="checkbox"> 首页展示精选画作</span></label>
+            <button type="submit">保存服务配置</button>
+          </form>
+          <div id="admin-data" hidden>
+            <h2>数据管理</h2>
+            <p id="data-stats" role="status"></p>
+            <dl id="data-counts" class="data-counts"></dl>
+            <section class="admin-data-section" aria-labelledby="admin-backup-heading">
+              <h3 id="admin-backup-heading">备份与导出</h3>
+              <p id="admin-backup-info" class="muted">SQLite 备份包含账号、登录会话和草稿等私有数据，请妥善保管。</p>
+              <div class="actions">
+                <a href="/api/admin/data/backup" target="_blank" rel="noopener" aria-describedby="admin-backup-info">下载完整 SQLite 备份</a>
+                <button id="preview-data" type="button">查看 JSON 摘要</button>
+                <a href="/api/admin/data/export" download>下载 JSON 摘要</a>
+              </div>
+            </section>
+            <section class="admin-data-section" aria-labelledby="admin-cleanup-heading">
+              <h3 id="admin-cleanup-heading">清理数据</h3>
+              <div class="actions">
+                <button id="cleanup-unfeatured" type="button">清理非精选复盘</button>
+                <button id="cleanup-all" type="button">清空全部复盘</button>
+                <button id="cleanup-logs" type="button">清空对局日志</button>
+              </div>
+            </section>
+          </div>
+          <form id="notice-form" class="compact-form">
+            <label>公告<textarea name="value" maxlength="2000"></textarea></label><button type="submit">保存公告</button>
+          </form>
+          <form id="broadcast-form" class="compact-form">
+            <label>全服广播<input name="value" required maxlength="240"></label><button type="submit">发送广播</button>
+          </form>
+          <form id="word-form" class="compact-form">
+            <label>题目<input name="word" required maxlength="30"></label>
+            <label>分类<input name="category" required maxlength="20"></label>
+            <label>同义答案（用逗号分隔）<input name="aliases" maxlength="240"></label><button type="submit">保存题目</button>
+            <button id="cancel-word-edit" type="button" hidden>取消编辑</button>
+          </form>
+          <label id="word-filter-label">筛选题目<input id="word-filter" type="search" placeholder="按题目、别名或分类筛选"></label>
+          <div id="admin-lists"></div>
         </div>
       </div>
-      <form id="notice-form" class="compact-form">
-        <label>公告<textarea name="value" maxlength="2000"></textarea></label><button type="submit">保存公告</button>
-      </form>
-      <form id="broadcast-form" class="compact-form">
-        <label>全服广播<input name="value" required maxlength="240"></label><button type="submit">发送广播</button>
-      </form>
-      <form id="word-form" class="compact-form">
-        <label>题目<input name="word" required maxlength="30"></label>
-        <label>分类<input name="category" required maxlength="20"></label>
-        <label>同义答案（用逗号分隔）<input name="aliases" maxlength="240"></label><button type="submit">保存题目</button>
-        <button id="cancel-word-edit" type="button" hidden>取消编辑</button>
-      </form>
-      <label id="word-filter-label">筛选题目<input id="word-filter" type="search" placeholder="按题目、别名或分类筛选"></label>
-      <div id="admin-lists"></div>
     </section>
   </main>
   <output id="feedback" class="toast" aria-live="polite" hidden></output>
+  <dialog id="plugins-dialog" aria-labelledby="plugins-title">
+    <div class="actions">
+      <h2 id="plugins-title">工具插件</h2>
+      <button id="plugins-close" type="button" class="quiet">关闭</button>
+    </div>
+    <p id="plugins-status" role="status"></p>
+    <ul id="plugins-list" class="plugin-cards" aria-label="可用的工具插件"></ul>
+    <section id="plugins-panel" aria-label="插件面板" hidden></section>
+  </dialog>
+
   <dialog id="studio-layout-editor" class="studio-layout-editor" aria-labelledby="studio-layout-heading" aria-describedby="studio-layout-help">
     <div id="layout-preview" class="layout-edit-layer" aria-label="浮岛位置与大小">
       <span id="layout-snap-x" class="layout-snap-guide" aria-hidden="true" hidden></span>
@@ -666,11 +902,64 @@
   <dialog id="leave-studio-dialog" class="miuix-dialog" aria-labelledby="leave-studio-title">
     <h2 id="leave-studio-title">离开画室？</h2>
     <p id="leave-studio-description"></p>
+    <p id="leave-draft-status" class="player-list-status" role="status" hidden></p>
     <form method="dialog" class="actions">
-      <button type="submit" value="cancel" class="quiet" autofocus>继续作画</button>
-      <button id="leave-discard" type="submit" value="leave" class="primary">确认离开</button>
+      <button id="leave-stay" type="submit" value="cancel" class="quiet" autofocus>继续作画</button>
+      <button id="leave-discard" type="button" class="primary">确认离开</button>
       <button id="leave-save" type="button" class="primary" hidden>保存并离开</button>
+      <button id="leave-export-local" type="button" class="quiet" hidden>导出画板 PNG</button>
+      <button id="leave-keep-local" type="button" class="primary" hidden>保留本机草稿并离开</button>
+      <button id="leave-keep-draft" type="button" class="primary" hidden>保留云草稿并离开</button>
     </form>
+  </dialog>
+  <dialog id="draft-conflict" class="miuix-dialog" aria-labelledby="draft-conflict-title">
+    <h2 id="draft-conflict-title">云草稿冲突</h2>
+    <p id="draft-conflict-message" class="player-list-status" role="status"></p>
+    <div class="actions">
+      <button id="draft-conflict-cancel" type="button" class="quiet">继续编辑</button>
+      <button id="draft-conflict-cloud" type="button">使用云端版本</button>
+      <button id="draft-conflict-copy" type="button" class="primary">另存为云草稿</button>
+    </div>
+  </dialog>
+  <dialog id="personal-categories" class="miuix-dialog" aria-labelledby="personal-categories-title">
+    <div class="section-head">
+      <h2 id="personal-categories-title">个人分类</h2>
+      <button type="button" class="quiet" data-close="personal-categories" aria-label="关闭">✕</button>
+    </div>
+    <form id="personal-category-form" class="compact-form">
+      <label>分类名称<input id="personal-category-name" name="name" maxlength="24" required></label>
+      <div class="actions">
+        <button id="personal-category-submit" type="submit" class="primary">新建分类</button>
+        <button id="personal-category-cancel" type="button" class="quiet" hidden>取消重命名</button>
+      </div>
+    </form>
+    <p id="personal-categories-status" class="player-list-status" role="status"></p>
+    <ul id="personal-category-list" class="room-list"></ul>
+    <button id="personal-categories-retry" type="button" class="quiet" hidden>重试</button>
+  </dialog>
+  <dialog id="library-item-edit" class="miuix-dialog" aria-labelledby="library-item-edit-heading">
+    <div class="section-head">
+      <h2 id="library-item-edit-heading">编辑草稿</h2>
+      <button type="button" class="quiet" data-close="library-item-edit" aria-label="关闭">✕</button>
+    </div>
+    <form id="library-item-form" class="compact-form">
+      <label id="library-item-title-label">草稿标题<input id="library-item-title" name="title" maxlength="60"></label>
+      <label>个人分类<select id="library-item-category" name="categoryId"><option value="">未分类</option></select></label>
+      <button type="submit" class="primary">保存</button>
+    </form>
+    <p id="library-item-status" class="player-list-status" role="status"></p>
+  </dialog>
+  <dialog id="library-batch-edit" class="miuix-dialog" aria-labelledby="library-batch-heading" aria-describedby="library-batch-description">
+    <div class="section-head">
+      <h2 id="library-batch-heading">批量移动分类</h2>
+      <button type="button" class="quiet" data-close="library-batch-edit" aria-label="关闭">✕</button>
+    </div>
+    <p id="library-batch-description" class="muted"></p>
+    <form id="library-batch-form" class="compact-form">
+      <label id="library-batch-category-label">个人分类<select id="library-batch-category" name="categoryId"></select></label>
+      <button id="library-batch-submit" type="submit" class="primary">确认移动</button>
+    </form>
+    <p id="library-batch-status" class="player-list-status" role="status"></p>
   </dialog>
   <aside id="round-reveal" class="round-reveal" role="status" aria-live="polite" hidden>
     <span id="round-reveal-label"></span>
@@ -706,9 +995,40 @@
     <p id="round-settings-status" class="muted" role="status"></p>
   </dialog>
 
-  <dialog id="data-preview-dialog">
-    <div class="section-head"><h2>服务端数据快照</h2><button data-close="data-preview-dialog" class="quiet" aria-label="关闭">✕</button></div>
+  <dialog id="data-preview-dialog" class="miuix-dialog" aria-labelledby="data-preview-heading">
+    <div class="section-head"><h2 id="data-preview-heading">服务端 JSON 摘要</h2><button type="button" data-close="data-preview-dialog" class="quiet" aria-label="关闭">✕</button></div>
     <pre id="data-preview-content" tabindex="0"></pre>
+  </dialog>
+  <dialog id="cleanup-dialog" class="miuix-dialog" aria-labelledby="cleanup-heading" aria-describedby="cleanup-note">
+    <div class="section-head"><h2 id="cleanup-heading">清理预览</h2><button type="button" data-close="cleanup-dialog" class="quiet" aria-label="关闭">✕</button></div>
+    <form id="cleanup-form" class="dialog-form">
+      <p id="cleanup-note">清理后无法恢复。请先确认下列范围和数量。</p>
+      <dl id="cleanup-counts" class="data-counts" hidden></dl>
+      <div id="cleanup-status" class="admin-dialog-status" role="status"></div>
+      <div class="actions">
+        <button type="button" data-close="cleanup-dialog">取消</button>
+        <button id="cleanup-confirm" type="submit" disabled>确认清理</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="word-category-dialog" class="miuix-dialog" aria-labelledby="word-category-heading">
+    <div class="section-head"><h2 id="word-category-heading">管理题库分类</h2><button type="button" data-close="word-category-dialog" class="quiet" aria-label="关闭">✕</button></div>
+    <form id="word-category-form" class="dialog-form">
+      <p id="word-category-source"></p>
+      <label>分类操作
+        <select id="word-category-mode" name="mode">
+          <option value="rename">重命名</option><option value="merge">合并到现有分类</option>
+        </select>
+      </label>
+      <label id="word-category-new-field">新分类名称<input id="word-category-new" name="name" maxlength="20" required></label>
+      <label id="word-category-target-field" hidden>目标分类<select id="word-category-target" name="target" disabled></select></label>
+      <p class="muted">变更同步到房间预设及现有画室，已发出的候选和答案会保留。</p>
+      <div id="word-category-status" class="admin-dialog-status" role="status"></div>
+      <div class="actions">
+        <button type="button" data-close="word-category-dialog">取消</button>
+        <button id="word-category-submit" type="submit" class="primary">保存分类</button>
+      </div>
+    </form>
   </dialog>
   <dialog id="suggest-dialog">
     <div class="section-head"><h2>补充题目</h2><button data-close="suggest-dialog" class="quiet" aria-label="关闭">✕</button></div>
@@ -746,9 +1066,11 @@
       <button type="submit" class="primary">保存奖项</button>
     </form>
   </dialog>
-  <dialog id="member-detail-dialog">
-    <div class="section-head"><h2>成员详情</h2><button data-close="member-detail-dialog" class="quiet" aria-label="关闭">✕</button></div>
+  <dialog id="member-detail-dialog" class="miuix-dialog" aria-labelledby="member-detail-heading">
+    <div class="section-head"><h2 id="member-detail-heading">成员详情</h2><button type="button" data-close="member-detail-dialog" class="quiet" aria-label="关闭">✕</button></div>
+    <div id="member-detail-summary" class="admin-member-summary"></div>
     <dl id="member-detail-body" class="member-detail-grid"></dl>
+    <div id="member-detail-actions" class="actions"></div>
   </dialog>
   <dialog id="admin-ban-dialog" class="miuix-dialog" aria-labelledby="admin-ban-heading">
     <div class="section-head"><h2 id="admin-ban-heading">账号封禁</h2><button type="button" data-close="admin-ban-dialog" class="quiet" aria-label="关闭">✕</button></div>
@@ -816,31 +1138,39 @@
     <div class="section-head"><h2 id="author-dialog-title">画师主页</h2><button type="button" data-close="author-dialog" class="quiet" aria-label="关闭">✕</button></div>
     <div id="author-dialog-body" class="author-dialog-body"></div>
   </dialog>
+  <dialog id="minigame-replay-dialog" class="miuix-dialog minigame-replay-dialog" aria-labelledby="minigame-replay-title">
+    <div class="section-head">
+      <h2 id="minigame-replay-title">对局回放</h2>
+      <button type="button" class="quiet" data-close="minigame-replay-dialog" aria-label="关闭回放">关闭</button>
+    </div>
+    <p id="minigame-replay-status" class="player-list-status" role="status"></p>
+    <div id="minigame-replay-body"></div>
+  </dialog>
   <dialog id="create-dialog" class="miuix-dialog">
     <div class="section-head"><h2 id="room-form-heading">创建画室</h2><button type="button" class="quiet" data-close="create-dialog" aria-label="关闭">✕</button></div>
     <form id="create-form" class="dialog-form">
       <div class="miuix-card">
         <label class="miuix-row"><span><strong>画室名称</strong></span><input name="title" maxlength="40" required></label>
         <label class="miuix-row"><span><strong>画室模式</strong></span><select name="mode" id="room-mode-select"></select></label>
+        <p id="room-mode-note" class="minigame-mode-note" hidden></p>
+        <label class="miuix-row"><span><strong>可见性</strong></span><select name="visibility"><option value="public">公开大厅</option><option value="invite">仅邀请</option></select></label>
+        <label class="miuix-row"><span><strong>画室密码</strong></span><input name="password" type="password" maxlength="64" autocomplete="new-password" placeholder="可选"></label>
+        <label id="clear-room-password" class="miuix-row" hidden><span><strong>取消现有密码</strong></span><input name="clearPassword" class="miuix-switch" type="checkbox"></label>
       </div>
       <details id="room-advanced">
-        <summary>高级规则与密码</summary>
+        <summary>人数、题库与进阶规则</summary>
         <div class="dialog-form">
           <div class="miuix-card">
-            <label class="miuix-row"><span><strong>可见性</strong><small>公开大厅或仅通过邀请加入</small></span><select name="visibility"><option value="public">公开大厅</option><option value="invite">仅邀请</option></select></label>
-            <label class="miuix-row"><span><strong>人数上限</strong><small>2 ~ 8 人</small></span><input name="capacity" type="number" min="2" max="8" value="8" required></label>
-            <label class="miuix-row"><span><strong>画室密码</strong><small>留空则不设密码</small></span><input name="password" type="password" maxlength="64" autocomplete="new-password" placeholder="可选"></label>
-            <label id="clear-room-password" class="miuix-row" hidden><span><strong>取消现有密码</strong></span><input name="clearPassword" class="miuix-switch" type="checkbox"></label>
+            <label class="miuix-row"><span><strong>人数上限</strong><small id="room-capacity-note">2–8 人</small></span><input name="capacity" type="number" min="2" max="8" value="8" required></label>
           </div>
           <fieldset id="guess-fields" class="miuix-fieldset">
-            <legend class="miuix-group-title">猜画规则</legend>
+            <legend id="room-rule-heading" class="miuix-group-title">猜画规则</legend>
             <div class="miuix-card">
-              <label class="miuix-row"><span><strong>作画顺序</strong></span><select name="artistOrder"><option value="rotate">轮流作画</option><option value="host">固定房主</option></select></label>
-              <p class="muted">每轮由画师挑选题目。每批最多 4 个候选题，每 5 秒自动更换。</p>
-              <label class="miuix-row"><span><strong>提示机制</strong></span><select name="hints"><option value="automatic">自动和手动</option><option value="manual">仅手动</option><option value="off">关闭</option></select></label>
-              <label class="miuix-row"><span><strong>回合数</strong><small>1 ~ 12 轮</small></span><input name="rounds" type="number" min="1" max="12" value="6" required></label>
-              <label class="miuix-row"><span><strong>每轮秒数</strong><small>30 ~ 180 秒</small></span><input name="seconds" type="number" min="30" max="180" value="75" required></label>
-              <label class="miuix-row"><span><strong>题目来源</strong></span><select name="wordSource"><option value="default">全站词库</option><option value="private">仅私有词库</option><option value="mixed">全站与私有混合</option></select></label>
+              <label id="room-artist-option" class="miuix-row"><span><strong>作画顺序</strong></span><select name="artistOrder"><option value="rotate">轮流作画</option><option value="host">固定房主</option></select></label>
+              <label id="room-hint-option" class="miuix-row"><span><strong>提示机制</strong></span><select name="hints"><option value="automatic">自动和手动</option><option value="manual">仅手动</option><option value="off">关闭</option></select></label>
+              <label id="room-rounds-option" class="miuix-row"><span><strong>回合数</strong><small>1 ~ 12 轮</small></span><input name="rounds" type="number" min="1" max="12" value="6" required></label>
+              <label id="room-seconds-option" class="miuix-row"><span><strong>每轮秒数</strong><small>30 ~ 180 秒</small></span><input name="seconds" type="number" min="30" max="180" value="75" required></label>
+              <label id="room-word-source-option" class="miuix-row"><span><strong>题目来源</strong></span><select name="wordSource"><option value="default">全站词库</option><option value="private">仅私有词库</option><option value="mixed">全站与私有混合</option></select></label>
               <label class="miuix-row"><span><strong>全站分类</strong></span><select name="category" id="categories"><option>全部</option></select></label>
             </div>
             <label id="private-word-field" class="miuix-textarea-field" hidden>私有题目<textarea name="privateWords" rows="4" aria-describedby="private-word-help"></textarea><small id="private-word-help">每行一题。用竖线分隔答案与同义答案，例如 小猫 | 猫咪。</small></label>

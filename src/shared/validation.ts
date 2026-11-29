@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { minigameModes, roomModes } from './minigames.js'
 
 const ratio = z.number().min(0).max(1)
 export const pointSchema = z.tuple([ratio, ratio, ratio])
@@ -18,7 +19,7 @@ export const wordEntry = z.object({
 })
 export const roomConfig = z.object({
   title: z.string().trim().min(1).max(40),
-  mode: z.enum(['guess', 'together', 'host']),
+  mode: z.enum(roomModes),
   capacity: z.number().int().min(2).max(8).default(8),
   rounds: z.number().int().min(1).max(12).default(6),
   seconds: z.number().int().min(30).max(180).default(75),
@@ -36,13 +37,15 @@ export const roomWordbank = roomConfig.pick({ category: true, wordSource: true, 
 export const presetInput = z.object({ name: z.string().trim().min(1).max(40), config: roomConfig })
 export const roomId = z.string().regex(/^[A-Z2-9]{6}$/)
 
-export const completedMarks = z.array(z.object({
+export const completedMark = z.object({
   id: z.uuid(), pen: penSchema, points: z.array(pointSchema).min(1).max(2048),
   complete: z.literal(true),
-})).min(1).max(600).refine(marks => marks.reduce((count, mark) => count + mark.points.length, 0) <= 16_000)
+})
+export const completedMarks = z.array(completedMark).min(1).max(600)
+  .refine(marks => marks.reduce((count, mark) => count + mark.points.length, 0) <= 16_000)
 
 export function validatePrivateWords(config: z.infer<typeof roomConfig>) {
-  if (config.mode === 'guess' && config.wordSource !== 'default' && !config.privateWords.length) {
+  if ((config.mode === 'guess' || config.mode === 'lightning') && config.wordSource !== 'default' && !config.privateWords.length) {
     throw new Error('请至少填写一个房间私有题目')
   }
   const answers = new Set<string>()
@@ -80,6 +83,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('cancel'), id: identifier }),
   z.object({ type: z.enum(['undo', 'redo', 'clear', 'start', 'hint', 'flower', 'leave', 'save', 'toggle-host-draw']) }),
   z.object({ type: z.literal('choose'), index: z.number().int().min(0).max(3), choiceSetId: z.number().int().positive().optional() }),
+  z.object({ type: z.literal('minigame-action'), stepId: z.string().min(1).max(96), action: z.enum(['submit', 'guess']), text: z.string().trim().min(1).max(60).optional() }),
   z.object({ type: z.literal('chat'), text: z.string().trim().min(1).max(240) }),
   z.object({
     type: z.literal('vote'),
@@ -125,12 +129,12 @@ export const reviewSubmitSchema = z.object({
   answer: z.string().trim().min(1).max(30).nullable().default(null),
   marks: completedMarks.refine(items => new Set(items.map(item => item.id)).size === items.length),
   tags: z.array(galleryTagSchema).max(5).default([]),
-  mode: z.enum(['solo', 'multiplayer', 'guess', 'together', 'host']).default('solo'),
+  mode: z.enum(['solo', 'multiplayer', 'guess', 'together', 'host', ...minigameModes]).default('solo'),
   activityId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
 })
 
 const adminNumericId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
-const adminCategory = z.string().trim().min(1).max(20).refine(value => value !== '全部')
+export const adminCategory = z.string().trim().min(1).max(20).refine(value => value !== '全部')
 const banOptions = {
   enabled: z.boolean(),
   durationMinutes: z.number().int().min(1).max(365 * 24 * 60).nullable().optional(),
