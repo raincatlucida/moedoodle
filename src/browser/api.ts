@@ -1,3 +1,4 @@
+import type { AccountBan } from '../shared/protocol.js'
 import { legacyDrawingPreference } from './drawing-tools.js'
 
 export const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
@@ -55,16 +56,28 @@ export function showError(error: unknown) {
   feedback(error instanceof Error ? error.message : '操作失败，请重试')
 }
 
-export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export class AccountBannedLoginError extends Error {
+  constructor(readonly ban: AccountBan) { super('账号已封禁') }
+}
+
+export async function api<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   const response = await fetch('/api/' + path, {
     method,
+    signal,
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const contentType = response.headers.get('content-type') ?? ''
   if (!contentType.includes('application/json')) throw new Error('服务器暂时无法响应，请稍后重试')
   const result = await response.json()
-  if (!response.ok) throw new Error(typeof result?.error === 'string' ? result.error : '请求失败')
+  if (!response.ok) {
+    const ban = result?.ban
+    if (path === 'auth/login' && response.status === 403 && result?.code === 'account_banned'
+      && typeof ban?.reason === 'string' && (ban.expiresAt === null || Number.isSafeInteger(ban.expiresAt))) {
+      throw new AccountBannedLoginError({ reason: ban.reason, expiresAt: ban.expiresAt })
+    }
+    throw new Error(typeof result?.error === 'string' ? result.error : '请求失败')
+  }
   return result as T
 }
 

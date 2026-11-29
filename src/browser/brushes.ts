@@ -2,7 +2,11 @@ import type { Mark, Pen } from '../shared/protocol.js'
 
 export const brushWidths: Record<Pen['brush'], number> = {
   round: 1, pencil: 0.72, marker: 1.45, watercolor: 1.75, spray: 1.85,
-  glow: 1, fine: 0.28, crayon: 1.15, calligraphy: 1.25, pixel: 1, eraser: 1, fill: 1,
+  glow: 1, fine: 0.28, crayon: 1.15, calligraphy: 1.25, pixel: 1, fountain: 0.85, eraser: 1, fill: 1,
+}
+
+export function penInkOpacity(pen: Pen) {
+  return (pen.opacity ?? (pen.brush === 'pencil' ? 0.65 : 1)) * (pen.strength ?? 1)
 }
 
 interface Sample {
@@ -11,6 +15,9 @@ interface Sample {
   pressure: number
   distance: number
 }
+
+const densePointThreshold = 1800
+const denseBlockSize = 8
 
 function interpolate(start: Sample, end: Sample, amount: number): Sample {
   return {
@@ -21,30 +28,56 @@ function interpolate(start: Sample, end: Sample, amount: number): Sample {
   }
 }
 
+function strokePoint([x, y, pressure]: Mark['points'][number], width: number, height: number, usePressure: boolean): Sample {
+  return { x: x * width, y: y * height, pressure: usePressure ? pressure : 1, distance: 0 }
+}
+
+// 只在固定块内选取代表点，确保实时笔迹与回放使用同一采样结果。
+function appendDenseBlock(raw: Sample[], point: (index: number) => Sample, from: number, end: number) {
+  const first = point(from)
+  const last = point(end)
+  let representative: Sample | undefined
+  let deviation = 0
+  for (let index = from + 1; index < end; index++) {
+    const candidate = point(index)
+    const expected = interpolate(first, last, (index - from) / (end - from))
+    const error = Math.hypot(candidate.x - expected.x, candidate.y - expected.y) +
+      Math.abs(candidate.pressure - expected.pressure) * 6
+    if (error > deviation) {
+      deviation = error
+      representative = candidate
+    }
+  }
+  if (representative) raw.push(representative)
+  raw.push(last)
+}
+
+function appendSmoothCurve(index: number, point: (index: number) => Sample, smoothing: number, append: (sample: Sample) => void) {
+  const previous = point(index - 1)
+  const control = point(index)
+  const next = point(index + 1)
+  const start = index === 1 ? previous : interpolate(previous, control, 0.5)
+  const end = interpolate(control, next, 0.5)
+  const curvature = Math.hypot((start.x + end.x) / 2 - control.x, (start.y + end.y) / 2 - control.y)
+  const steps = curvature < 0.2 ? 2 : Math.min(16, Math.max(4, Math.ceil(Math.sqrt(curvature * 2.5))))
+  for (let step = 1; step <= steps; step++) {
+    const t = step / steps
+    const smooth = interpolate(interpolate(start, control, t), interpolate(control, end, t), t)
+    if (smoothing === 1) append(smooth)
+    else {
+      const sharp = t <= 0.5 ? interpolate(start, control, t * 2) : interpolate(control, end, (t - 0.5) * 2)
+      append(interpolate(sharp, smooth, smoothing))
+    }
+  }
+}
+
 function strokeSamples(mark: Mark, width: number, height: number, dense: boolean) {
-  const source = mark.points.map(([x, y, pressure]) => ({
-    x: x * width, y: y * height, pressure: mark.pen.pressure === false ? 1 : pressure, distance: 0,
-  }))
-  const raw = dense ? [source[0]] : source
+  const toSample = (point: Mark['points'][number]) => strokePoint(point, width, height, mark.pen.pressure !== false)
+  const raw = dense ? [toSample(mark.points[0])] : mark.points.map(toSample)
   if (dense) {
-    for (let from = 0; from < source.length - 1; from += 8) {
-      const end = Math.min(from + 8, source.length - 1)
-      const first = source[from]
-      const last = source[end]
-      let representative: Sample | undefined
-      let deviation = 0
-      for (let index = from + 1; index < end; index++) {
-        const candidate = source[index]
-        const expected = interpolate(first, last, (index - from) / (end - from))
-        const error = Math.hypot(candidate.x - expected.x, candidate.y - expected.y) +
-          Math.abs(candidate.pressure - expected.pressure) * 6
-        if (error > deviation) {
-          deviation = error
-          representative = candidate
-        }
-      }
-      if (representative) raw.push(representative)
-      raw.push(last)
+    const readPoint = (index: number) => toSample(mark.points[index])
+    for (let from = 0; from < mark.points.length - 1; from += denseBlockSize) {
+      appendDenseBlock(raw, readPoint, from, Math.min(from + denseBlockSize, mark.points.length - 1))
     }
   }
   if (raw.length < 2) return raw
@@ -67,24 +100,8 @@ function strokeSamples(mark: Mark, width: number, height: number, dense: boolean
     return samples
   }
 
-  for (let index = 1; index < raw.length - 1; index++) {
-    const previous = raw[index - 1]
-    const control = raw[index]
-    const next = raw[index + 1]
-    const start = index === 1 ? previous : interpolate(previous, control, 0.5)
-    const end = interpolate(control, next, 0.5)
-    const curvature = Math.hypot((start.x + end.x) / 2 - control.x, (start.y + end.y) / 2 - control.y)
-    const steps = curvature < 0.2 ? 2 : Math.min(16, Math.max(4, Math.ceil(Math.sqrt(curvature * 2.5))))
-    for (let step = 1; step <= steps; step++) {
-      const t = step / steps
-      const smooth = interpolate(interpolate(start, control, t), interpolate(control, end, t), t)
-      if (smoothing === 1) lineTo(smooth)
-      else {
-        const sharp = t <= 0.5 ? interpolate(start, control, t * 2) : interpolate(control, end, (t - 0.5) * 2)
-        lineTo(interpolate(sharp, smooth, smoothing))
-      }
-    }
-  }
+  const readRaw = (index: number) => raw[index]
+  for (let index = 1; index < raw.length - 1; index++) appendSmoothCurve(index, readRaw, smoothing, lineTo)
   lineTo(raw.at(-1)!)
   return samples
 }
@@ -290,15 +307,16 @@ function paintTexture(
 
 export function drawStroke(ctx: CanvasRenderingContext2D, mark: Mark, logicalWidth = 800) {
   if (!mark.points.length || mark.pen.brush === 'fill') return
+  const opacity = penInkOpacity(mark.pen)
+  if (opacity === 0) return
   const { width, height } = ctx.canvas
   const { brush, color } = mark.pen
   const scale = width / logicalWidth
-  const dense = mark.points.length > 1800
+  const dense = mark.points.length > densePointThreshold
   const samples = strokeSamples(mark, width, height, dense)
   const total = samples.at(-1)!.distance
   const widthScale = brushWidths[brush]
   const base = mark.pen.width * scale * widthScale
-  const opacity = mark.pen.opacity ?? (brush === 'pencil' ? 0.65 : 1)
   const respondsToPressure = mark.pen.pressure !== false
   const taperLength = Math.min(total * 0.24, 18 * scale, base * 1.8)
   if (taperLength > 0 && respondsToPressure && brush !== 'eraser') {
@@ -313,13 +331,8 @@ export function drawStroke(ctx: CanvasRenderingContext2D, mark: Mark, logicalWid
       samples.splice(nextIndex, 0, { ...point, distance })
     }
   }
-  const radii = samples.map((sample) => {
-    const pressure = respondsToPressure ? 0.13 + 0.87 * sample.pressure ** 0.82 : 1
-    const taper = taperLength > 0 && respondsToPressure && brush !== 'eraser'
-      ? 0.68 + 0.32 * Math.min(1, sample.distance / taperLength, mark.complete ? (total - sample.distance) / taperLength : 1)
-      : 1
-    return Math.max(0.30 * scale, base * pressure * taper / 2)
-  })
+  const endDistance = mark.complete ? total : Infinity
+  const radii = samples.map(sample => sampleRadius(sample, base, scale, taperLength, respondsToPressure, brush, endDistance))
 
   ctx.save()
   ctx.globalCompositeOperation = brush === 'eraser' ? 'destination-out' : 'source-over'
@@ -406,11 +419,17 @@ function sampleRadius(
   taperLength: number,
   respondsToPressure: boolean,
   brush: Pen['brush'],
+  endDistance = Infinity,
 ) {
-  const pressure = respondsToPressure ? 0.13 + 0.87 * sample.pressure ** 0.82 : 1
-  const taper = taperLength > 0 && respondsToPressure && brush !== 'eraser'
-    ? 0.68 + 0.32 * Math.min(1, sample.distance / taperLength)
-    : 1
+  if (!respondsToPressure) return Math.max(0.30 * scale, base / 2)
+  const fountain = brush === 'fountain'
+  // 钢笔在轻触时留下细线，按重后柔性笔尖逐渐张开。
+  const pressure = fountain ? 0.08 + 0.92 * sample.pressure ** 1.4 : 0.13 + 0.87 * sample.pressure ** 0.82
+  let taper = 1
+  if (taperLength > 0 && brush !== 'eraser') {
+    const progress = Math.min(1, sample.distance / taperLength, (endDistance - sample.distance) / taperLength)
+    taper = fountain ? 0.46 + 0.54 * progress : 0.68 + 0.32 * progress
+  }
   return Math.max(0.30 * scale, base * pressure * taper / 2)
 }
 
@@ -461,7 +480,10 @@ export class LiveStrokeBuffer {
   private height = 0
   private dense = false
   private rawCount = 0
-  private samples: Sample[] = []
+  private stableRawCount = 0
+  private denseBlockEnd = 0
+  private readonly denseRaw: Sample[] = []
+  private readonly samples: Sample[] = []
   private radii: number[] = []
   private tailStartSampleIdx = 0
   private tailPrevPressure = 1
@@ -482,10 +504,28 @@ export class LiveStrokeBuffer {
   private specksCommitted: CanvasRenderingContext2D | undefined
   private specksFrame: CanvasRenderingContext2D | undefined
 
+  release() {
+    for (const context of [this.committed, this.frame, this.auxCommitted, this.auxFrame, this.specksCommitted, this.specksFrame]) {
+      if (context) context.canvas.width = 0
+    }
+    this.committed = undefined
+    this.frame = undefined
+    this.auxCommitted = undefined
+    this.auxFrame = undefined
+    this.specksCommitted = undefined
+    this.specksFrame = undefined
+    this.width = 0
+    this.height = 0
+    this.reset()
+  }
+
   reset() {
     this.markId = undefined
     this.dense = false
     this.rawCount = 0
+    this.stableRawCount = 0
+    this.denseBlockEnd = 0
+    this.denseRaw.length = 0
     this.samples.length = 0
     this.radii.length = 0
     this.tailStartSampleIdx = 0
@@ -528,6 +568,7 @@ export class LiveStrokeBuffer {
 
   private ensureBuffers(width: number, height: number, brush: Pen['brush']) {
     if (this.width !== width || this.height !== height) {
+      this.reset()
       this.width = width
       this.height = height
       this.committed = undefined
@@ -561,84 +602,69 @@ export class LiveStrokeBuffer {
   }
 
   private syncSamples(mark: Mark, width: number, height: number) {
-    const dense = mark.points.length > 1800
-    if (this.markId !== mark.id || this.dense !== dense || mark.points.length < this.rawCount) {
+    const totalPoints = mark.points.length
+    const dense = totalPoints > densePointThreshold
+    if (this.markId !== mark.id || this.dense !== dense || totalPoints < this.rawCount) {
       this.reset()
       this.markId = mark.id
       this.dense = dense
     }
-
-    if (dense) {
-      this.samples = strokeSamples(mark, width, height, true)
-      this.rawCount = mark.points.length
-      this.tailStartSampleIdx = Math.max(1, this.samples.length - 1)
-      this.taperSplitInserted = false
-      this.radii.length = 0
-      return
-    }
-
-    const totalPoints = mark.points.length
     if (totalPoints === this.rawCount) return
 
-    const respondsToPressure = mark.pen.pressure !== false
-    const toSample = (index: number): Sample => {
-      const [x, y, pressure] = mark.points[index]
-      return { x: x * width, y: y * height, pressure: respondsToPressure ? pressure : 1, distance: 0 }
+    const toSample = (index: number) => strokePoint(mark.points[index], width, height, mark.pen.pressure !== false)
+    let readRaw = toSample
+    let stableCount = totalPoints
+    let rawLength = totalPoints
+    if (dense) {
+      if (!this.denseRaw.length) this.denseRaw.push(toSample(0))
+      while (this.denseBlockEnd + denseBlockSize < totalPoints) {
+        const end = this.denseBlockEnd + denseBlockSize
+        appendDenseBlock(this.denseRaw, toSample, this.denseBlockEnd, end)
+        this.denseBlockEnd = end
+      }
+      const tail: Sample[] = []
+      if (this.denseBlockEnd < totalPoints - 1) {
+        appendDenseBlock(tail, toSample, this.denseBlockEnd, totalPoints - 1)
+      }
+      stableCount = this.denseRaw.length
+      rawLength = stableCount + tail.length
+      readRaw = index => ({ ...(index < stableCount ? this.denseRaw[index] : tail[index - stableCount]) })
     }
 
-    const smoothing = mark.pen.smoothing ?? 1
     if (this.rawCount === 0) {
-      this.samples = [toSample(0)]
-      this.rawCount = 1
+      this.samples.push(readRaw(0))
       this.tailStartSampleIdx = 1
       this.tailPrevPressure = this.samples[0].pressure
     }
 
-    if (totalPoints < 2) return
-
-    if (!smoothing) {
-      for (let index = this.rawCount; index < totalPoints; index++) {
-        this.appendSample(toSample(index))
-      }
-      this.rawCount = totalPoints
-      this.tailStartSampleIdx = this.samples.length
-      return
+    // 末段的代表点和贝塞尔曲线会随输入变化，先还原到上一个稳定采样点。
+    this.samples.length = this.tailStartSampleIdx
+    this.samples.at(-1)!.pressure = this.tailPrevPressure
+    const smoothing = mark.pen.smoothing ?? 1
+    const lookahead = smoothing ? 1 : 0
+    const append = (sample: Sample) => this.appendSample(sample)
+    const sampleInput = (index: number) => {
+      if (smoothing) appendSmoothCurve(index, readRaw, smoothing, append)
+      else append(readRaw(index))
     }
-
-    // Remove previous temporary tip sample before finalizing newly completed Bezier curve(s)
-    if (this.rawCount >= 2) {
-      this.samples.length = this.tailStartSampleIdx
-      this.samples.at(-1)!.pressure = this.tailPrevPressure
-    }
-
-    const startRaw = Math.max(1, this.rawCount - 1)
-    for (let index = startRaw; index < totalPoints - 1; index++) {
-      const previous = toSample(index - 1)
-      const control = toSample(index)
-      const next = toSample(index + 1)
-      const start = index === 1 ? previous : interpolate(previous, control, 0.5)
-      const end = interpolate(control, next, 0.5)
-      const curvature = Math.hypot((start.x + end.x) / 2 - control.x, (start.y + end.y) / 2 - control.y)
-      const steps = curvature < 0.2 ? 2 : Math.min(16, Math.max(4, Math.ceil(Math.sqrt(curvature * 2.5))))
-      for (let step = 1; step <= steps; step++) {
-        const t = step / steps
-        const smooth = interpolate(interpolate(start, control, t), interpolate(control, end, t), t)
-        if (smoothing === 1) this.appendSample(smooth)
-        else {
-          const sharp = t <= 0.5 ? interpolate(start, control, t * 2) : interpolate(control, end, (t - 0.5) * 2)
-          this.appendSample(interpolate(sharp, smooth, smoothing))
-        }
-      }
+    for (let index = Math.max(1, this.stableRawCount - lookahead); index < stableCount - lookahead; index++) {
+      sampleInput(index)
     }
 
     this.tailStartSampleIdx = this.samples.length
     this.tailPrevPressure = this.samples.at(-1)!.pressure
-    this.appendSample(toSample(totalPoints - 1))
+    for (let index = Math.max(1, stableCount - lookahead); index < rawLength - lookahead; index++) {
+      sampleInput(index)
+    }
+    if (smoothing && rawLength > 1) append(readRaw(rawLength - 1))
+    this.stableRawCount = stableCount
     this.rawCount = totalPoints
   }
 
   render(target: CanvasRenderingContext2D, mark: Mark, logicalWidth = 800) {
     if (!mark.points.length || mark.pen.brush === 'fill') return
+    const opacity = penInkOpacity(mark.pen)
+    if (opacity === 0) return
     const { width, height } = target.canvas
     const { brush, color } = mark.pen
     const scale = width / logicalWidth
@@ -650,7 +676,6 @@ export class LiveStrokeBuffer {
     const total = this.samples.at(-1)!.distance
     const widthScale = brushWidths[brush]
     const base = mark.pen.width * scale * widthScale
-    const opacity = mark.pen.opacity ?? (brush === 'pencil' ? 0.65 : 1)
     const respondsToPressure = mark.pen.pressure !== false
     const maxTaper = respondsToPressure && brush !== 'eraser' ? Math.min(18 * scale, base * 1.8) : 0
     const taperLength = Math.min(total * 0.24, maxTaper)
@@ -658,9 +683,8 @@ export class LiveStrokeBuffer {
 
     if (taperLocked && !this.taperSplitInserted && maxTaper > 0) {
       const nextIndex = this.samples.findIndex(sample => sample.distance > maxTaper)
-      const finalized = this.dense || (nextIndex >= 1 && nextIndex < this.tailStartSampleIdx)
-      if (finalized && nextIndex >= 1) {
-        if (!this.dense) this.taperSplitInserted = true
+      if (nextIndex >= 1 && nextIndex < this.tailStartSampleIdx) {
+        this.taperSplitInserted = true
         const previous = this.samples[nextIndex - 1]
         if (maxTaper - previous.distance >= 0.01) {
           const next = this.samples[nextIndex]
@@ -686,14 +710,14 @@ export class LiveStrokeBuffer {
       }
     }
 
-    const safeEnd = taperLocked && !this.dense ? Math.max(0, this.tailStartSampleIdx - 1) : 0
+    const safeEnd = taperLocked ? Math.max(0, this.tailStartSampleIdx - 1) : 0
     const committed = this.committed!
     const frame = this.frame!
 
     target.save()
     if (brush === 'pixel') {
       const cell = Math.max(2 * scale, base * 0.85)
-      const pixelCommitEnd = this.dense ? 0 : this.tailStartSampleIdx
+      const pixelCommitEnd = this.tailStartSampleIdx
       if (this.pixelCursor < pixelCommitEnd) {
         committed.fillStyle = color
         committed.globalAlpha = 1
@@ -966,7 +990,7 @@ export class LiveStrokeBuffer {
       return
     }
 
-    // Ink-path brushes: round, fine, eraser, glow, pencil
+    // 连续墨迹笔刷（圆笔、针管笔、钢笔、橡皮、发光笔和铅笔）。
     if (safeEnd > this.committedSampleEnd) {
       const from = Math.max(0, this.committedSampleEnd - 1)
       const sliceSamples = this.samples.slice(from, safeEnd + 1)

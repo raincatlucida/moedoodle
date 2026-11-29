@@ -152,6 +152,7 @@ export interface RoomStateDto {
   round: number
   rounds: number
   choices?: string[]
+  choiceSetId?: number
   deadline: number | null
   prompt: string | null
   canDraw: boolean
@@ -432,6 +433,7 @@ export function createClient(origin: string) {
 export interface WsClient {
   ws: WebSocket
   send: (command: Record<string, unknown>) => void
+  selectWord: (round?: number, timeoutMs?: number) => Promise<void>
   waitFor(
     type: 'state',
     predicate?: (event: RoomEventDto & { state: RoomStateDto }) => boolean,
@@ -469,6 +471,11 @@ export async function openWs(t: TestContext, origin: string, cookie: string): Pr
     ws,
     send(command: Record<string, unknown>) {
       ws.send(JSON.stringify(command))
+    },
+    async selectWord(round = 1, timeoutMs = 4000) {
+      const { state } = await this.waitFor('state', event => event.state.phase === 'choosing' &&
+        event.state.round === round && Boolean(event.state.choices?.length), timeoutMs)
+      this.send({ type: 'choose', index: 0, choiceSetId: state.choiceSetId })
     },
     async waitFor<T extends RoomEventDto = RoomEventDto>(
       type: string,

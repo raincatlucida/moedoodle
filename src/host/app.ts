@@ -1,14 +1,15 @@
 import { createHash, randomInt, timingSafeEqual } from 'node:crypto'
 import express, { type Request, type Response } from 'express'
 import { createServer } from 'node:http'
+import { isIP } from 'node:net'
 import { resolve } from 'node:path'
 import { constants as zlibConstants, createBrotliCompress, createGzip } from 'node:zlib'
 import { WebSocket, WebSocketServer } from 'ws'
 import { z } from 'zod'
-import type { User } from '../shared/protocol.js'
+import { galleryPeriods, type AccountBannedResponse, type GalleryPeriod, type User } from '../shared/protocol.js'
 import { adminActionSchema, commandSchema, completedMarks, editRoomConfig, normalizeWord, presetInput, profileUpdateSchema, reviewSubmitSchema, roomId, roomOptions, validatePrivateWords, wordEntry } from '../shared/validation.js'
 import { Rooms, send, type Room } from './rooms.js'
-import { Store } from './store.js'
+import { AccountBannedError, InactiveActivityError, Store } from './store.js'
 
 interface HostOptions {
   database: string
@@ -16,6 +17,7 @@ interface HostOptions {
   publicOrigin?: string
   trustProxyHops?: number
   setupToken?: string
+  localAdminSetup?: 'loopback' | { gateway: string }
   deliverVerification?: (email: string, token: string) => Promise<void>
 }
 const credentials = z.object({
@@ -27,12 +29,40 @@ const loginCredentials = z.object({
   password: z.string().min(4).max(4096),
 })
 const nickname = z.string().trim().min(1).max(24)
+const adminSetupInput = credentials.extend({ token: z.string().max(256).optional(), name: nickname.default('管理员') })
 const cookieName = 'moew_session'
 const numericId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
 const nonEmptyQuery = (value: unknown) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined)
+const datePeriod = z.enum(galleryPeriods).default('all')
+const adminOffset = z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0)
+const drawingActivitySchema = z.object({
+  title: z.string().trim().min(1).max(30),
+  description: z.string().trim().max(300).default(''),
+  active: z.boolean().default(true),
+})
+
+function galleryPeriodStart(period: GalleryPeriod, now = Date.now()) {
+  if (period === 'all') return undefined
+  // 列表采用北京时间，确保容器和浏览器所在时区不会改变筛选结果。
+  const offset = 8 * 60 * 60 * 1000
+  const date = new Date(now + offset)
+  const daysSinceMonday = (date.getUTCDay() + 6) % 7
+  const day = period === 'month' ? 1 : date.getUTCDate() - (period === 'week' ? daysSinceMonday : 0)
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), day) - offset
+}
 
 function sessionToken(request: Pick<Request, 'headers'>) {
   return request.headers.cookie?.match(/(?:^|;\s*)moew_session=([a-zA-Z0-9_-]{43})(?:;|$)/)?.[1]
+}
+
+function isLoopbackAddress(address: string) {
+  return address === '::1' || (isIP(address) === 4 && address.startsWith('127.'))
+}
+
+function isLoopbackAuthority(authority: string | undefined) {
+  const match = /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::(\d{1,5}))?$/i.exec(authority ?? '')
+  if (!match || (match[2] && (Number(match[2]) < 1 || Number(match[2]) > 65_535))) return false
+  return match[1].toLowerCase() === 'localhost' || match[1] === '[::1]' || isLoopbackAddress(match[1])
 }
 
 class RateLimit {
@@ -351,8 +381,34 @@ export function createHost(options: HostOptions) {
   const websocket = new WebSocketServer({ noServer: true, maxPayload: 65_536, perMessageDeflate: false })
   const limit = new RateLimit()
   const clients = new Map<WebSocket, { token: string; user: User; alive: boolean; room?: Room }>()
+  const pendingRequests = new Set<Promise<void>>()
+  let shuttingDown = false
   const expectedOrigin = (headers: Request['headers']) => publicUrl?.origin ?? `http://${headers.host}`
   const cookieOptions = { httpOnly: true, sameSite: 'lax' as const, path: '/', secure: publicUrl?.protocol === 'https:' }
+  const setupToken = options.setupToken
+  const hash = (value: string) => createHash('sha256').update(value).digest()
+  const setupTokenDigest = setupToken && setupToken.length >= 24 && setupToken.length <= 256 ? hash(setupToken) : undefined
+
+  function adminSetupMode(request: Request): 'token' | 'local' | undefined {
+    // 一旦配置令牌，首次设置始终走令牌校验。
+    if (setupToken) return setupTokenDigest ? 'token' : undefined
+    const local = options.localAdminSetup
+    if (!local || publicUrl || options.trustProxyHops || !isLoopbackAuthority(request.headers.host)) return
+    if (Object.keys(request.headers).some(name =>
+      name === 'forwarded' || name === 'via' || name === 'x-real-ip' || name.startsWith('x-forwarded-'),
+    )) return
+    const peer = request.socket.remoteAddress?.replace(/^::ffff:/i, '') ?? ''
+    if (isLoopbackAddress(peer) || (local !== 'loopback' && peer && peer === local.gateway)) return 'local'
+  }
+
+  function asyncRoute(handler: (request: Request, response: Response) => Promise<void>) {
+    return (request: Request, response: Response) => {
+      // 客户端可能在密码计算或邮件发送完成前断开，数据库仍需等待处理器退出。
+      const pending = handler(request, response)
+      pendingRequests.add(pending)
+      return pending.finally(() => { pendingRequests.delete(pending) })
+    }
+  }
 
   app.disable('x-powered-by')
   if (options.trustProxyHops) app.set('trust proxy', options.trustProxyHops)
@@ -365,6 +421,22 @@ export function createHost(options: HostOptions) {
     next()
   })
   app.use(compressionMiddleware)
+  app.get('/healthz', (_, response) => {
+    response.set('Cache-Control', 'no-store')
+    const healthy = !shuttingDown && store.isReady()
+    response.status(healthy ? 200 : 503).json({
+      status: healthy ? 'ok' : 'unavailable',
+      uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
+      activeRooms: rooms.active.size,
+    })
+  })
+  app.use((_, response, next) => {
+    if (shuttingDown) {
+      response.set({ 'Cache-Control': 'no-store', Connection: 'close' }).status(503).json({ error: '服务器正在关闭' })
+      return
+    }
+    next()
+  })
   app.use('/api', (request, response, next) => {
     response.set('Cache-Control', 'no-store')
     if (!['GET', 'HEAD'].includes(request.method) && request.headers.origin !== expectedOrigin(request.headers)) {
@@ -402,6 +474,7 @@ export function createHost(options: HostOptions) {
   function user(request: Request) { return store.authenticate(sessionToken(request)) }
   function setSession(response: Response, account: User) {
     const session = store.session(account.id)
+    if (!session) { response.status(401).json({ error: '账号状态已变化，请重新登录' }); return }
     response.cookie(cookieName, session.token, { ...cookieOptions, maxAge: session.maxAge })
     response.json({ user: account })
   }
@@ -411,10 +484,6 @@ export function createHost(options: HostOptions) {
     for (const [socket, client] of clients) if (token && client.token === token) socket.close(4003, 'session ended')
   }
 
-  app.get('/healthz', (_, response) => {
-    response.set('Cache-Control', 'no-store')
-    response.json({ status: 'ok', uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000), activeRooms: rooms.active.size })
-  })
   app.get(['/api/me', '/api/auth/me'], (request, response) => { response.json({ user: user(request) ?? null }) })
   app.use('/api/auth', (request, response, next) => {
     if (!limit.allow(`auth:${request.ip}`, 12)) {
@@ -423,16 +492,22 @@ export function createHost(options: HostOptions) {
     }
     next()
   })
-  app.get('/api/auth/setup-status', (_, response) => {
+  app.get('/api/auth/setup-status', (request, response) => {
     const initialized = store.hasAdmin()
-    response.json({ initialized, available: Boolean(options.setupToken && options.setupToken.length >= 24 && !initialized) })
+    const mode = initialized ? undefined : adminSetupMode(request)
+    response.json({ initialized, available: mode !== undefined, requiresToken: mode === 'token' })
   })
-  app.post('/api/auth/setup-admin', async (request, response) => {
-    const input = credentials.extend({ token: z.string().max(256), name: nickname }).parse(request.body)
-    const hash = (value: string) => createHash('sha256').update(value).digest()
-    if (!options.setupToken || options.setupToken.length < 24 || store.hasAdmin() ||
-      !timingSafeEqual(hash(input.token), hash(options.setupToken))) {
-      response.status(403).json({ error: '无法初始化管理员，请检查初始化配置' }); return
+  app.post('/api/auth/setup-admin', asyncRoute(async (request, response) => {
+    const mode = adminSetupMode(request)
+    if (!mode) {
+      response.status(403).json({ error: '当前访问无法设置管理员' }); return
+    }
+    const input = adminSetupInput.parse(request.body)
+    if (mode === 'token' && (!setupTokenDigest || !timingSafeEqual(hash(input.token ?? ''), setupTokenDigest))) {
+      response.status(403).json({ error: '管理员设置令牌无效' }); return
+    }
+    if (store.hasAdmin()) {
+      response.status(409).json({ error: '管理员已设置，请登录' }); return
     }
     try {
       const account = await store.createUser(input.name, input.username, input.password, 'admin', true)
@@ -442,15 +517,15 @@ export function createHost(options: HostOptions) {
       if (!store.hasAdmin() && !store.accountExists(input.username)) throw error
       response.status(409).json({ error: '管理员已初始化或用户名已被使用' })
     }
-  })
+  }))
 
-  app.post('/api/auth/guest', async (request, response) => {
+  app.post('/api/auth/guest', asyncRoute(async (request, response) => {
     const existing = user(request)
     if (existing) { response.json({ user: existing }); return }
     const name = nickname.parse(request.body?.name)
     setSession(response, await store.createUser(name, undefined, undefined, 'guest'))
-  })
-  app.post('/api/auth/register', async (request, response) => {
+  }))
+  app.post('/api/auth/register', asyncRoute(async (request, response) => {
     const input = credentials.extend({ name: nickname }).parse(request.body)
     if (store.accountExists(input.username)) { response.status(409).json({ error: '用户名已使用' }); return }
     try {
@@ -461,14 +536,23 @@ export function createHost(options: HostOptions) {
       if (!store.accountExists(input.username)) throw error
       response.status(409).json({ error: '用户名已使用' })
     }
-  })
-  app.post('/api/auth/login', async (request, response) => {
+  }))
+  app.post('/api/auth/login', asyncRoute(async (request, response) => {
     const input = loginCredentials.parse(request.body)
-    const account = await store.login(input.username, input.password)
+    let account: User | null
+    try {
+      account = await store.login(input.username, input.password)
+    } catch (error) {
+      if (!(error instanceof AccountBannedError)) throw error
+      response.status(403).json({
+        error: error.message, code: 'account_banned', ban: error.ban,
+      } satisfies AccountBannedResponse)
+      return
+    }
     if (!account) { response.status(401).json({ error: '账号或密码无效' }); return }
     revoke(sessionToken(request))
     setSession(response, account)
-  })
+  }))
   app.post('/api/auth/logout', (request, response) => {
     revoke(sessionToken(request))
     response.clearCookie(cookieName, cookieOptions).json({ ok: true })
@@ -496,7 +580,7 @@ export function createHost(options: HostOptions) {
     if (!store.bindEmail(account.id, email)) { response.status(409).json({ error: '无法绑定该邮箱' }); return }
     response.json(store.profile(account.id))
   })
-  app.post('/api/user/request-email-verification', async (request, response) => {
+  app.post('/api/user/request-email-verification', asyncRoute(async (request, response) => {
     const account = user(request)
     if (!account || account.role === 'guest') { response.status(403).json({ error: '请使用正式账号' }); return }
     if (!limit.allow('email-request:' + account.id, 3)) { response.status(429).json({ error: '请求过于频繁' }); return }
@@ -514,7 +598,7 @@ export function createHost(options: HostOptions) {
       response.status(502).json({ error: '验证码发送失败，请稍后重试' }); return
     }
     response.json({ ok: true })
-  })
+  }))
   app.post('/api/user/verify-email', (request, response) => {
     const account = user(request)
     if (!account || account.role === 'guest') { response.status(403).json({ error: '请使用正式账号' }); return }
@@ -523,7 +607,7 @@ export function createHost(options: HostOptions) {
     if (!store.verifyEmail(account.id, token)) { response.status(400).json({ error: '验证码无效或已过期' }); return }
     response.json(store.profile(account.id))
   })
-  app.post('/api/user/change-password', async (request, response) => {
+  app.post('/api/user/change-password', asyncRoute(async (request, response) => {
     const account = user(request)
     if (!account || account.role === 'guest') { response.status(403).json({ error: '请使用正式账号' }); return }
     if (!limit.allow('password:' + account.id, 5)) { response.status(429).json({ error: '操作过于频繁' }); return }
@@ -536,7 +620,7 @@ export function createHost(options: HostOptions) {
     }
     for (const [socket, client] of clients) if (client.user.id === account.id) socket.close(4003, 'session ended')
     setSession(response, account)
-  })
+  }))
 
   app.get('/api/rooms', (_, response) => {
     response.json({ rooms: store.serviceSettings().showRooms ? rooms.publicSummaries() : [] })
@@ -573,7 +657,7 @@ export function createHost(options: HostOptions) {
     const account = user(request)
     if (!account) { response.status(401).json({ error: '请先进入画室' }); return }
     const room = rooms.active.get(roomId.parse(request.params.id))
-    if (!room || !room.isHost(account.id)) {
+    if (!room || !room.canModerate(account)) {
       response.status(404).json({ error: '画室不存在或你无权编辑' })
       return
     }
@@ -655,16 +739,30 @@ export function createHost(options: HostOptions) {
   app.get('/api/leaderboard', (_, response) => { response.json(store.leaderboard()) })
 
   app.get('/api/practice', (request, response) => {
-    const { category, rounds } = z.object({
+    const { category, rounds, choices } = z.object({
       category: z.string().trim().min(1).max(20),
       rounds: z.coerce.number().int().min(1).max(12),
+      choices: z.literal('1').optional(),
     }).parse(request.query)
     const pool = store.words(category).map(entry => entry.word)
     if (!pool.length) { response.status(404).json({ error: '该分类暂无可用题目' }); return }
     const words: string[] = []
-    const remaining = pool.slice()
+    let remaining = pool.slice()
+    let fallback = pool
+    if (choices) {
+      const rawExclude = request.query.exclude
+      const excluded = new Set(z.array(z.string().trim().min(1).max(30)).max(12).default([])
+        .parse(typeof rawExclude === 'string' ? [rawExclude] : rawExclude).map(normalizeWord))
+      const distinct = [...new Map(pool.map(word => [normalizeWord(word), word])).values()]
+      remaining = distinct.filter(word => !excluded.has(normalizeWord(word)))
+      fallback = distinct.filter(word => excluded.has(normalizeWord(word)))
+    }
     while (words.length < rounds) {
-      if (!remaining.length) remaining.push(...pool)
+      if (!remaining.length) {
+        if (!fallback.length) break
+        remaining.push(...fallback)
+        if (choices) fallback = []
+      }
       words.push(remaining.splice(randomInt(remaining.length), 1)[0])
     }
     response.json({ words })
@@ -676,9 +774,11 @@ export function createHost(options: HostOptions) {
       announcement: store.announcement(), categories: store.categories(),
       rooms: showRooms ? rooms.publicSummaries() : [],
       featured: showFeatured ? store.reviews(undefined, Number.MAX_SAFE_INTEGER, true) : [],
+      activities: store.homeActivities(),
       maxLocalReviews,
     })
   })
+  app.get('/api/activities', (_, response) => { response.json({ activities: store.activities(true) }) })
   app.get('/api/reviews', (request, response) => {
     const before = numericId.default(Number.MAX_SAFE_INTEGER).parse(nonEmptyQuery(request.query.before))
     const offset = z.coerce.number().int().min(0).max(10_000).default(0).parse(nonEmptyQuery(request.query.offset))
@@ -690,13 +790,23 @@ export function createHost(options: HostOptions) {
     const sort = z.enum(['latest', 'likes', 'views']).default('latest').parse(nonEmptyQuery(request.query.sort))
     const tag = nonEmptyQuery(request.query.tag)
     const q = z.string().trim().max(60).optional().parse(nonEmptyQuery(request.query.q))
+    const searchFields = z.literal('title-answer').optional().parse(nonEmptyQuery(request.query.searchFields))
+    const mineStatus = mine
+      ? z.enum(['all', 'saved', 'pending', 'featured']).optional().parse(nonEmptyQuery(request.query.status))
+      : undefined
     const authorId = z.uuid().optional().parse(nonEmptyQuery(request.query.authorId))
+    const activityId = numericId.optional().parse(nonEmptyQuery(request.query.activityId))
+    const period = datePeriod.parse(nonEmptyQuery(request.query.period))
     response.json(store.reviewsPage(viewer?.id, before, featured, {
       sort,
       tag,
       q,
+      searchFields,
       authorId,
+      activityId,
+      createdSince: galleryPeriodStart(period),
       mine,
+      mineStatus,
       viewerId: viewer?.id,
       offset,
       limit: limitCount,
@@ -718,11 +828,16 @@ export function createHost(options: HostOptions) {
   app.post('/api/reviews/submit', (request, response) => {
     const account = user(request)
     if (!account) { response.status(401).json({ error: '请先登录再投稿' }); return }
-    const { title, reason, answer, marks, tags, mode } = reviewSubmitSchema.parse(request.body)
-    const review = store.saveReview(title, answer, marks.map(mark => ({ ...mark, owner: account.id })), [account.id], {
-      mode, author: account.name, authorId: account.id, submissionReason: reason, submitted: 1, tags: [...new Set(tags)],
-    })
-    response.status(201).json({ review })
+    const { title, reason, answer, marks, tags, mode, activityId } = reviewSubmitSchema.parse(request.body)
+    try {
+      const review = store.saveReview(title, answer, marks.map(mark => ({ ...mark, owner: account.id })), [account.id], {
+        mode, author: account.name, authorId: account.id, submissionReason: reason, submitted: 1, tags: [...new Set(tags)], activityId,
+      })
+      response.status(201).json({ review })
+    } catch (error) {
+      if (!(error instanceof InactiveActivityError)) throw error
+      response.status(409).json({ error: error.message })
+    }
   })
   app.delete('/api/reviews/:id', (request, response) => {
     const account = user(request)
@@ -748,6 +863,17 @@ export function createHost(options: HostOptions) {
     const id = numericId.parse(request.params.id)
     if (!store.review(id, account)) { response.status(404).json({ error: '画作不存在' }); return }
     response.json(store.toggleReviewLike(id, account.id))
+  })
+  app.post('/api/reviews/:id/download', (request, response) => {
+    const viewer = user(request)
+    const id = numericId.parse(request.params.id)
+    const { format } = z.object({ format: z.enum(['png', 'pdf']) }).parse(request.body)
+    if (!limit.allow('review-download:' + (viewer?.id ?? request.ip), 60)) {
+      response.status(429).json({ error: '下载记录过于频繁' }); return
+    }
+    const counts = store.recordReviewDownload(id, format, viewer)
+    if (!counts) { response.status(404).json({ error: '画作不存在' }); return }
+    response.json(counts)
   })
   app.get('/api/profile', (request, response) => {
     const account = user(request)
@@ -790,6 +916,15 @@ export function createHost(options: HostOptions) {
   })
   app.get('/api/admin', (_, response) => {
     response.json({ ...store.adminOverview(), rooms: [...rooms.active.values()].map(room => room.summary()) })
+  })
+  app.get('/api/admin/users', (request, response) => {
+    const q = z.string().trim().max(254).optional().parse(nonEmptyQuery(request.query.q))
+    const role = z.enum(['all', 'admin', 'member', 'guest']).optional().parse(nonEmptyQuery(request.query.role))
+    const ban = z.enum(['all', 'active', 'normal']).optional().parse(nonEmptyQuery(request.query.ban))
+    const sort = z.enum(['registered', 'login']).optional().parse(nonEmptyQuery(request.query.sort))
+    const limit = z.coerce.number().int().min(1).max(100).default(25).parse(nonEmptyQuery(request.query.limit))
+    const offset = adminOffset.parse(nonEmptyQuery(request.query.offset))
+    response.json(store.adminUsers({ q, role, ban, sort, limit, offset }))
   })
   app.get('/api/admin/overview', (_, response) => {
     const { bytes, counts } = store.dataStats()
@@ -837,22 +972,56 @@ export function createHost(options: HostOptions) {
   })
   app.get('/api/admin/audit', (request, response) => {
     const limitCount = z.coerce.number().int().min(1).max(100).default(50).parse(nonEmptyQuery(request.query.limit))
-    const offset = z.coerce.number().int().min(0).max(10_000).default(0).parse(nonEmptyQuery(request.query.offset))
+    const offset = adminOffset.parse(nonEmptyQuery(request.query.offset))
     const q = z.string().trim().max(60).optional().parse(nonEmptyQuery(request.query.q))
-    response.json(store.adminAudit({ limit: limitCount, offset, q }))
+    const action = z.string().trim().max(60).optional().parse(nonEmptyQuery(request.query.action))
+    const period = datePeriod.parse(nonEmptyQuery(request.query.period))
+    response.json(store.adminAudit({
+      limit: limitCount, offset, q, action: action === 'all' ? undefined : action, createdSince: galleryPeriodStart(period),
+    }))
   })
   app.get('/api/admin/matches', (request, response) => {
     const limitCount = z.coerce.number().int().min(1).max(100).default(50).parse(nonEmptyQuery(request.query.limit))
-    const offset = z.coerce.number().int().min(0).max(10_000).default(0).parse(nonEmptyQuery(request.query.offset))
+    const offset = adminOffset.parse(nonEmptyQuery(request.query.offset))
     const q = z.string().trim().max(60).optional().parse(nonEmptyQuery(request.query.q))
-    response.json(store.matchLogs({ limit: limitCount, offset, q }))
+    const period = datePeriod.parse(nonEmptyQuery(request.query.period))
+    response.json(store.matchLogs({ limit: limitCount, offset, q, createdSince: galleryPeriodStart(period) }))
   })
   app.get('/api/admin/reviews', (request, response) => {
     const status = z.enum(['all', 'pending', 'featured']).default('all').parse(nonEmptyQuery(request.query.status))
     const q = z.string().trim().max(60).optional().parse(nonEmptyQuery(request.query.q))
     const limitCount = z.coerce.number().int().min(1).max(200).default(100).parse(nonEmptyQuery(request.query.limit))
-    const offset = z.coerce.number().int().min(0).max(10_000).default(0).parse(nonEmptyQuery(request.query.offset))
-    response.json(store.adminReviews({ status, q, limit: limitCount, offset }))
+    const offset = adminOffset.parse(nonEmptyQuery(request.query.offset))
+    const activityId = numericId.optional().parse(nonEmptyQuery(request.query.activityId))
+    const modeFilter = nonEmptyQuery(request.query.mode)
+    const mode = reviewSubmitSchema.shape.mode.unwrap().optional().parse(modeFilter === 'all' ? undefined : modeFilter)
+    const period = datePeriod.parse(nonEmptyQuery(request.query.period))
+    response.json(store.adminReviews({
+      status, q, activityId, mode, createdSince: galleryPeriodStart(period), limit: limitCount, offset,
+    }))
+  })
+  app.put('/api/admin/reviews/:id/award', (request, response) => {
+    const id = numericId.parse(request.params.id)
+    const { award } = z.object({ award: z.string().trim().min(1).max(40).nullable() }).parse(request.body)
+    if (!store.setActivityAward(id, award)) {
+      response.status(409).json({ error: '请先将活动作品设为精选' }); return
+    }
+    store.audit(user(request)!.id, 'activity-award', String(id))
+    response.json({ ok: true })
+  })
+  app.get('/api/admin/activities', (_, response) => { response.json({ activities: store.activities() }) })
+  app.post('/api/admin/activities', (request, response) => {
+    const activity = store.saveActivity(drawingActivitySchema.parse(request.body))
+    if (!activity) throw new Error('无法创建主题活动')
+    store.audit(user(request)!.id, 'activity-create', String(activity.id))
+    response.status(201).json({ activity })
+  })
+  app.put('/api/admin/activities/:id', (request, response) => {
+    const id = numericId.parse(request.params.id)
+    const activity = store.saveActivity(drawingActivitySchema.parse(request.body), id)
+    if (!activity) { response.status(404).json({ error: '活动不存在' }); return }
+    store.audit(user(request)!.id, 'activity-update', String(id))
+    response.json({ activity })
   })
   app.post('/api/admin/action', (request, response) => {
     const rawBody = request.body && typeof request.body === 'object' && !Array.isArray(request.body) &&
@@ -907,6 +1076,9 @@ export function createHost(options: HostOptions) {
         if (action.id === user(request)!.id || !store.changeRole(action.id, action.role)) {
           response.status(409).json({ error: '无法更改此用户的角色' }); return
         }
+        for (const [socket, client] of clients) {
+          if (client.user.id === action.id && !store.isSessionActive(client.token)) socket.close(4003, 'session ended')
+        }
         break
       case 'account-remove':
         if (!store.removeAccount(action.id)) { response.status(409).json({ error: '无法删除此用户' }); return }
@@ -914,29 +1086,23 @@ export function createHost(options: HostOptions) {
         for (const [socket, client] of clients) if (client.user.id === action.id) socket.close(4003, 'session ended')
         break
       case 'ban':
-        store.setBan(action.id, action.enabled)
+      case 'user-batch-ban': {
+        const changed = store.setBans(action.type === 'ban' ? [action.id] : action.ids, action.enabled ? {
+          reason: action.reason ?? '',
+          expiresAt: action.durationMinutes == null ? null : Date.now() + action.durationMinutes * 60_000,
+        } : null)
+        if (action.type === 'ban' && !changed.size) {
+          response.status(409).json({ error: '无法修改此用户的封禁状态' }); return
+        }
         if (action.enabled) {
           for (const [socket, client] of clients) {
-            if (client.user.id === action.id && !store.authenticate(client.token)) {
-              client.room?.remove(action.id, '账号已封禁')
-              socket.close(4003, 'session ended')
-            }
+            if (!changed.has(client.user.id)) continue
+            client.room?.remove(client.user.id, '账号已封禁')
+            socket.close(4003, 'session ended')
           }
         }
         break
-      case 'user-batch-ban':
-        for (const id of action.ids) {
-          store.setBan(id, action.enabled)
-          if (action.enabled) {
-            for (const [socket, client] of clients) {
-              if (client.user.id === id && !store.authenticate(client.token)) {
-                client.room?.remove(id, '账号已封禁')
-                socket.close(4003, 'session ended')
-              }
-            }
-          }
-        }
-        break
+      }
     }
     response.json({ ok: true })
   })
@@ -962,6 +1128,10 @@ export function createHost(options: HostOptions) {
   })
 
   server.on('upgrade', (request, socket, head) => {
+    if (shuttingDown) {
+      socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+      return
+    }
     const token = sessionToken(request)
     const account = store.authenticate(token)
     if (request.url !== '/ws' || request.headers.origin !== expectedOrigin(request.headers) ||
@@ -997,6 +1167,10 @@ export function createHost(options: HostOptions) {
             client.room = room
           } else {
             if (!client.room) throw new Error('请先加入画室')
+            if ((command.type === 'host-mute' || command.type === 'host-kick' || command.type === 'host-round-action' ||
+              command.type === 'wordbank') && !store.isSessionActive(client.token)) {
+              throw new Error('登录状态已失效，请重新进入画室')
+            }
             client.room.command(account.id, connection, command)
           }
         } catch (error) {
@@ -1030,21 +1204,28 @@ export function createHost(options: HostOptions) {
     server,
     close() {
       if (closePromise) return closePromise
+      shuttingDown = true
       closePromise = (async () => {
         cleanupTimers()
         rooms.closeAll('服务器正在关闭')
-        for (const connection of clients.keys()) connection.terminate()
-        clients.clear()
-        limit.clear()
-        await Promise.all([
-          new Promise<void>(resolve => {
-            if (!server.listening) { resolve(); return }
-            server.close(() => resolve())
-            server.closeIdleConnections?.()
-          }),
-          new Promise<void>(resolve => websocket.close(() => resolve())),
-        ])
-        store.close()
+        for (const connection of clients.keys()) connection.close(1012, 'service restart')
+        const forceSockets = setTimeout(() => {
+          for (const connection of clients.keys()) connection.terminate()
+        }, 1500).unref()
+        try {
+          await Promise.all([
+            new Promise<void>((resolve, reject) => {
+              if (!server.listening) { resolve(); return }
+              server.close(error => error ? reject(error) : resolve())
+            }),
+            new Promise<void>(resolve => websocket.close(() => resolve())),
+          ])
+          await Promise.allSettled(pendingRequests)
+        } finally {
+          clearTimeout(forceSockets)
+          limit.clear()
+          store.close()
+        }
       })()
       return closePromise
     },

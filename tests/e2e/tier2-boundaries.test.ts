@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { after, before, describe, test } from 'node:test'
+import { filterPublicRooms, paginateRooms } from '../../src/browser/main.js'
+import type { RoomSummary } from '../../src/shared/protocol.js'
 import {
   createClient,
   fetchServedSite,
@@ -1184,7 +1186,7 @@ describe('Tier 2 — Features 8–29 Boundaries: Browser Modules, Canvas, Palett
       const panel = envShim.afterSiblings[0] as { querySelector: (s: string) => { disabled: boolean; click: () => void } }
       panel.querySelector('[data-remove-color]').click()
       const quickPalette = elems.get('quick-palette') as { children: unknown[] }
-      assert.equal(quickPalette.children.length, 16)
+      assert.equal(quickPalette.children.slice(2).length, 16)
     })
   })
 
@@ -1333,16 +1335,18 @@ describe('Tier 2 — Features 8–29 Boundaries: Browser Modules, Canvas, Palett
     assert.equal(/[`"']messages[`"']\)[\s\S]{0,650}innerHTML/.test(bundle.allJs), false)
   })
 
-  test('F20.B3 replay mode hides sidebar/inline chat cleanly while keeping #studio-grid .solo toggle', () => {
+  test('F20.B3 replay mode keeps interactive panels closed and retains the studio workspace', () => {
     assert(bundle.allJs.includes('room-sidebar'))
     assert(bundle.allJs.includes('studio-grid'))
-    assert.match(bundle.css, /\.studio-grid\.solo\s+\.studio-sidebar\s*\{\s*display:\s*none/)
+    assert.match(bundle.html, /id="room-sidebar"[^>]*\bhidden\b/)
+    assert.match(bundle.html, /id="pen-panel"[^>]*\bhidden\b/)
+    assert.match(bundle.html, /id="replay-controls"/)
   })
 
-  test('F20.B4 served CSS keeps responsive layout rules for .studio-sidebar and #messages without overflowing #drawing', () => {
+  test('F20.B4 served CSS keeps studio panels and chat constrained to the visible area', () => {
     assert.match(bundle.css, /@media\s*\((?:max-width:\s*600px|width\s*<=\s*600px)\)/)
-    assert(bundle.css.includes('.studio-sidebar'))
-    assert(bundle.css.includes('.chat'))
+    assert.match(bundle.css, /(?:#pen-panel,#room-sidebar|#room-sidebar,#pen-panel)\{[^}]*max-height:[^;}]+[;}]/)
+    assert(bundle.css.includes('--chat-panel-max-h'))
   })
 
   test('F20.B5 served JS disables #chat-form controls during WS disconnect and filters blocked users in #messages', () => {
@@ -1524,13 +1528,16 @@ describe('Tier 2 — Features 8–29 Boundaries: Browser Modules, Canvas, Palett
       const r2 = await u2.post<{ room: { id: string } }>('/api/rooms', { title: `收缩B_${i}`, mode: 'together', visibility: 'public' })
       ids.push(r1.data.room.id, r2.data.room.id)
     }
-    assert.equal((await admin.get<{ rooms: unknown[] }>('/api/rooms')).data.rooms.length, 8)
+    const { rooms } = (await admin.get<{ rooms: RoomSummary[] }>('/api/rooms')).data
+    assert.equal(rooms.length, 8)
+    const page = paginateRooms(rooms, 1)
+    assert.equal(page.items.length, 2)
 
     for (const id of ids.slice(0, 6)) {
       assert.equal((await admin.post('/api/admin/action', { type: 'room-close', id })).status, 200)
     }
-    assert.equal((await admin.get<{ rooms: unknown[] }>('/api/rooms')).data.rooms.length, 2)
-    assert(bundle.allJs.includes('rooms-pagination'))
+    const { rooms: remaining } = (await admin.get<{ rooms: RoomSummary[] }>('/api/rooms')).data
+    assert.deepEqual(paginateRooms(remaining, page.page), { items: remaining, page: 0, totalPages: 1, total: 2 })
   })
 
   test('F23.B5 invite-only rooms are excluded from GET /api/rooms pagination list', async t => {
@@ -1628,9 +1635,16 @@ describe('Tier 2 — Features 8–29 Boundaries: Browser Modules, Canvas, Palett
   })
 
   // F25 boundaries (Social polish: lobby room filter, #author=<id>, undo-safe clear, #zoom-badge, gallery remix/clear-filter)
-  test('F25.B1 served JS handles empty filtered room list safely alongside #rooms-pagination', () => {
-    assert.match(bundle.html, /在线画室[\s\S]*<input[\s\S]*id="rooms"[\s\S]*id="rooms-pagination"/)
-    assert(bundle.allJs.includes('rooms-pagination'))
+  test('F25.B1 combining keyword, mode and direct-join filters can empty the list without leaving a stale page', () => {
+    const rooms: RoomSummary[] = [
+      { id: 'CATS22', title: '猫咪茶绘', mode: 'together', count: 2, capacity: 4, locked: true, visibility: 'public' },
+      { id: 'CATS23', title: '猫咪茶绘', mode: 'together', count: 4, capacity: 4, locked: false, visibility: 'public' },
+      { id: 'CATS24', title: '猫咪画谜', mode: 'guess', count: 2, capacity: 4, locked: false, visibility: 'public' },
+    ]
+    assert.deepEqual(paginateRooms(filterPublicRooms(rooms, '猫咪', 'together', true), 1), {
+      items: [], page: 0, totalPages: 1, total: 0,
+    })
+    assert(bundle.allJs.includes('没有匹配的在线画室'))
   })
 
   test('F25.B2 #author=<id> backend lookup returns 404/400 cleanly for invalid or unknown artist IDs', async t => {
@@ -1751,14 +1765,15 @@ describe('Tier 2 — Features 8–29 Boundaries: Browser Modules, Canvas, Palett
     }
   })
 
-  test('F26.B5 served JS maintains clean admin table colSpan=10, IME-safe search, and audit/matches export wiring', () => {
-    assert.equal(/colSpan\s*=\s*9\b/.test(bundle.allJs), false)
-    assert(/colSpan\s*=\s*10\b/.test(bundle.allJs))
+  test('F26.B5 served JS supports empty admin lists, IME-safe search, and filtered log exports', () => {
+    for (const token of [
+      'admin-list-status', '暂无匹配成员', '暂无操作审计记录', '暂无对局记录', 'compositionstart', 'compositionend',
+      'admin/audit', 'admin/matches', '导出 CSV', '导出 JSON',
+    ]) {
+      assert(bundle.allJs.includes(token), `missing ${token} in Admin browser bundle`)
+    }
     assert.equal(bundle.allJs.includes('setSelectionRange'), false)
-    assert(bundle.allJs.includes('admin/audit'))
-    assert(bundle.allJs.includes('admin/matches'))
-    assert(bundle.allJs.includes('moewdoodle-audit.csv') && bundle.allJs.includes('moewdoodle-audit.json'))
-    assert(bundle.allJs.includes('moewdoodle-matches.csv') && bundle.allJs.includes('moewdoodle-matches.json'))
+    assert.match(bundle.css, /\.admin-card-table tbody tr\s*\{[^}]*display:\s*grid\b/)
   })
 
   // F27 boundaries (Room WebRTC voice signaling & RoomVoiceClient)
@@ -2040,10 +2055,11 @@ describe('Tier 2 — Features 8–29 Boundaries: Browser Modules, Canvas, Palett
     assert((await ws1.waitFor('error')).message)
 
     ws1.send({ type: 'start' })
+    await ws1.selectWord()
     await ws1.waitFor('state', e => e.state.phase === 'drawing')
     ws1.send({ type: 'vote', action: 'end' })
     ws2.send({ type: 'vote', action: 'end' })
-    await ws1.waitFor('state', e => e.state.phase === 'finished')
+    await ws1.waitFor('state', e => e.state.phase === 'finished', 7000)
 
     ws1.send({ type: 'vote', action: 'reroll' })
     assert((await ws1.waitFor('error')).message)
@@ -2173,15 +2189,15 @@ describe('Tier 2 — Features 8–29 Boundaries: Browser Modules, Canvas, Palett
   test('F31.B3 served JS excludes self from per-player mute/kick controls (user.id !== player.id)', () => {
     const idCheck = '(?:(?:!==|===)\\s*[a-zA-Z0-9_$.?]+\\.id|[a-zA-Z0-9_$.?]+\\.id\\s*(?:!==|===))'
     assert(
-      new RegExp(`${idCheck}[\\s\\S]{0,800}投票禁言|投票禁言[\\s\\S]{0,800}${idCheck}`).test(bundle.allJs),
-      'expected self-exclusion check around per-player 投票禁言 button',
+      new RegExp(`${idCheck}[\\s\\S]{0,800}(?:host-mute|投票禁言)|(?:host-mute|投票禁言)[\\s\\S]{0,800}${idCheck}`).test(bundle.allJs),
+      'expected self-exclusion check around per-player moderation buttons',
     )
   })
 
-  test('F31.B4 served JS guards host-mute action behind host check', () => {
+  test('F31.B4 served JS guards direct mute behind moderator permissions', () => {
     assert(
-      /(?:\.host\b|isHost)[\s\S]{0,1800}host-mute|host-mute[\s\S]{0,1800}(?:\.host\b|isHost)/.test(bundle.allJs),
-      'expected host-only guard for host-mute control in JS bundle',
+      /(?:\.canModerate\b|\.host\b|isHost)[\s\S]{0,1800}host-mute|host-mute[\s\S]{0,1800}(?:\.canModerate\b|\.host\b|isHost)/.test(bundle.allJs),
+      'expected authorization guard for direct mute in JS bundle',
     )
   })
 

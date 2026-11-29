@@ -141,6 +141,7 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
     await ws1.waitFor('voice-state', e => (e.members?.length ?? 0) === 1)
 
     ws1.send({ type: 'start' })
+    await ws1.selectWord()
     const drawState = await ws1.waitFor<{ type: 'state'; state: RoomStateDto }>('state', e => e.state.phase === 'drawing')
     const artistClient = drawState.state!.artist === u1.id ? p1 : p2
     const artistWs = drawState.state!.artist === u1.id ? ws1 : ws2
@@ -150,6 +151,7 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
     // Room voting & host mute/unmute lifecycle (F30): reroll word + host mute/unmute
     guessWs.send({ type: 'vote', action: 'reroll' })
     artistWs.send({ type: 'vote', action: 'reroll' })
+    await artistWs.selectWord(1, 7000)
     const rerolled = await artistWs.waitFor<{ type: 'state'; state: RoomStateDto }>(
       'state',
       e => e.state.phase === 'drawing' && Boolean(e.state.prompt) && e.state.prompt !== answer,
@@ -490,7 +492,8 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
     for (const id of [
       'hand-tool', 'zoom-out', 'zoom-in', 'import-board', 'export-board', 'export',
       'replay-png', 'replay-remix', 'replay-like', 'replay-author', 'replay-tags', 'replay-submit',
-      'gallery-search', 'gallery-load-more', 'profile-works', 'author-dialog', 'rooms-pagination',
+      'gallery-search', 'gallery-load-more', 'gallery-retry', 'profile-works', 'profile-works-status',
+      'review-search', 'author-dialog', 'rooms-pagination', 'join-rooms-pagination',
       'voice-bar', 'voice-join', 'voice-mute', 'voice-leave', 'voice-members', 'voice-status',
     ]) {
       assert(bundle.html.includes(`id="${id}"`), `missing #${id} in served HTML`)
@@ -501,27 +504,32 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
     // Features #20–#32 HTML/CSS/JS contracts
     assert.match(bundle.html, /id="chat-island"[\s\S]*id="chat-panel"[\s\S]*id="voice-bar"[\s\S]*id="messages"[\s\S]*id="chat-form"/)
     assert(bundle.css.includes('.chat-island-panel'))
-    assert(bundle.css.includes('.sidebar-drawer-tab'))
+    assert(bundle.css.includes('#studio-scoreboard-toggle'))
+    assert(bundle.css.includes('.layout-snap-guide'))
     const featuredTag = /<ul[^>]*id="featured-cards"[^>]*>/.exec(bundle.html)?.[0] ?? ''
     assert(featuredTag.length > 0 && !/\broom-list\b/.test(featuredTag))
     assert.match(bundle.css, /#featured-cards\{[^}]*display:\s*grid/)
     assert.equal(/featured-cards[\s\S]{0,1600}420[\s\S]{0,120}requestAnimationFrame/.test(bundle.allJs), false)
     assert(/[.#]rooms-pagination\b/.test(bundle.css))
     assert(/[.#]voice-bar\b/.test(bundle.css) && /[.#]voice-members\b/.test(bundle.css))
-    assert.match(bundle.html, /在线画室[\s\S]*<input[\s\S]*id="rooms"[\s\S]*id="rooms-pagination"/)
+    for (const prefix of ['rooms', 'join-rooms']) {
+      for (const control of ['search', 'mode', 'direct', 'clear', 'status', 'prev', 'next']) {
+        assert(bundle.html.includes(`id="${prefix}-${control}"`))
+      }
+    }
     assert(bundle.html.includes('id="zoom-badge"'))
     assert(bundle.html.includes('id="invite"'))
 
     // All JS/CSS integration contracts verified together
     assert.equal(bundle.allJs.includes('auth-dialog'), false)
-    assert.equal(/colSpan\s*=\s*9\b/.test(bundle.allJs), false)
-    assert(/colSpan\s*=\s*10\b/.test(bundle.allJs))
+    assert.match(bundle.css, /\.admin-card-table tbody tr\s*\{[^}]*display:\s*grid\b/)
     assert.equal(bundle.allJs.includes('setSelectionRange'), false)
     for (const token of [
       'setHandMode', 'zoomBy', 'getZoom', 'resetView', 'canUndo', 'canRedo', 'loadBoard', 'selectBrush',
       'getCoalescedEvents', 'touchAction', 'shiftKey', 'ArrowLeft', 'ArrowRight', 'hashchange', 'author=',
-      'admin/audit', 'admin/matches', 'admin/reviews', 'review-reject', 'mine=1', 'rooms-pagination',
-      'featured-mini-card', 'moewdoodle-audit.csv', 'moewdoodle-matches.json', 'voice-join', 'voice-signal', 'voice-state',
+      'admin/audit', 'admin/matches', 'admin/reviews', 'review-reject', 'mine=1', 'title-answer',
+      'admin-users-table', 'admin-reviews-table', '暂无匹配成员', '导出 CSV', '导出 JSON',
+      'featured-mini-card', 'voice-join', 'voice-signal', 'voice-state',
       '投票禁言', '解除禁言', '已禁言', 'host-mute', 'reroll', 'unmute',
     ]) {
       assert(bundle.allJs.includes(token), `missing ${token} in served JS`)
@@ -546,7 +554,7 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
 
       const panel = envShim.afterSiblings[0] as { querySelector: (s: string) => { disabled: boolean } }
       assert.equal(panel.querySelector('[data-remove-color]').disabled, true)
-      assert.equal((elems.get('quick-palette') as { children: unknown[] }).children.length, 16)
+      assert.equal((elems.get('quick-palette') as { children: unknown[] }).children.slice(2).length, 16)
 
       canvas.dispatchEvent(envShim.createPointerEvent('pointerdown', { pointerType: 'touch', pointerId: 1, clientX: 100, clientY: 100 }))
       canvas.dispatchEvent(envShim.createPointerEvent('pointerup', { pointerType: 'touch', pointerId: 1, clientX: 140, clientY: 140 }))

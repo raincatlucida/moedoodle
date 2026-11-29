@@ -1,25 +1,36 @@
 /// <reference types="vite/client" />
-import { setupAdmin } from './admin.js'
+import { showAccountBanDialog } from './account-ban.js'
+import type { setupAdmin } from './admin.js'
 import { renderAnnouncement } from './announcement.js'
-import { api, bind, button, dialog, el, feedback, form, initAudio, input, makeButton, readPreference, select, setSoundEnabled, showError, soundEnabled, submit, tone, writePreference } from './api.js'
-import { downloadMarksPng, renderMarksToCanvas } from './board-render.js'
+import { setupAppearance } from './appearance.js'
+import { createDanmakuTrack } from './island-danmaku.js'
+import { watchListSearch } from './list-search.js'
+import { AccountBannedLoginError, api, bind, button, dialog, el, feedback, form, initAudio, input, makeButton, readPreference, select, setSoundEnabled, showError, soundEnabled, submit, tone, writePreference } from './api.js'
+import { renderMarksToCanvas } from './board-render.js'
 import { DrawingCanvas } from './canvas.js'
 import { setupDrawingTools } from './drawing-tools.js'
 import type { LocalReview } from './local-boards.js'
-import { exportReviewPdf } from './pdf-export.js'
+import { downloadCloudReview } from './review-downloads.js'
 import { createReplayController, type ExerciseRecord, type ReplayReturnTarget } from './replay.js'
 import { setupStudioLayout } from './studio-layout.js'
+import { setupStudioShortcuts } from './studio-shortcuts.js'
 import { RoomVoiceClient, type VoiceClientState } from './voice.js'
 import {
   brushes, galleryTags, modeLabels,
-  type BrushKind, type ChatLine, type Command, type LeaderboardEntry, type Mark,
+  type BrushKind, type ChatLine, type Command, type DrawingActivity, type FeaturedActivity, type GalleryPeriod, type LeaderboardEntry, type Mark,
   type Player, type PublicProfile, type Review, type ReviewDetail, type ReviewMode, type RoomConfig,
   type RoomEditableConfig, type RoomEvent, type RoomPlayer, type RoomPreset, type RoomState, type RoomSummary,
-  type RoomVoteState, type User, type UserProfile, type VoteKind,
+  type ReviewDownloads, type RoomVoteState, type User, type UserProfile, type VoteKind,
 } from '../shared/protocol.js'
 
 export const hashRoutes = ['lobby', 'gallery', 'profile', 'reviews', 'leaderboard', 'settings', 'admin'] as const
 export type HashRoute = (typeof hashRoutes)[number]
+
+interface AdminSetupStatus {
+  initialized: boolean
+  available: boolean
+  requiresToken: boolean
+}
 
 const hashRouteSet = new Set<string>(hashRoutes)
 
@@ -79,12 +90,16 @@ export function buildGalleryQuery(opts: {
   tag: string
   q: string
   offset: number
+  period?: GalleryPeriod
+  activityId?: number | null
   limit?: number
 }): string {
   const params = new URLSearchParams()
   params.set('featured', '1')
   params.set('sort', opts.sort)
   if (opts.tag && opts.tag !== '全部') params.set('tag', opts.tag)
+  if (opts.period && opts.period !== 'all') params.set('period', opts.period)
+  if (opts.activityId) params.set('activityId', String(opts.activityId))
   const q = opts.q.trim()
   if (q) params.set('q', q)
   params.set('offset', String(Math.max(0, Math.trunc(opts.offset))))
@@ -98,13 +113,19 @@ export function getWorkStatusLabel(review: Pick<Review, 'featured' | 'submitted'
   return '云端存档'
 }
 
-export function filterPublicRooms(rooms: readonly RoomSummary[], query: string): RoomSummary[] {
+export function filterPublicRooms(
+  rooms: readonly RoomSummary[],
+  query: string,
+  mode: RoomSummary['mode'] | '' = '',
+  direct = false,
+): RoomSummary[] {
   const q = query.trim().toLocaleLowerCase()
-  if (!q) return rooms.slice()
   return rooms.filter(room =>
-    room.title.toLocaleLowerCase().includes(q)
-    || room.id.toLocaleLowerCase().includes(q)
-    || (modeLabels[room.mode] ?? '').toLocaleLowerCase().includes(q),
+    (!mode || room.mode === mode)
+    && (!direct || (!room.locked && room.count < room.capacity))
+    && (!q || room.title.toLocaleLowerCase().includes(q)
+      || room.id.toLocaleLowerCase().includes(q)
+      || (modeLabels[room.mode] ?? '').toLocaleLowerCase().includes(q)),
   )
 }
 
@@ -182,7 +203,9 @@ export const voteKindLabels: Record<VoteKind, string> = {
   unmute: '投票解除禁言',
   reroll: '投票换题',
   end: '投票结束对局',
+  wordbank: '投票更换题库',
 }
+type RoundAction = 'skip' | 'restart' | 'reroll' | 'end'
 
 export function getSelfPlayer(
   roomState: Pick<RoomState, 'players'> | null | undefined,
@@ -228,10 +251,15 @@ export function getRoomVoteButtonVisibility(
   }
 }
 
-export function formatVoteSummary(vote: Pick<RoomVoteState, 'kind' | 'targetName'>): string {
+export function formatVoteSummary(vote: Pick<RoomVoteState, 'kind' | 'targetName' | 'wordbank'>): string {
   if (vote.kind === 'kick') return `投票移出 ${vote.targetName || '玩家'}`
   if (vote.kind === 'mute') return `投票禁言 ${vote.targetName || '玩家'}`
   if (vote.kind === 'unmute') return `投票解除禁言 ${vote.targetName || '玩家'}`
+  if (vote.kind === 'wordbank' && vote.wordbank) {
+    const { category, wordSource, privateWordCount } = vote.wordbank
+    const label = wordSource === 'private' ? '仅私有题库' : category
+    return `投票更换题库为「${label}」${privateWordCount ? ' · ' + privateWordCount + ' 条私有词' : ''}`
+  }
   return voteKindLabels[vote.kind]
 }
 
@@ -350,22 +378,38 @@ export function getSelfMuteUiState(opts: {
 
 function initApp() {
   const canvas = el<HTMLCanvasElement>('drawing')
+  const appearance = setupAppearance()
   const mainViews = ['lobby', 'studio', 'gallery', 'profile', 'reviews', 'leaderboard', 'admin', 'settings'] as const
   const lastRoomKey = 'moew-active-room'
   const roomsPageSize = 6
 
   let user: User | null = null
-  let setupAvailable = false
+  let adminSetup: AdminSetupStatus | undefined
   let pendingLogin: (() => void) | undefined
   let state: RoomState | null = null
   let view: (typeof mainViews)[number] = 'lobby'
   let settingsReturn: (typeof mainViews)[number] = 'lobby'
   let leaderboardReturn: (typeof mainViews)[number] = 'lobby'
   let studioMode: 'online' | 'practice' | 'solo' | 'replay' = 'online'
+  let studioOriginHash = '#lobby'
+  let studioActivity: DrawingActivity | undefined
   let studioCanDraw = false
   let handMode = false
   let canvasPointerActive = false
-  let exercise: { words: string[]; index: number; seconds: number; deadline: number; records: ExerciseRecord[] } | undefined
+  interface Exercise {
+    category: string
+    rounds: number
+    index: number
+    seconds: number
+    roundSeconds: number
+    phase: 'choosing' | 'drawing' | 'reveal'
+    deadline: number
+    choices: string[]
+    choiceRequest?: AbortController
+    answer: string | null
+    records: ExerciseRecord[]
+  }
+  let exercise: Exercise | undefined
   let finishedExercise: LocalReview | undefined
   let replayingExercise = false
   let activeMatchRecords: ExerciseRecord[] = []
@@ -383,25 +427,66 @@ function initApp() {
   let roomConnection: RoomConnection | null = null
   let lines = new Map<number, ChatLine>()
   let unreadChat = 0
-  let chatNotice: ChatLine | undefined
-  let chatNoticeTimer = 0
+  let islandNoticeTimer = 0
+  let chatOpenedForPhase = false
   let publicRooms: RoomSummary[] = []
   let roomsSearchQuery = ''
+  let roomsMode: RoomSummary['mode'] | '' = ''
+  let roomsDirect = false
   let roomsPage = 0
+  let roomsLoaded = false
+  let roomsError = false
+  let roomsLoading = false
+  const roomSearchComposition = new Set<HTMLInputElement>()
   let navigationTimer = 0
   let wakeLock: WakeLockSentinel | undefined
   let requestingWakeLock = false
   const blocked = new Set<string>()
+  const danmaku = createDanmakuTrack(el('island-danmaku'), {
+    isBlocked: id => blocked.has(id),
+    reducedMotion,
+    animationSpeed: appearance.animationSpeed,
+  })
   let maxLocalReviews = 20
 
   let gallerySort: 'latest' | 'likes' | 'views' = 'latest'
+  let galleryPeriod: GalleryPeriod = 'all'
+  let galleryActivityId: number | null = null
   let galleryTag = '全部'
-  let galleryQuery = ''
   let galleryOffset = 0
   let galleryRequest = 0
   let galleryLoading = false
+  let gallerySnapshot: string | undefined
+  let galleryRetryReset = true
   const galleryLikeButtons = new Map<number, HTMLButtonElement>()
   let profileWorksRequest = 0
+  let profileWorksSnapshot: string | undefined
+  let profileWorksOffset = 0
+  let profileWorksLoading = false
+  let profileWorksRetryReset = true
+  const playerScrollPositions = new WeakMap<HTMLElement, number>()
+  const thumbnailStates = new WeakMap<HTMLCanvasElement, {
+    load: () => void
+    unload: () => void
+  }>()
+  const thumbnailObserver = typeof IntersectionObserver === 'undefined' ? undefined
+    : new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const thumbnail = thumbnailStates.get(entry.target as HTMLCanvasElement)
+        if (entry.isIntersecting) thumbnail?.load()
+        else thumbnail?.unload()
+      }
+    }, { rootMargin: '160px' })
+
+  function unloadThumbnails(container: HTMLElement, removing = false) {
+    for (const thumb of container.querySelectorAll<HTMLCanvasElement>('canvas.gallery-thumb')) {
+      thumbnailStates.get(thumb)?.unload()
+      if (removing) {
+        thumbnailObserver?.unobserve(thumb)
+        thumbnailStates.delete(thumb)
+      }
+    }
+  }
   let authorProfileRequest = 0
 
   function send(command: Command) {
@@ -413,17 +498,24 @@ function initApp() {
   }
 
   const painter = new DrawingCanvas(canvas, send)
+  painter.setActive(false)
   const drawingTools = setupDrawingTools(painter, canvas)
+  const studioShortcuts = setupStudioShortcuts(drawingTools, canvas)
   const studioLayout = setupStudioLayout({
-    onBeforeOpenDrawer: () => setChatOpen(false),
-    onBeforeOpenLayoutMenu: () => { if (studioLayout.isNarrow()) setChatOpen(false) },
-    onFeedback: message => feedback(message),
+    onBeforeOpenDrawer: () => {
+      studioShortcuts.close()
+      setChatOpen(false)
+    },
+    onBeforeOpenLayout: () => {
+      studioShortcuts.close()
+      painter.finishActiveStroke()
+      setChatOpen(false)
+    },
+    onChangeShortcuts: studioShortcuts.setConfig,
+    onFeedback: showIslandNotice,
   })
-  studioLayout.updateDrawerBadge({ penColor: input('pen-color').value })
-  canvas.addEventListener('penchange', event => {
-    const detail = (event as CustomEvent<{ color?: string }>).detail
-    if (detail?.color) studioLayout.updateDrawerBadge({ penColor: detail.color })
-  })
+  studioLayout.updateDrawerBadge({ penColor: drawingTools.getPen().color })
+  canvas.addEventListener('penchange', () => studioLayout.updateDrawerBadge({ penColor: drawingTools.getPen().color }))
 
   canvas.addEventListener('pointerdown', () => { canvasPointerActive = true })
   const clearPointerActive = () => { canvasPointerActive = false }
@@ -448,8 +540,13 @@ function initApp() {
     btn.classList.toggle('is-active', enabled)
   }
 
+  const localStrokeCount = document.createElement('li')
+  function syncLocalStrokeCount() {
+    localStrokeCount.textContent = `当前画布笔画：${painter.localMarkCount()} 笔`
+  }
+
   canvas.addEventListener('boardchange', () => {
-    renderLocalSidebar()
+    if (localStrokeCount.isConnected) syncLocalStrokeCount()
     syncUndoRedo()
   })
 
@@ -557,7 +654,7 @@ function initApp() {
   const voiceClient = new RoomVoiceClient({
     send: cmd => send(cmd),
     onStateChange: renderVoiceBar,
-    onError: error => feedback(error.message),
+    onError: error => showIslandNotice(error.message),
   })
 
   function syncSelfMuteState() {
@@ -582,10 +679,13 @@ function initApp() {
 
   function renderVoteBanner(next: RoomState | null) {
     const banner = el('vote-banner')
+    const count = el('island-vote-count')
     const vm = getVoteBannerState(studioMode === 'online' ? next : null, user?.id)
     banner.hidden = !vm.visible
+    count.hidden = !vm.visible
     studioLayout.updateDrawerBadge({ hasVote: vm.visible })
     if (!vm.visible) return
+    count.textContent = `投票 ${vm.count}/${vm.needed}`
     el('vote-banner-text').textContent = vm.summary
     el('vote-banner-progress').textContent = vm.progressText
     const followBtn = button('vote-follow')
@@ -613,7 +713,7 @@ function initApp() {
     }
     painter.loadBoard(structuredClone(marks))
     syncUndoRedo(true)
-    feedback('已载入画板，可继续创作')
+    showIslandNotice('已载入画板，可继续创作')
   }
 
   function makeAuthorButton(
@@ -661,14 +761,22 @@ function initApp() {
     getStudioMode: () => studioMode,
     setStudioMode: mode => {
       studioMode = mode
+      painter.setViewportFit(mode === 'replay' ? 'contain' : 'cover')
       if (mode === 'replay') {
         setHandTool(false)
-        el('vote-banner').hidden = true
+        renderVoteBanner(null)
         setChatOpen(false)
-        el('chat-island').hidden = true
+        danmaku.clear()
+        button('chat-toggle').disabled = true
+        el('chat-voice-pill').hidden = true
+        el('chat-unread').hidden = true
+        el('connection').hidden = true
+        clearIslandNotice()
+        renderClock(-1)
         button('studio-layout-btn').hidden = true
       } else if (view === 'studio') {
         el('chat-island').hidden = false
+        button('chat-toggle').disabled = false
         button('studio-layout-btn').hidden = false
       }
       studioLayout.setStudioActive(view === 'studio', mode === 'replay')
@@ -676,6 +784,7 @@ function initApp() {
     setupStudio: (mode, title) => setupStudio(mode, title),
     setInvite,
     showProgress,
+    setRoundStatus,
     restoreOnlineState: () => { if (state) updateState(state) },
     openSubmitDialog,
     getUser: () => user,
@@ -684,20 +793,50 @@ function initApp() {
     onLikeToggle: (reviewId, liked, likes) => syncGalleryLikeState(reviewId, liked, likes),
   })
 
-  const admin = setupAdmin({
-    getView: () => view,
-    getUser: () => user,
-    openReplay: id => replay.openCloud(id, 'admin'),
-    reloadHome: () => loadHome(),
-  })
+  let admin: ReturnType<typeof setupAdmin> | undefined
+
+  async function renderAdmin() {
+    if (!admin) {
+      const { setupAdmin } = await import('./admin.js')
+      if (view !== 'admin' || user?.role !== 'admin') return
+      admin ??= setupAdmin({
+        getView: () => view,
+        getUser: () => user,
+        openReplay: id => replay.openCloud(id, 'admin'),
+        reloadHome: () => loadHome(),
+      })
+    }
+    await admin.renderAdmin()
+  }
 
   function updateAdminVisibility() {
     button('profile-link').hidden = !user
-    button('admin-link').hidden = !(user?.role === 'admin' || setupAvailable)
+    const canSetAdmin = user?.role !== 'admin' && adminSetup?.available === true
+    const adminLink = button('admin-link')
+    adminLink.hidden = !(user?.role === 'admin' || canSetAdmin)
+    adminLink.textContent = canSetAdmin ? '设置管理员' : '管理后台'
+    button('first-run-admin').hidden = !(canSetAdmin && adminSetup?.requiresToken === false)
   }
 
   function updateUser(account: User | null) {
+    const identityChanged = user?.id !== account?.id || user?.role !== account?.role
+    if (identityChanged) admin?.reset()
     user = account
+    if (identityChanged) {
+      gallerySnapshot = undefined
+      galleryRequest += 1
+      galleryLoading = false
+      galleryLikeButtons.clear()
+      profileWorksRequest += 1
+      profileWorksLoading = false
+      profileWorksSnapshot = undefined
+      el('profile-works').replaceChildren()
+      replay.invalidateReviews()
+      el('review-list').replaceChildren()
+      if (view === 'gallery') void showGallery()
+      if (view === 'reviews') void replay.ensureReviews()
+      if (view === 'profile' && account) void showProfile().catch(showError)
+    }
     const userBtn = button('user-link')
     if (!account) {
       userBtn.textContent = '登录'
@@ -709,7 +848,7 @@ function initApp() {
     const roleNames = { admin: '管理员', member: '正式成员', guest: '游客' } as const
     el('settings-user-label').textContent = account
       ? `${account.avatarEmoji ? account.avatarEmoji + ' ' : ''}${account.name}（${roleNames[account.role]}）`
-      : '未登录（点击右侧登录或注册）'
+      : '未登录'
     el('account-title').textContent = account ? `当前身份 · ${account.name}` : '进入喵朵朵'
     button('settings-logout-btn').hidden = !account
     el('settings-security').hidden = !account || account.role === 'guest'
@@ -730,7 +869,17 @@ function initApp() {
       const control = accountForm.elements.namedItem(field) as HTMLInputElement
       control.required = field === 'name' ? kind === 'register' : needed[field]
       control.disabled = !needed[field]
-      if (field === 'password') control.autocomplete = kind === 'register' ? 'new-password' : 'current-password'
+      if (field === 'username') {
+        control.minLength = kind === 'login' ? 2 : 3
+        control.maxLength = kind === 'login' ? 1024 : 30
+        if (kind === 'login') control.removeAttribute('pattern')
+        else control.pattern = '[A-Za-z0-9_.\\-]{3,30}'
+      }
+      if (field === 'password') {
+        control.minLength = kind === 'login' ? 4 : 8
+        control.maxLength = kind === 'login' ? 4096 : 128
+        control.autocomplete = kind === 'register' ? 'new-password' : 'current-password'
+      }
     }
     document.querySelectorAll<HTMLButtonElement>('[data-auth]').forEach(tab => {
       tab.setAttribute('aria-pressed', String(tab.dataset.auth === kind))
@@ -789,30 +938,12 @@ function initApp() {
     }, 2600)
   }
 
-  function renderJoinRooms() {
-    const list = el('join-rooms')
-    list.replaceChildren(...publicRooms.map(room => {
-      const row = document.createElement('li')
-      const title = document.createElement('span')
-      title.textContent = room.title + ' · ' + room.count + '/' + room.capacity
-      row.append(title, makeButton('加入', () => {
-        const join = form('join-form')
-        ;(join.elements.namedItem('room') as HTMLInputElement).value = room.id
-        const password = join.elements.namedItem('password') as HTMLInputElement
-        password.value = ''
-        if (room.locked) password.focus()
-        else join.requestSubmit(join.querySelector('button[type=submit]') as HTMLButtonElement)
-      }, '加入 ' + room.title))
-      return row
-    }))
-  }
-
   function openJoin(room?: string) {
     const join = form('join-form')
     if (room) (join.elements.namedItem('room') as HTMLInputElement).value = room
     const modal = dialog('join-dialog')
     if (!modal.open) modal.showModal()
-    renderJoinRooms()
+    renderRoomsPage()
     ;(join.elements.namedItem(room ? 'password' : 'room') as HTMLInputElement).focus()
   }
 
@@ -825,31 +956,72 @@ function initApp() {
   }
 
   function clearUnreadChat() {
-    if (!unreadChat && !chatNotice) return
+    if (!unreadChat) return
     unreadChat = 0
-    chatNotice = undefined
-    clearTimeout(chatNoticeTimer)
-    el('island-danmaku').replaceChildren()
-    renderMessages()
+    renderUnreadChat()
   }
 
-  function setChatOpen(open: boolean, opts: { focusInput?: boolean; restoreToggleFocus?: boolean } = {}) {
+  function renderUnreadChat() {
+    button('chat-toggle').classList.toggle('has-notice', Boolean(unreadChat))
+    const badge = el('chat-unread')
+    badge.textContent = String(Math.min(99, unreadChat))
+    badge.hidden = !unreadChat || studioMode === 'replay'
+  }
+
+  function syncIslandSummary() {
+    const connection = el('connection')
+    const notice = el('island-notice')
+    const status = el('round-status')
+    status.hidden = !connection.hidden || !notice.hidden
+    button('chat-toggle').title = (!connection.hidden ? connection : !notice.hidden ? notice : status).textContent ?? ''
+  }
+
+  function setRoundStatus(text: string) {
+    const status = el('round-status')
+    if (status.textContent !== text) status.textContent = text
+    syncIslandSummary()
+  }
+
+  function clearIslandNotice() {
+    clearTimeout(islandNoticeTimer)
+    el('island-notice').hidden = true
+    syncIslandSummary()
+  }
+
+  function showIslandNotice(message: string) {
+    if (view !== 'studio' || studioMode === 'replay') {
+      feedback(message)
+      return
+    }
+    const notice = el('island-notice')
+    notice.textContent = message
+    notice.hidden = false
+    syncIslandSummary()
+    clearTimeout(islandNoticeTimer)
+    islandNoticeTimer = window.setTimeout(clearIslandNotice, 3500)
+  }
+
+  function setChatOpen(open: boolean, opts: { focusInput?: boolean; restoreToggleFocus?: boolean; forPhase?: boolean } = {}) {
     const canOpen = open && view === 'studio' && studioMode !== 'replay' && !el('chat-island').hidden
     const panel = el('chat-panel')
     const island = el('chat-island')
     const toggle = button('chat-toggle')
     if (canOpen) {
       studioLayout.closeDrawer(false)
-      studioLayout.closeLayoutMenu()
+      studioShortcuts.close()
+      chatOpenedForPhase = opts.forPhase === true
       panel.hidden = false
       island.classList.add('is-open')
       toggle.setAttribute('aria-expanded', 'true')
       clearUnreadChat()
+      danmaku.clear()
       studioLayout.positionChatPanel()
+      renderMessages()
       const chatEl = el('messages')
       chatEl.scrollTop = chatEl.scrollHeight
       if (opts.focusInput) input('chat-input').focus({ preventScroll: true })
     } else {
+      chatOpenedForPhase = false
       panel.hidden = true
       island.classList.remove('is-open')
       toggle.setAttribute('aria-expanded', 'false')
@@ -859,32 +1031,9 @@ function initApp() {
     }
   }
 
-  function pushDanmaku(line: ChatLine) {
-    if (view !== 'studio' || studioMode === 'replay' || isChatFocused()) return
-    const container = el('island-danmaku')
-    const item = document.createElement('li')
-    if (line.from) {
-      const sender = document.createElement('strong')
-      sender.textContent = line.name
-      item.append(sender)
-    }
-    item.append(document.createTextNode(line.text))
-    container.prepend(item)
-    while (container.children.length > 3) container.lastElementChild?.remove()
-    studioLayout.positionChatPanel()
-    window.setTimeout(() => item.remove(), 4500)
-  }
-
-  function pushIslandNotice(name: string, text: string, from: string | null = null) {
+  function addLocalMessage(name: string, text: string, from: string) {
     const id = Date.now() + Math.random()
     const line: ChatLine = { id, from, name, text }
-    if (!isChatFocused()) {
-      if (from !== user?.id) unreadChat++
-      chatNotice = line
-      clearTimeout(chatNoticeTimer)
-      chatNoticeTimer = window.setTimeout(() => { chatNotice = undefined; renderMessages() }, 3500)
-      if (from !== null) pushDanmaku(line)
-    }
     lines.set(id, line)
     if (lines.size > 40) lines.delete(lines.keys().next().value!)
     renderMessages()
@@ -908,32 +1057,52 @@ function initApp() {
     items.push(me)
     if (studioMode === 'solo' && exercise) {
       el('scoreboard-title').textContent = '练习记分板'
-      exercise.words.forEach((_, idx) => {
+      for (let idx = 0; idx < exercise.rounds; idx++) {
         const row = document.createElement('li')
-        const status = idx < exercise!.index ? '已完成' : idx === exercise!.index ? '作画中' : '待开始'
+        const status = idx < exercise.index ? '已完成' : idx === exercise.index
+          ? { choosing: '选题中', drawing: '作画中', reveal: '已完成' }[exercise.phase] : '待开始'
         row.textContent = `第 ${idx + 1} 题 · ${status}`
         items.push(row)
-      })
+      }
     } else {
       el('scoreboard-title').textContent = '画室状态'
-      const countRow = document.createElement('li')
-      countRow.textContent = `当前画布笔画：${painter.snapshot().length} 笔`
-      items.push(countRow)
+      syncLocalStrokeCount()
+      items.push(localStrokeCount)
     }
     players.replaceChildren(...items)
   }
 
+  function playerScrollContainers(target: (typeof mainViews)[number]): HTMLElement[] {
+    if (target === 'gallery' || target === 'reviews' || target === 'profile') return [el(target)]
+    if (target === 'lobby') return [...el('lobby').querySelectorAll<HTMLElement>('.lobby-stage, .lobby-float-col')]
+    return []
+  }
+
   function show(next: (typeof mainViews)[number]) {
+    const changed = view !== next
+    if (changed) {
+      for (const area of playerScrollContainers(view)) playerScrollPositions.set(area, area.scrollTop)
+      unloadThumbnails(el(view))
+    }
+    if (view === 'admin' && next !== 'admin') admin?.leave()
+    if (next !== 'studio') studioShortcuts.close()
     const keepingStudioForSettings = (view === 'studio' && next === 'settings') || (view === 'settings' && next === 'studio')
     if (next !== 'studio' && !keepingStudioForSettings) {
+      const leave = dialog('leave-studio-dialog')
+      if (leave.open) leave.close('')
       if (exercise && studioMode === 'solo') {
         painter.finishActiveStroke()
         captureExercise()
+        exercise.choiceRequest?.abort()
         const nonEmpty = exercise.records.filter(record => record.marks.length > 0)
         if (nonEmpty.length) saveExercise(nonEmpty)
       }
       exercise = undefined
+      el('round-reveal').hidden = true
+      if (dialog('round-settings-dialog').open) dialog('round-settings-dialog').close()
       setChatOpen(false)
+      danmaku.clear()
+      clearIslandNotice()
       setHandTool(false)
       painter.setEnabled(false)
       closeConnection()
@@ -944,6 +1113,15 @@ function initApp() {
     document.body.classList.toggle('studio-open', next === 'studio')
     document.body.classList.toggle('studio-online', next === 'studio' && studioMode === 'online')
     for (const name of mainViews) el(name).hidden = name !== next
+    painter.setActive(next === 'studio')
+    if (!thumbnailObserver) {
+      for (const thumb of el(next).querySelectorAll<HTMLCanvasElement>('canvas.gallery-thumb')) thumbnailStates.get(thumb)?.load()
+    }
+    if (changed) {
+      for (const area of playerScrollContainers(next)) {
+        area.scrollTo({ top: playerScrollPositions.get(area) ?? 0, behavior: 'instant' })
+      }
+    }
     studioLayout.setStudioActive(next === 'studio', studioMode === 'replay')
     if (next !== 'studio') {
       const targetHash = serializeHashRoute(next as HashRoute)
@@ -963,7 +1141,15 @@ function initApp() {
     history.replaceState(null, '', address)
   }
 
-  function lobby() {
+  function isPracticeOpen() {
+    return studioMode === 'practice' && (view === 'studio' || (view === 'settings' && settingsReturn === 'studio'))
+  }
+
+  function lobby(confirmed = false) {
+    if (!confirmed && isPracticeOpen()) {
+      requestStudioLeave(() => lobby(true))
+      return
+    }
     replayingExercise = false
     show('lobby')
     setInvite()
@@ -1006,7 +1192,7 @@ function initApp() {
         art.append(image)
         requestAnimationFrame(() => requestAnimationFrame(() => image.classList.add('visible')))
         el('art-credit').textContent = credit
-        if (previous) window.setTimeout(() => previous.remove(), 700)
+        if (previous) window.setTimeout(() => previous.remove(), reducedMotion() ? 0 : 750 / appearance.animationSpeed())
       }).catch(() => undefined)
     }
     if (assets.length) {
@@ -1018,14 +1204,9 @@ function initApp() {
     }
   }
 
-  function renderRoomsPage() {
-    const filtered = filterPublicRooms(publicRooms, roomsSearchQuery)
-    const paged = paginateRooms(filtered, roomsPage, roomsPageSize)
-    roomsPage = paged.page
-
-    const list = el('rooms')
+  function renderRoomResults(list: HTMLElement, rooms: RoomSummary[]) {
     list.replaceChildren()
-    for (const room of paged.items) {
+    for (const room of rooms) {
       const row = document.createElement('li')
       const caption = document.createElement('div')
       const title = document.createElement('strong')
@@ -1035,52 +1216,171 @@ function initApp() {
       caption.append(title, detail)
       row.append(caption, makeButton('加入', () => {
         const join = form('join-form')
-        ;(join.elements.namedItem('room') as HTMLInputElement).value = room.id
+        const code = join.elements.namedItem('room') as HTMLInputElement
+        const password = join.elements.namedItem('password') as HTMLInputElement
+        code.value = room.id
+        password.value = ''
         if (room.locked) openJoin(room.id)
-        else requireUser(() => joinRoom(room.id, ''))
+        else if (dialog('join-dialog').open) join.requestSubmit()
+        else requireUser(() => { void verifyAndJoin(room.id, '') })
       }, `加入 ${room.title}`))
       list.append(row)
     }
-    if (!paged.items.length) {
-      const empty = document.createElement('li')
-      empty.textContent = roomsSearchQuery.trim() ? '没有匹配的在线画室' : '大厅暂无画室'
-      list.append(empty)
-    }
+  }
 
-    el('rooms-pagination').hidden = paged.totalPages <= 1
-    el('rooms-page-info').textContent = `${paged.page + 1} / ${paged.totalPages}`
-    button('rooms-prev').disabled = paged.page <= 0
-    button('rooms-next').disabled = paged.page + 1 >= paged.totalPages
+  function renderRoomsPage(direction = 0) {
+    const filtered = filterPublicRooms(publicRooms, roomsSearchQuery, roomsMode, roomsDirect)
+    const paged = paginateRooms(filtered, roomsPage, roomsPageSize)
+    roomsPage = paged.page
+    const hasFilter = Boolean(roomsSearchQuery.trim() || roomsMode || roomsDirect)
+    let status = hasFilter ? '没有匹配的在线画室' : '大厅暂无画室'
+    if (roomsError) status = '画室列表加载失败，请重试'
+    else if (roomsLoading || !roomsLoaded) status = '正在加载画室…'
+    else if (paged.total) status = `共 ${paged.total} 间画室`
+
+    for (const id of ['rooms', 'join-rooms']) {
+      const list = el(id)
+      const search = input(`${id}-search`)
+      if (search.value !== roomsSearchQuery && !roomSearchComposition.has(search)) search.value = roomsSearchQuery
+      select(`${id}-mode`).value = roomsMode
+      input(`${id}-direct`).checked = roomsDirect
+      button(`${id}-clear`).hidden = !hasFilter
+      el(`${id}-status`).textContent = status
+      el(`${id}-pagination`).hidden = paged.totalPages <= 1
+      el(`${id}-page-info`).textContent = `${paged.page + 1} / ${paged.totalPages}`
+      button(`${id}-prev`).disabled = paged.page <= 0
+      button(`${id}-next`).disabled = paged.page + 1 >= paged.totalPages
+      renderRoomResults(list, paged.items)
+      if (direction && !reducedMotion()) {
+        list.getAnimations().forEach(animation => animation.cancel())
+        list.animate([
+          { opacity: 0, transform: `translateX(${direction * 8}px)` },
+          { opacity: 1, transform: 'translateX(0)' },
+        ], { duration: 210 / appearance.animationSpeed(), easing: 'cubic-bezier(.22, .61, .36, 1)' })
+      }
+    }
+    button('refresh-rooms').disabled = roomsLoading
+    button('refresh-rooms').textContent = roomsError ? '重试' : '刷新'
+    button('join-rooms-retry').hidden = !roomsError
   }
 
   async function loadRooms() {
-    const result = await api<{ rooms: RoomSummary[] }>('rooms')
-    publicRooms = result.rooms
-    if (dialog('join-dialog').open) renderJoinRooms()
+    if (roomsLoading) return
+    roomsLoading = true
+    roomsError = false
     renderRoomsPage()
+    try {
+      const result = await api<{ rooms: RoomSummary[] }>('rooms')
+      publicRooms = result.rooms
+      roomsLoaded = true
+    } catch {
+      roomsError = true
+    } finally {
+      roomsLoading = false
+      renderRoomsPage()
+    }
+  }
+
+  function renderActivityShelf(activities: FeaturedActivity[]) {
+    el('activity-shelf').hidden = activities.length === 0
+    unloadThumbnails(el('activity-cards'), true)
+    el('activity-cards').replaceChildren(...activities.map(activity => {
+      const card = document.createElement('li')
+      card.className = 'activity-card'
+      const heading = document.createElement('h3')
+      heading.textContent = activity.title
+      const description = document.createElement('p')
+      description.className = 'muted activity-description'
+      description.textContent = activity.description
+      const actions = document.createElement('div')
+      actions.className = 'actions'
+      if (activity.active) {
+        actions.append(makeButton('按主题作画', () => {
+          setInvite()
+          setupStudio('practice', activity.title)
+          studioActivity = activity
+          el('room-mode').textContent = '主题活动'
+          setRoundStatus(`主题 · ${activity.title}`)
+        }, `为「${activity.title}」作画`))
+      }
+      actions.append(makeButton('查看活动作品', () => {
+        galleryActivityId = activity.id
+        galleryTag = '全部'
+        galleryPeriod = 'all'
+        input('gallery-search').value = ''
+        void showGallery(true).catch(showError)
+      }, `查看「${activity.title}」作品`))
+      card.append(heading)
+      if (activity.description) card.append(description)
+      card.append(actions)
+      if (activity.awards.length) {
+        const awardsHeading = document.createElement('h4')
+        awardsHeading.textContent = '获奖画作'
+        const awards = document.createElement('ul')
+        awards.className = 'activity-awards'
+        for (const work of activity.awards) {
+          const item = document.createElement('li')
+          const open = () => { void replay.openCloud(work.id, 'lobby').catch(showError) }
+          const thumb = cloudThumbnail(work.id, work.title, open, 240)
+          const name = document.createElement('strong')
+          name.textContent = work.award
+          item.append(thumb, name, makeButton(work.title, open, `回放「${work.title}」`), makeAuthorButton(work.authorId, work.author ?? '画师'))
+          awards.append(item)
+        }
+        card.append(awardsHeading, awards)
+      }
+      return card
+    }))
+  }
+
+  function cloudThumbnail(id: number, title: string, open: () => void, width = 320) {
+    const thumb = document.createElement('canvas')
+    thumb.className = 'gallery-thumb'
+    thumb.width = 0
+    thumb.height = 0
+    makeThumbAccessible(thumb, title, open)
+    let pending: AbortController | undefined
+    function load() {
+      if (pending || thumb.width) return
+      const request = new AbortController()
+      pending = request
+      void api<{ review: ReviewDetail }>('reviews/' + id, 'GET', undefined, request.signal).then(({ review }) => {
+        if (request.signal.aborted) return
+        thumb.width = width
+        thumb.height = width * 3 / 4
+        const ctx = thumb.getContext('2d', { willReadFrequently: true })
+        if (ctx) renderMarksToCanvas(ctx, review.marks)
+      }).catch(() => undefined).finally(() => {
+        if (pending === request) pending = undefined
+      })
+    }
+    thumbnailStates.set(thumb, {
+      load,
+      unload() {
+        pending?.abort()
+        pending = undefined
+        if (thumb.width) thumb.width = thumb.height = 0
+      },
+    })
+    if (thumbnailObserver) thumbnailObserver.observe(thumb)
+    else load()
+    return thumb
   }
 
   async function loadHome() {
-    const result = await api<{ announcement: string; categories: string[]; featured: Review[]; maxLocalReviews: number }>('home')
+    const result = await api<{ announcement: string; categories: string[]; featured: Review[]; activities: FeaturedActivity[]; maxLocalReviews: number }>('home')
     maxLocalReviews = result.maxLocalReviews
+    renderActivityShelf(result.activities)
     el('featured-shelf').hidden = !result.featured.length
+    unloadThumbnails(el('featured-cards'), true)
     el('featured-cards').replaceChildren(...result.featured.slice(0, 6).map(review => {
       const item = document.createElement('li')
       item.className = 'featured-mini-card'
-      const thumb = document.createElement('canvas')
-      thumb.className = 'gallery-thumb'
-      thumb.width = 320
-      thumb.height = 240
       const openFeatured = () => { void replay.openCloud(review.id, 'lobby').catch(showError) }
-      makeThumbAccessible(thumb, review.title, openFeatured)
+      const thumb = cloudThumbnail(review.id, review.title, openFeatured)
       const btn = makeButton(review.title, openFeatured, '回放 ' + review.title)
       btn.className = 'quiet compact-btn'
       item.append(thumb, btn)
-      void api<{ review: Review & { marks: Mark[] } }>('reviews/' + review.id).then(({ review: full }) => {
-        const tctx = thumb.getContext('2d', { willReadFrequently: true })
-        if (!tctx) return
-        renderMarksToCanvas(tctx, full.marks)
-      }).catch(() => undefined)
       return item
     }))
     renderAnnouncement(el('announcement'), result.announcement)
@@ -1097,6 +1397,9 @@ function initApp() {
     closeConnection()
     replay.stop()
     studioMode = mode
+    if (view !== 'studio') studioOriginHash = location.hash || '#lobby'
+    painter.setViewportFit(mode === 'replay' ? 'contain' : 'cover')
+    studioActivity = undefined
     setHandTool(false)
     finishedExercise = undefined
     activeMatchRecords = []
@@ -1104,35 +1407,34 @@ function initApp() {
     state = null
     lines = new Map()
     unreadChat = 0
-    chatNotice = undefined
-    clearTimeout(chatNoticeTimer)
-    el('chat-summary').textContent = mode === 'online' ? '等待房主开始游戏' : title
-    el('chat-unread').hidden = true
+    renderUnreadChat()
     el('chat-voice-pill').hidden = true
-    el('island-danmaku').replaceChildren()
-    el('chat-island').hidden = mode === 'replay'
+    danmaku.clear()
+    el('chat-island').hidden = false
+    button('chat-toggle').disabled = mode === 'replay'
     setChatOpen(false)
-    el('board-dock').hidden = mode === 'replay'
     el('replay-grid').hidden = true
     el('replay-grid').replaceChildren()
     el('messages').replaceChildren()
     el('players').replaceChildren()
-    el('clock').textContent = ''
+    renderClock(-1)
     el('round-overlay').hidden = true
-    el('round-progress').hidden = true
     el('round-choices').hidden = true
     button('suggest-link').hidden = true
     el('round-results').hidden = true
     el('connection').hidden = true
+    button('room-reconnect').hidden = true
+    clearIslandNotice()
     el('room-title').textContent = title
     el('room-mode').textContent = mode === 'solo' ? '单人练习' : mode === 'practice' ? '自由绘画' : mode === 'replay' ? '画室复盘' : '多人画室'
     el('room-sidebar').hidden = mode === 'replay'
     el('studio-grid').classList.toggle('solo', mode === 'replay')
     button('invite').hidden = mode !== 'online'
     button('copy-invite').hidden = mode !== 'online'
-    button('leave').textContent = mode === 'replay' ? '返回' : '回大厅'
-    button('room-settings').hidden = true
-    el('vote-banner').hidden = true
+    button('leave').setAttribute('aria-label', mode === 'replay' ? '返回' : '回大厅')
+    button('leave').title = button('leave').getAttribute('aria-label')!
+    button('room-settings').hidden = mode !== 'solo'
+    renderVoteBanner(null)
     button('vote-reroll').hidden = true
     button('vote-end').hidden = true
     button('save-review').hidden = mode !== 'practice'
@@ -1148,32 +1450,33 @@ function initApp() {
     }
     el('replay-controls').hidden = mode !== 'replay'
     const local = mode === 'practice' || mode === 'solo'
-    button('solo-next').hidden = mode !== 'solo'
-    button('mobile-solo-next').hidden = mode !== 'solo'
+    button('solo-next').hidden = true
+    button('mobile-solo-next').hidden = true
     button('submit-gallery').hidden = !local
     button('export').hidden = mode === 'online' || mode === 'replay'
     painter.setLocal(local)
+    select('export-background').value = 'paper'
     painter.resetView()
     painter.accept({ type: 'board', marks: [] })
-    painter.setEnabled(local)
+    painter.setEnabled(mode === 'practice')
     if (mode !== 'replay' && user?.favoriteBrush) {
       applyFavoriteBrush(user.favoriteBrush)
     }
-    updateTools(local, local)
+    updateTools(mode === 'practice', mode === 'practice')
     button('studio-layout-btn').hidden = mode === 'replay'
     studioLayout.updateDrawerBadge({ hasVote: false, penColor: input('pen-color').value })
     syncSelfMuteState()
     show('studio')
     renderLocalSidebar()
-    el('round-status').textContent = mode === 'practice' ? '在画布上开始作画' : mode === 'replay' ? '正在回放' : '正在加入画室'
-    if (mode === 'practice') pushIslandNotice('喵朵朵', '自由试画已就绪，可随时发送弹幕笔记')
-    else if (mode !== 'replay') renderMessages()
+    setRoundStatus(mode === 'practice' ? '在画布上开始作画'
+      : mode === 'replay' ? '正在回放' : mode === 'solo' ? '准备开始练习' : '正在加入画室')
   }
 
   function updateTools(canDraw: boolean, canClear: boolean) {
     studioCanDraw = canDraw
     drawingTools.setEnabled(canDraw)
-    for (const id of ['pen-color', 'pen-width', 'pick']) {
+    studioShortcuts.setEnabled(canDraw)
+    for (const id of ['pen-color', 'pick']) {
       el<HTMLButtonElement | HTMLInputElement>(id).disabled = !canDraw
     }
     syncUndoRedo(canDraw)
@@ -1188,13 +1491,18 @@ function initApp() {
     connect(connection)
   }
 
-  function connectionStatus(message: string) {
+  function connectionStatus(message: string, retryAvailable = false) {
     const online = !message
     for (const id of ['hint', 'flower', 'skip', 'restart', 'vote-reroll', 'vote-end', 'vote-follow', 'toggle-host-draw', 'room-settings', 'save-review', 'phase-start']) {
       button(id).disabled = !online
     }
-    el('connection').textContent = message
-    el('connection').hidden = !message
+    const connection = el('connection')
+    connection.textContent = message
+    connection.hidden = !message || studioMode === 'replay'
+    button('room-reconnect').hidden = !retryAvailable
+    syncIslandSummary()
+    if (message) danmaku.clear()
+    if (retryAvailable && !isChatOpen() && !studioLayout.isEditingLayout()) setChatOpen(true, { forPhase: true })
     syncSelfMuteState()
   }
 
@@ -1220,7 +1528,7 @@ function initApp() {
       if (!current()) return
       const event = JSON.parse(String(message.data)) as RoomEvent
       if (event.type === 'guess-feedback') {
-        feedback(event.feedback === 'close'
+        showIslandNotice(event.feedback === 'close'
           ? '很接近了！对了 ' + (event.matchedChars ?? 0) + ' 个字' + (event.sameLength ? '，字数一致' : '')
           : '还没猜中，再想想')
         return
@@ -1231,7 +1539,8 @@ function initApp() {
           lobby()
           openJoin(connection.room)
         }
-        feedback(event.message)
+        if (dialog('round-settings-dialog').open) el('round-settings-status').textContent = event.message
+        else showIslandNotice(event.message)
         return
       }
       if (event.type === 'closed') {
@@ -1266,22 +1575,18 @@ function initApp() {
         if (replay.isInMatchReplay()) replay.finishMatchReplay(false)
         updateState(event.state)
       } else if (event.type === 'message') {
-        if (connection.joined && !isChatFocused() && (!event.line.from || !blocked.has(event.line.from))) {
-          if (event.line.from !== user?.id) unreadChat++
-          chatNotice = event.line
-          clearTimeout(chatNoticeTimer)
-          chatNoticeTimer = window.setTimeout(() => { chatNotice = undefined; renderMessages() }, 3500)
-          pushDanmaku(event.line)
+        const { line } = event
+        if (connection.joined && view === 'studio' && studioMode === 'online' && !lines.has(line.id) && line.from && !blocked.has(line.from) && !isChatFocused()) {
+          if (line.from !== user?.id) unreadChat++
+          danmaku.push(line)
         }
-        if (connection.joined && event.line.from === null) {
-          const sysText = event.line.text
+        if (connection.joined && studioMode === 'online' && line.from === null) {
+          const sysText = line.text
           if (sysText.includes('猜中了')) [523, 659, 784].forEach((note, index) => tone(note, index * .085))
           else if (sysText.startsWith('线索')) [492, 586].forEach((note, index) => tone(note, index * .085))
-          if (/投票换题通过|投票通过，本局已提前结束|已被投票禁言|已被投票解除禁言|房主已禁言|房主已解除/.test(sysText)) {
-            if (!isSelfMuteSystemNotice(sysText, user?.name)) feedback(sysText)
-          }
+          if (!isSelfMuteSystemNotice(sysText, user?.name)) showIslandNotice(sysText)
         }
-        lines.set(event.line.id, event.line)
+        lines.set(line.id, line)
         if (lines.size > 40) lines.delete(lines.keys().next().value!)
         renderMessages()
       } else if (replay.isInMatchReplay() && event.type === 'board') {
@@ -1304,12 +1609,7 @@ function initApp() {
         return
       }
       if (connection.retries >= 7) {
-        connectionStatus('连接失败')
-        el('connection').append(' ', makeButton('重新连接', () => {
-          if (!current()) return
-          connection.retries = 0
-          connect(connection)
-        }))
+        connectionStatus('连接失败', true)
         return
       }
       connectionStatus('连接已中断，正在重连…')
@@ -1318,17 +1618,20 @@ function initApp() {
     })
   }
 
+  bind('room-reconnect', () => {
+    const connection = roomConnection
+    if (!connection || connection.joined) return
+    connection.retries = 0
+    connect(connection)
+  })
+
   function renderMessages() {
+    renderUnreadChat()
+    if (!isChatOpen()) return
     const chat = el('messages')
     const following = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 35
     const previousScroll = chat.scrollTop
     const visible = [...lines.values()].filter(line => !line.from || !blocked.has(line.from))
-    const notice = chatNotice && (!chatNotice.from || !blocked.has(chatNotice.from)) ? chatNotice : undefined
-    const subtitle = el('round-status').textContent || el('room-title').textContent || '画室已就绪'
-    el('chat-summary').textContent = subtitle
-    button('chat-toggle').classList.toggle('has-notice', Boolean(notice))
-    el('chat-unread').textContent = String(Math.min(99, unreadChat))
-    el('chat-unread').hidden = !unreadChat
     const rendered = visible.map(line => {
       const row = document.createElement('li')
       if (!line.from) row.className = 'system'
@@ -1348,7 +1651,9 @@ function initApp() {
 
   function updateState(next: RoomState) {
     const prevRoomId = state?.room.id
-    const prevVote = state?.vote ?? null
+    const phaseChanged = prevRoomId !== next.room.id || state?.phase !== next.phase ||
+      state?.round !== next.round || state?.host !== next.host
+    if (phaseChanged) clearIslandNotice()
     const prevSelfMuted = isPlayerMuted(getSelfPlayer(state, user?.id))
     if (state?.phase !== next.phase && next.phase === 'drawing') tone(430)
     if (next.round === 1 && (next.phase === 'choosing' || next.phase === 'drawing') &&
@@ -1365,7 +1670,9 @@ function initApp() {
     }
     if (next.room.mode === 'guess' && next.phase === 'finished' && state?.phase !== 'finished' && activeMatchRecords.length) {
       const records = activeMatchRecords.slice()
-      void import('./local-boards.js').then(module => module.saveLocalReviewSession(next.room.title, records, maxLocalReviews)).catch(showError)
+      void import('./local-boards.js').then(module => {
+        if (module.saveLocalReviewSession(next.room.title, records, maxLocalReviews)) reloadSavedReviews()
+      }).catch(showError)
     }
     if (state?.phase !== next.phase && next.phase === 'reveal') tone(660)
     state = next
@@ -1377,7 +1684,7 @@ function initApp() {
       next.room.visibility === 'invite' ? '仅邀请' : '',
       next.room.mode === 'guess' && next.artistOrder === 'host' ? '固定房主出画' : '',
     ].filter(Boolean).join(' · ')
-    button('room-settings').hidden = next.host !== user?.id || !['lobby', 'finished'].includes(next.phase)
+    button('room-settings').hidden = false
     button('copy-invite').hidden = false
     painter.setEnabled(next.canDraw)
     updateTools(next.canDraw, next.canDraw && (next.host === user?.id || next.artist === user?.id))
@@ -1389,35 +1696,32 @@ function initApp() {
     button('hint').hidden = next.room.mode !== 'guess' || next.hints === 'off' || next.phase !== 'drawing'
     button('flower').hidden = next.phase !== 'drawing' || !next.artist || next.artist === user?.id
 
-    const voteVis = getRoomVoteButtonVisibility(next, user?.id)
+    const voteVis = roomRoundActions(next)
     const skipBtn = button('skip')
+    skipBtn.textContent = roundActionLabel(next, 'skip')
     skipBtn.hidden = !voteVis.skip
     skipBtn.classList.toggle('is-voted', voteVis.skipVoted)
     skipBtn.setAttribute('aria-pressed', String(voteVis.skipVoted))
 
     const rerollBtn = button('vote-reroll')
+    rerollBtn.textContent = roundActionLabel(next, 'reroll')
     rerollBtn.hidden = !voteVis.reroll
     rerollBtn.classList.toggle('is-voted', voteVis.rerollVoted)
     rerollBtn.setAttribute('aria-pressed', String(voteVis.rerollVoted))
 
     const endBtn = button('vote-end')
+    endBtn.textContent = roundActionLabel(next, 'end')
     endBtn.hidden = !voteVis.end
     endBtn.classList.toggle('is-voted', voteVis.endVoted)
     endBtn.setAttribute('aria-pressed', String(voteVis.endVoted))
 
     const restartBtn = button('restart')
+    restartBtn.textContent = roundActionLabel(next, 'restart')
     restartBtn.hidden = !voteVis.restart
     restartBtn.classList.toggle('is-voted', voteVis.restartVoted)
     restartBtn.setAttribute('aria-pressed', String(voteVis.restartVoted))
 
     renderVoteBanner(next)
-    if (
-      next.vote &&
-      (!prevVote || prevVote.kind !== next.vote.kind || prevVote.targetId !== next.vote.targetId) &&
-      next.vote.initiatorId !== user?.id
-    ) {
-      feedback(`有人发起了${formatVoteSummary(next.vote)}（${next.vote.voters.length}/${next.vote.needed}）`)
-    }
 
     const nextSelfMuted = isPlayerMuted(getSelfPlayer(next, user?.id))
     if (nextSelfMuted && voiceClient.isJoined() && !voiceClient.isMuted()) {
@@ -1426,21 +1730,38 @@ function initApp() {
     syncSelfMuteState()
     if (prevRoomId === next.room.id) {
       if (!prevSelfMuted && nextSelfMuted) {
-        feedback('你已被禁言，暂时无法发言或开麦')
+        showIslandNotice('你已被禁言，暂时无法发言或开麦')
       } else if (prevSelfMuted && !nextSelfMuted) {
-        feedback('你的禁言已解除')
+        showIslandNotice('你的禁言已解除')
       }
     } else if (nextSelfMuted) {
-      feedback('你已被禁言，暂时无法发言或开麦')
+      showIslandNotice('你已被禁言，暂时无法发言或开麦')
     }
 
-    el('round-status').textContent = next.room.mode !== 'guess' ? (next.canDraw ? '用画笔开始创作' : '正在观看房主作画') :
+    setRoundStatus(next.room.mode !== 'guess' ? (next.canDraw ? '用画笔开始创作' : '正在观看房主作画') :
       next.phase === 'lobby' ? '等待房主开始游戏' :
         next.phase === 'choosing' ? (next.choices ? '从候选题中选一个' : '画师正在选题') :
         next.phase === 'drawing' ? `第 ${next.round}/${next.rounds} 轮 · ${next.prompt ? '题目：' + next.prompt : '从聊天框猜答案'}` :
-          next.phase === 'reveal' ? `答案：${next.prompt ?? ''}` : '对局结束'
+          next.phase === 'reveal' ? `答案：${next.prompt ?? ''}` : '对局结束')
     renderRoomPhase(next)
-    el('chat-summary').textContent = el('round-status').textContent || next.room.title
+    if (dialog('round-settings-dialog').open) renderRoundSettingsPlayers()
+    if (next.phase === 'reveal' && next.prompt && next.deadline && next.deadline > Date.now()) {
+      const correctPlayers = next.reveal?.correctPlayers ?? next.players.filter(player => player.guessed)
+      showRoundReveal('第 ' + next.round + '/' + next.rounds + ' 轮', next.reveal?.answer ?? next.prompt,
+        correctPlayers.length ? '答对玩家：' + correctPlayers.map(player => player.name).join('、') : '本轮无人答对')
+    } else {
+      el('round-reveal').hidden = true
+    }
+    if (phaseChanged) {
+      if (next.phase === 'drawing' && chatOpenedForPhase && !studioLayout.getChatPinned()) {
+        setChatOpen(false)
+      } else if (next.room.mode === 'guess' && !isChatOpen() && !studioLayout.isEditingLayout() &&
+        ((next.phase === 'lobby' && next.host === user?.id) ||
+          (next.phase === 'choosing' && next.choices?.length) ||
+          next.phase === 'reveal' || next.phase === 'finished')) {
+        setChatOpen(true, { forPhase: true })
+      }
+    }
 
     const players = el('players')
     players.replaceChildren()
@@ -1468,36 +1789,14 @@ function initApp() {
       if (suffix) description.append(document.createTextNode(suffix))
       row.append(description)
       if (user?.id !== player.id) {
-        const muteCtrl = getPlayerMuteControlState(player, user?.id, next.host, next.vote)
         const controls = document.createElement('span')
         controls.className = 'player-row-controls'
 
-        const voteMuteBtn = makeButton(muteCtrl.voteLabel, () => {
-          if (!send(player.muted
-            ? { type: 'vote', kind: 'unmute', target: player.id }
-            : { type: 'vote', kind: 'mute', target: player.id })) {
-            feedback('画室连接暂不可用')
-          }
-        }, `${muteCtrl.voteLabel} ${player.name}`)
-        voteMuteBtn.className = muteCtrl.isMuted
-          ? 'quiet compact-btn player-mute-vote-btn is-unmute'
-          : 'quiet compact-btn player-mute-vote-btn'
-        voteMuteBtn.disabled = !muteCtrl.canVoteMute || muteCtrl.voteAlreadyCast || !roomConnection?.joined
-        controls.append(voteMuteBtn)
-
-        if (muteCtrl.canHostMute) {
-          const hostMuteBtn = makeButton(muteCtrl.hostMuteLabel, () => {
-            if (!send({ type: 'host-mute', target: player.id, muted: muteCtrl.hostTargetMuted })) {
-              feedback('画室连接暂不可用')
-            }
-          }, `${muteCtrl.hostMuteLabel} ${player.name}`)
-          hostMuteBtn.className = 'quiet compact-btn player-host-mute-btn'
-          hostMuteBtn.disabled = !roomConnection?.joined
-          controls.append(hostMuteBtn)
-        }
-
         const block = makeButton(blocked.has(player.id) ? '取消屏蔽' : '屏蔽', () => {
-          if (!blocked.delete(player.id)) blocked.add(player.id)
+          if (!blocked.delete(player.id)) {
+            blocked.add(player.id)
+            danmaku.removeAuthor(player.id)
+          }
           renderMessages()
           updateState(next)
         }, `切换屏蔽 ${player.name}`)
@@ -1507,11 +1806,7 @@ function initApp() {
         summary.textContent = '⋯'
         summary.setAttribute('aria-label', player.name + '的操作')
         actions.append(summary, block)
-        if (player.id !== next.host && player.online) {
-          actions.append(makeButton('移出投票', () => {
-            if (!send({ type: 'vote', kind: 'kick', target: player.id })) feedback('画室连接暂不可用')
-          }, `投票移出 ${player.name}`))
-        }
+        actions.append(makeButton('对局设置', openRoundSettings, '对局设置'))
         controls.append(actions)
         row.append(controls)
       }
@@ -1531,10 +1826,7 @@ function initApp() {
     const results = phase === 'finished'
     const online = next.players.filter(player => player.online).length
     const isHost = user?.id === next.host
-    const answer = el('phase-answer')
-    answer.hidden = !reveal
-    answer.textContent = reveal ? next.prompt ?? '' : ''
-    el('phase-heading').textContent = lobbyPhase ? '联机等待大厅' : choosing ? '选词环节' : reveal ? '本轮答案揭晓' : '对局结算'
+    el('phase-heading').textContent = lobbyPhase ? '等待大厅' : choosing ? '选词' : reveal ? '本轮结束' : '最终排名'
     el('phase-description').textContent = lobbyPhase
       ? '房间编号 ' + next.room.id + ' · 在线 ' + online + '/' + next.room.capacity + ' 人 · ' +
         (online < 2 ? '至少需要 2 人开始对局' : isHost ? '可以开始对局' : '等待房主开始')
@@ -1557,7 +1849,7 @@ function initApp() {
     const choices = el('round-choices')
     choices.hidden = !choosing || !next.choices?.length
     choices.replaceChildren(...(next.choices ?? []).map((choice, index) => makeButton(choice, () => {
-      send({ type: 'choose', index })
+      send({ type: 'choose', index, choiceSetId: next.choiceSetId })
     })))
     const scores = el('round-results')
     scores.hidden = !results
@@ -1581,25 +1873,37 @@ function initApp() {
   }
 
   let lastClock = -1
+  let lastClockTotal = -1
+
+  function renderClock(seconds: number, total = 0) {
+    if (seconds === lastClock && total === lastClockTotal) return
+    lastClock = seconds
+    lastClockTotal = total
+    const clock = el('clock')
+    clock.textContent = seconds < 0 ? '' : seconds + ' 秒'
+    clock.classList.toggle('urgent', seconds >= 0 && seconds <= 10)
+    showProgress(Math.max(0, seconds), total)
+  }
+
   function updateClock() {
-    if (view === 'studio' && studioMode === 'solo' && exercise) {
-      if (!exercise.seconds) { el('clock').textContent = ''; showProgress(0); return }
+    if (view !== 'studio' || studioMode === 'replay') return
+    if (studioMode === 'solo' && exercise) {
+      if (!exercise.deadline) { renderClock(-1); return }
       const seconds = Math.max(0, Math.ceil((exercise.deadline - Date.now()) / 1000))
-      el('clock').textContent = seconds + ' 秒'
-      showProgress(seconds, exercise.seconds)
-      if (seconds !== lastClock && seconds > 0 && seconds <= 10) tone(260)
-      lastClock = seconds
-      if (seconds === 0) nextExercise()
+      if (exercise.phase === 'drawing' && seconds !== lastClock && seconds > 0 && seconds <= 10) tone(260)
+      renderClock(seconds, exercise.phase === 'drawing' ? exercise.roundSeconds : 5)
+      if (seconds === 0) {
+        if (exercise.phase === 'choosing') void loadExerciseChoices(exercise)
+        else if (exercise.phase === 'drawing') nextExercise()
+        else advanceExercise()
+      }
       return
     }
-    if (!state?.deadline) { el('clock').textContent = ''; lastClock = -1; showProgress(0); return }
+    if (!state?.deadline) { renderClock(-1); return }
     const seconds = Math.max(0, Math.ceil((state.deadline - Date.now()) / 1000))
-    showProgress(seconds, state.phase === 'drawing' ? state.drawSeconds ?? 75 : 0)
-    if (seconds !== lastClock) {
-      el('clock').textContent = seconds + ' 秒'
-      if (seconds <= 10 && seconds > 0 && state.phase === 'drawing') tone(260)
-      lastClock = seconds
-    }
+    if (state.phase === 'reveal' && seconds === 0) el('round-reveal').hidden = true
+    if (seconds !== lastClock && seconds <= 10 && seconds > 0 && state.phase === 'drawing') tone(260)
+    renderClock(seconds, state.phase === 'drawing' ? state.drawSeconds ?? 75 : 0)
   }
 
   async function openAuthorProfile(authorId: string, fallbackName = '画师') {
@@ -1749,7 +2053,16 @@ function initApp() {
       values.name = '游客' + Array.from(crypto.getRandomValues(new Uint8Array(3)), byte => byte.toString(16).padStart(2, '0')).join('')
     }
     if (kind !== 'login' && !String(values.name ?? '').trim()) throw new Error('请输入昵称')
-    const result = await api<{ user: User }>('auth/' + kind, 'POST', values)
+    let result: { user: User }
+    try {
+      result = await api<{ user: User }>('auth/' + kind, 'POST', values)
+    } catch (error) {
+      if (!(error instanceof AccountBannedLoginError)) throw error
+      const password = form('account-form').elements.namedItem('password') as HTMLInputElement
+      password.value = ''
+      showAccountBanDialog(error.ban)
+      return
+    }
     updateUser(result.user)
     applyFavoriteBrush(result.user.favoriteBrush)
     const next = pendingLogin
@@ -1771,19 +2084,33 @@ function initApp() {
   el('home-link').addEventListener('click', event => { event.preventDefault(); lobby() })
 
   function syncGalleryFilterButtons() {
-    const hasFilter = galleryTag !== '全部' || galleryQuery.trim().length > 0 || gallerySort !== 'latest'
+    const hasFilter = galleryTag !== '全部' || input('gallery-search').value.trim() || gallerySort !== 'latest' || galleryPeriod !== 'all' || galleryActivityId !== null
     button('gallery-clear-filters').hidden = !hasFilter
+  }
+
+  function galleryListQuery(offset = 0) {
+    return buildGalleryQuery({
+      sort: gallerySort,
+      tag: galleryTag,
+      q: input('gallery-search').value,
+      offset,
+      period: galleryPeriod,
+      activityId: galleryActivityId,
+      limit: 24,
+    })
+  }
+
+  async function openGallery(restore = false) {
+    if (view !== 'gallery') show('gallery')
+    setInvite()
+    if (!restore || gallerySnapshot !== galleryListQuery()) await showGallery()
   }
 
   function renderGalleryCard(item: Review): HTMLElement {
     const card = document.createElement('article')
     card.className = 'gallery-card'
-    const thumb = document.createElement('canvas')
-    thumb.className = 'gallery-thumb'
-    thumb.width = 480
-    thumb.height = 360
     const openWork = () => { void replay.openCloud(item.id, 'gallery').catch(showError) }
-    makeThumbAccessible(thumb, item.title, openWork)
+    const thumb = cloudThumbnail(item.id, item.title, openWork, 480)
 
     const title = document.createElement('h3')
     title.textContent = item.title
@@ -1792,8 +2119,18 @@ function initApp() {
     metaRow.className = 'gallery-meta-row'
     const authorBtn = makeAuthorButton(item.authorId, item.author ?? '画师')
     const metaRight = document.createElement('small')
-    metaRight.textContent = `${new Date(item.createdAt).toLocaleDateString('zh-CN')} · 👁 ${item.views ?? 0}`
-    metaRow.append(authorBtn, metaRight)
+    metaRight.textContent = `${new Date(item.createdAt).toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' })} · 👁 ${item.views ?? 0}`
+    const downloads = document.createElement('small')
+    let pngDownloads = item.pngDownloads ?? 0
+    let pdfDownloads = item.pdfDownloads ?? 0
+    const updateDownloads = (counts: ReviewDownloads) => {
+      pngDownloads = Math.max(pngDownloads, counts.pngDownloads)
+      pdfDownloads = Math.max(pdfDownloads, counts.pdfDownloads)
+      downloads.textContent = `下载 ${pngDownloads + pdfDownloads}`
+      downloads.title = `PNG ${pngDownloads} · PDF ${pdfDownloads}`
+    }
+    updateDownloads({ pngDownloads, pdfDownloads })
+    metaRow.append(authorBtn, metaRight, downloads)
 
     const tagRow = document.createElement('div')
     tagRow.className = 'gallery-card-tags'
@@ -1802,6 +2139,20 @@ function initApp() {
       chip.className = 'tag-chip'
       chip.textContent = t
       tagRow.append(chip)
+    }
+    if (item.activityId && item.activityTitle) {
+      const activity = makeButton(item.activityTitle, () => {
+        galleryActivityId = item.activityId ?? null
+        void showGallery(true).catch(showError)
+      }, `筛选「${item.activityTitle}」活动作品`)
+      activity.className = 'quiet compact-btn'
+      tagRow.append(activity)
+    }
+    if (item.activityAward) {
+      const award = document.createElement('span')
+      award.className = 'tag-chip activity-award'
+      award.textContent = item.activityAward
+      tagRow.append(award)
     }
 
     const likeBtn = makeButton(`${item.liked ? '♥' : '♡'} ${item.likes ?? 0}`, () => {
@@ -1826,208 +2177,278 @@ function initApp() {
         }).catch(showError)
       }, '继续创作 ' + item.title),
       makeButton('下载 PNG', () => {
-        void api<{ review: ReviewDetail }>('reviews/' + item.id).then(({ review }) => {
-          downloadMarksPng(review.marks, review.title || 'moewdoodle', '#ffffff')
-        }).catch(showError)
+        void downloadCloudReview(item.id, 'png', updateDownloads).catch(showError)
       }),
       makeButton('PDF', () => {
-        void api<{ review: ReviewDetail }>('reviews/' + item.id).then(({ review }) => {
-          exportReviewPdf({ title: review.title, answer: review.answer, marks: review.marks, createdAt: review.createdAt })
-        }).catch(showError)
+        void downloadCloudReview(item.id, 'pdf', updateDownloads).catch(showError)
       }),
     )
 
-    card.append(thumb, title, metaRow, ...(item.tags?.length ? [tagRow] : []), actions)
-    void api<{ review: ReviewDetail }>('reviews/' + item.id).then(({ review }) => {
-      const tctx = thumb.getContext('2d', { willReadFrequently: true })
-      if (!tctx) return
-      renderMarksToCanvas(tctx, review.marks)
-    }).catch(() => undefined)
+    card.append(thumb, title, metaRow, ...(tagRow.childElementCount ? [tagRow] : []), actions)
     return card
   }
 
   async function showGallery(reset = true) {
+    const snapshot = galleryListQuery()
+    if (!reset && gallerySnapshot !== snapshot) reset = true
     if (!reset && galleryLoading) return
     if (view !== 'gallery') show('gallery')
     setInvite()
     syncGalleryFilterButtons()
 
-    const tagsEl = el('gallery-tags')
-    tagsEl.replaceChildren(...['全部', ...galleryTags].map(tag => {
-      const btn = makeButton(tag, () => {
-        galleryTag = tag
-        void showGallery(true).catch(showError)
-      })
-      btn.className = tag === galleryTag ? 'primary compact-btn' : 'quiet compact-btn'
-      btn.setAttribute('aria-pressed', String(tag === galleryTag))
-      return btn
-    }))
+    for (const tag of el('gallery-tags').querySelectorAll('button')) {
+      const selected = tag.textContent === galleryTag
+      tag.className = selected ? 'primary compact-btn' : 'quiet compact-btn'
+      tag.setAttribute('aria-pressed', String(selected))
+    }
 
     const sortEl = select('gallery-sort')
     sortEl.value = gallerySort
+    select('gallery-period').value = galleryPeriod
+    const activityEl = select('gallery-activity')
+    activityEl.value = String(galleryActivityId ?? '')
 
+    const list = el('gallery-list')
+    const count = el('gallery-count')
+    const more = button('gallery-load-more')
+    const retry = button('gallery-retry')
     if (reset) {
+      gallerySnapshot = undefined
       galleryOffset = 0
       galleryLikeButtons.clear()
-      el('gallery-list').textContent = '正在加载精选画作…'
-      el('gallery-count').textContent = ''
-      button('gallery-load-more').hidden = true
+      unloadThumbnails(list, true)
+      list.replaceChildren()
+      more.hidden = true
     }
-
+    list.setAttribute('aria-busy', 'true')
+    count.textContent = reset ? '正在加载精选画作…' : '正在加载更多画作…'
+    retry.hidden = true
+    more.disabled = true
     galleryLoading = true
     const generation = ++galleryRequest
-    const query = buildGalleryQuery({
-      sort: gallerySort,
-      tag: galleryTag,
-      q: galleryQuery,
-      offset: galleryOffset,
-      limit: 24,
-    })
 
     try {
-      const { reviews, total, hasMore } = await api<{ reviews: Review[]; total: number; hasMore: boolean }>(query)
-      if (generation !== galleryRequest || view !== 'gallery') return
-
-      const list = el('gallery-list')
-      if (reset) list.replaceChildren()
-
-      if (reset && !reviews.length) {
-        const empty = document.createElement('p')
-        empty.className = 'muted'
-        empty.textContent = galleryQuery.trim()
-          ? `未找到包含「${galleryQuery.trim()}」的精选画作`
-          : galleryTag === '全部'
-            ? '暂无精选画作'
-            : `「${galleryTag}」标签下暂无精选画作`
-        list.replaceChildren(empty)
-        el('gallery-count').textContent = '共 0 幅精选画作'
-        button('gallery-load-more').hidden = true
-        return
+      const [{ reviews, total, hasMore }, catalog] = await Promise.all([
+        api<{ reviews: Review[]; total: number; hasMore: boolean }>(galleryListQuery(galleryOffset)),
+        reset ? api<{ activities: DrawingActivity[] }>('activities') : Promise.resolve(undefined),
+      ])
+      if (generation !== galleryRequest) return
+      if (catalog) {
+        activityEl.replaceChildren(
+          new Option('全部活动', ''),
+          ...catalog.activities.map(activity => new Option(activity.title, String(activity.id))),
+        )
+        if (galleryActivityId !== null && !catalog.activities.some(activity => activity.id === galleryActivityId)) {
+          galleryActivityId = null
+          activityEl.value = ''
+          if (view === 'gallery') return await showGallery()
+          return
+        }
+        activityEl.value = String(galleryActivityId ?? '')
       }
 
       list.append(...reviews.map(renderGalleryCard))
       galleryOffset += reviews.length
-      el('gallery-count').textContent = `已加载 ${galleryOffset} / ${total} 幅精选画作`
-      button('gallery-load-more').hidden = !hasMore
+      gallerySnapshot = snapshot
+      count.textContent = galleryOffset
+        ? `已加载 ${galleryOffset} / ${total} 幅精选画作`
+        : button('gallery-clear-filters').hidden ? '暂无精选画作' : '暂无符合当前筛选条件的画作'
+      more.hidden = !hasMore
+    } catch {
+      if (generation !== galleryRequest) return
+      galleryRetryReset = reset
+      count.textContent = reset ? '精选画作加载失败，请重试' : '更多画作加载失败，请重试'
+      more.hidden = true
+      retry.hidden = false
     } finally {
-      if (generation === galleryRequest) galleryLoading = false
+      if (generation === galleryRequest) {
+        galleryLoading = false
+        more.disabled = false
+        list.setAttribute('aria-busy', 'false')
+      }
     }
   }
 
+  el('gallery-tags').append(...['全部', ...galleryTags].map(tag => makeButton(tag, () => {
+    cancelGallerySearch()
+    galleryTag = tag
+    void showGallery()
+  })))
   select('gallery-sort').addEventListener('change', () => {
+    cancelGallerySearch()
     gallerySort = select('gallery-sort').value as 'latest' | 'likes' | 'views'
     void showGallery(true).catch(showError)
   })
-  {
-    let gallerySearchTimer = 0
-    let galleryComposing = false
-    const searchInput = input('gallery-search')
-    const triggerSearch = () => {
-      clearTimeout(gallerySearchTimer)
-      gallerySearchTimer = window.setTimeout(() => {
-        galleryQuery = searchInput.value
-        void showGallery(true).catch(showError)
-      }, 250)
-    }
-    searchInput.addEventListener('compositionstart', () => { galleryComposing = true })
-    searchInput.addEventListener('compositionend', () => {
-      galleryComposing = false
-      triggerSearch()
-    })
-    searchInput.addEventListener('input', event => {
-      if ((event as InputEvent).isComposing || galleryComposing) return
-      triggerSearch()
-    })
-    searchInput.addEventListener('search', () => {
-      clearTimeout(gallerySearchTimer)
-      gallerySearchTimer = 0
-      galleryQuery = searchInput.value
-      void showGallery(true).catch(showError)
-    })
-    bind('gallery-clear-filters', () => {
-      clearTimeout(gallerySearchTimer)
-      gallerySearchTimer = 0
-      galleryTag = '全部'
-      galleryQuery = ''
-      gallerySort = 'latest'
-      input('gallery-search').value = ''
-      select('gallery-sort').value = 'latest'
-      return showGallery(true)
-    })
-  }
+  select('gallery-period').addEventListener('change', () => {
+    cancelGallerySearch()
+    galleryPeriod = select('gallery-period').value as GalleryPeriod
+    void showGallery(true).catch(showError)
+  })
+  select('gallery-activity').addEventListener('change', () => {
+    cancelGallerySearch()
+    galleryActivityId = Number(select('gallery-activity').value) || null
+    void showGallery(true).catch(showError)
+  })
+  const cancelGallerySearch = watchListSearch(input('gallery-search'), () => {
+    if (view === 'gallery') void showGallery()
+  })
+  bind('gallery-clear-filters', () => {
+    cancelGallerySearch()
+    galleryTag = '全部'
+    gallerySort = 'latest'
+    galleryPeriod = 'all'
+    galleryActivityId = null
+    input('gallery-search').value = ''
+    input('gallery-search').focus({ preventScroll: true })
+    return showGallery()
+  })
   bind('gallery-load-more', () => showGallery(false))
+  bind('gallery-retry', () => showGallery(galleryRetryReset))
 
-  async function loadProfileWorks() {
-    const req = ++profileWorksRequest
-    const list = el('profile-works')
-    const countEl = el('profile-works-count')
-    list.textContent = '正在加载作品…'
-    const { reviews, total } = await api<{ reviews: Review[]; total: number }>('reviews?mine=1&limit=60')
-    if (req !== profileWorksRequest || view !== 'profile') return
+  function renderProfileWork(item: Review) {
+    const row = document.createElement('li')
+    const info = document.createElement('div')
+    const titleRow = document.createElement('div')
+    titleRow.className = 'player-row-main'
+    const title = document.createElement('strong')
+    title.textContent = item.title
+    const badge = document.createElement('span')
+    const label = getWorkStatusLabel(item)
+    badge.className = `status-badge ${item.featured ? 'is-featured' : Number(item.submitted) === 1 ? 'is-pending' : 'is-saved'}`
+    badge.textContent = label
+    titleRow.append(title, badge)
 
-    countEl.textContent = `共 ${total} 件`
-    if (!reviews.length) {
-      const empty = document.createElement('li')
-      empty.textContent = '还没有保存或投稿的作品'
-      list.replaceChildren(empty)
-      return
+    const sub = document.createElement('small')
+    sub.textContent = [
+      new Date(item.createdAt).toLocaleDateString('zh-CN'),
+      item.answer ? `题目：${item.answer}` : '自由绘画',
+      `♥ ${item.likes ?? 0} · 👁 ${item.views ?? 0}`,
+    ].join(' · ')
+    info.append(titleRow, sub)
+
+    const acts = document.createElement('div')
+    acts.className = 'actions'
+    acts.append(
+      makeButton('回放', () => { void replay.openCloud(item.id, 'profile').catch(showError) }),
+      makeButton('PNG', () => {
+        void downloadCloudReview(item.id, 'png').catch(showError)
+      }),
+      makeButton('继续创作', () => {
+        void api<{ review: ReviewDetail }>('reviews/' + item.id).then(({ review }) => {
+          startRemix(review.title, review.marks)
+        }).catch(showError)
+      }),
+    )
+    if (!item.featured) {
+      acts.append(makeButton('撤回', () => {
+        if (!window.confirm(`确认删除作品「${item.title}」？删除后不可恢复。`)) return
+        void api('reviews/' + item.id, 'DELETE').then(() => {
+          feedback('作品已删除')
+          replay.invalidateReviews()
+          return loadProfileWorks()
+        }).catch(showError)
+      }))
     }
-
-    list.replaceChildren(...reviews.map(item => {
-      const row = document.createElement('li')
-      const info = document.createElement('div')
-      const titleRow = document.createElement('div')
-      titleRow.className = 'player-row-main'
-      const title = document.createElement('strong')
-      title.textContent = item.title
-      const badge = document.createElement('span')
-      const label = getWorkStatusLabel(item)
-      badge.className = `status-badge ${item.featured ? 'is-featured' : Number(item.submitted) === 1 ? 'is-pending' : 'is-saved'}`
-      badge.textContent = label
-      titleRow.append(title, badge)
-
-      const sub = document.createElement('small')
-      sub.textContent = [
-        new Date(item.createdAt).toLocaleDateString('zh-CN'),
-        item.answer ? `题目：${item.answer}` : '自由绘画',
-        `♥ ${item.likes ?? 0} · 👁 ${item.views ?? 0}`,
-      ].join(' · ')
-      info.append(titleRow, sub)
-
-      const acts = document.createElement('div')
-      acts.className = 'actions'
-      acts.append(
-        makeButton('回放', () => { void replay.openCloud(item.id, 'profile').catch(showError) }),
-        makeButton('PNG', () => {
-          void api<{ review: ReviewDetail }>('reviews/' + item.id).then(({ review }) => {
-            downloadMarksPng(review.marks, review.title || 'moewdoodle', '#ffffff')
-          }).catch(showError)
-        }),
-        makeButton('继续创作', () => {
-          void api<{ review: ReviewDetail }>('reviews/' + item.id).then(({ review }) => {
-            startRemix(review.title, review.marks)
-          }).catch(showError)
-        }),
-      )
-      if (!item.featured) {
-        acts.append(makeButton('撤回', () => {
-          if (!window.confirm(`确认删除作品「${item.title}」？删除后不可恢复。`)) return
-          void api('reviews/' + item.id, 'DELETE').then(() => {
-            feedback('作品已删除')
-            return loadProfileWorks()
-          }).catch(showError)
-        }))
-      }
-      row.append(info, acts)
-      return row
-    }))
+    row.append(info, acts)
+    return row
   }
 
-  async function showProfile() {
+  function profileWorksQuery(offset = 0) {
+    const query = new URLSearchParams('mine=1')
+    const status = select('profile-works-status').value
+    const q = input('profile-works-search').value.trim()
+    query.set('status', status)
+    query.set('limit', '24')
+    query.set('offset', String(offset))
+    if (q) {
+      query.set('q', q)
+      query.set('searchFields', 'title-answer')
+    }
+    return 'reviews?' + query
+  }
+
+  async function loadProfileWorks(reset = true) {
+    if (!user) return
+    const snapshot = profileWorksQuery()
+    if (!reset && profileWorksSnapshot !== snapshot) reset = true
+    if (!reset && profileWorksLoading) return
+    const list = el('profile-works')
+    const count = el('profile-works-count')
+    const more = button('profile-works-more')
+    const retry = button('profile-works-retry')
+    const hasFilter = Boolean(input('profile-works-search').value.trim() || select('profile-works-status').value !== 'all')
+    button('profile-works-clear').hidden = !hasFilter
+    if (reset) {
+      profileWorksSnapshot = undefined
+      profileWorksOffset = 0
+      list.replaceChildren()
+      more.hidden = true
+    }
+    list.setAttribute('aria-busy', 'true')
+    count.textContent = reset ? '正在加载作品…' : '正在加载更多作品…'
+    retry.hidden = true
+    more.disabled = true
+    profileWorksLoading = true
+    const generation = ++profileWorksRequest
+    try {
+      const { reviews, total, hasMore } = await api<{ reviews: Review[]; total: number; hasMore: boolean }>(profileWorksQuery(profileWorksOffset))
+      if (generation !== profileWorksRequest) return
+      list.append(...reviews.map(renderProfileWork))
+      profileWorksOffset += reviews.length
+      profileWorksSnapshot = snapshot
+      count.textContent = profileWorksOffset
+        ? `已加载 ${profileWorksOffset} / ${total} 件作品`
+        : hasFilter ? '暂无符合当前筛选条件的作品' : '还没有保存或投稿的作品'
+      more.hidden = !hasMore
+    } catch {
+      if (generation !== profileWorksRequest) return
+      profileWorksRetryReset = reset
+      count.textContent = reset ? '作品加载失败，请重试' : '更多作品加载失败，请重试'
+      more.hidden = true
+      retry.hidden = false
+    } finally {
+      if (generation === profileWorksRequest) {
+        profileWorksLoading = false
+        more.disabled = false
+        list.setAttribute('aria-busy', 'false')
+      }
+    }
+  }
+
+  function ensureProfileWorks() {
+    if (profileWorksSnapshot !== profileWorksQuery()) return loadProfileWorks()
+  }
+
+  const cancelProfileSearch = watchListSearch(input('profile-works-search'), () => {
+    if (view === 'profile') void loadProfileWorks()
+  })
+  select('profile-works-status').addEventListener('change', () => {
+    cancelProfileSearch()
+    void loadProfileWorks()
+  })
+  bind('profile-works-clear', () => {
+    cancelProfileSearch()
+    input('profile-works-search').value = ''
+    select('profile-works-status').value = 'all'
+    input('profile-works-search').focus({ preventScroll: true })
+    return loadProfileWorks()
+  })
+  bind('profile-works-more', () => loadProfileWorks(false))
+  bind('profile-works-retry', () => loadProfileWorks(profileWorksRetryReset))
+
+  function reloadSavedReviews() {
+    replay.invalidateReviews()
+    profileWorksSnapshot = undefined
+    if (view === 'profile') void loadProfileWorks()
+    if (view === 'reviews') void replay.ensureReviews()
+  }
+
+  async function showProfile(restore = false) {
     if (!user) {
       requireUser(() => { void showProfile().catch(showError) })
       return
     }
+    const accountId = user.id
     show('profile')
     setInvite()
     const brushSelect = select('profile-brush')
@@ -2041,9 +2462,9 @@ function initApp() {
     }
     const [{ profile }] = await Promise.all([
       api<{ profile: UserProfile }>('profile'),
-      loadProfileWorks(),
+      restore ? ensureProfileWorks() : loadProfileWorks(),
     ])
-    if (view !== 'profile') return
+    if (view !== 'profile' || user?.id !== accountId) return
     el('profile-avatar').textContent = profile.avatarEmoji
     el('profile-avatar').style.background = safeHexColor(profile.avatarColor)
     el('profile-display-name').textContent = profile.name
@@ -2061,8 +2482,7 @@ function initApp() {
     input('profile-online').checked = profile.showOnline
   }
 
-  bind('gallery-link', () => showGallery(true))
-  bind('home-gallery', () => showGallery(true))
+  bind('home-gallery', openGallery)
   bind('profile-link', showProfile)
   bind('profile-back', () => { show('lobby'); void loadHome().catch(() => undefined) })
   el('profile-form').addEventListener('submit', event => {
@@ -2100,55 +2520,91 @@ function initApp() {
   async function showHistory() {
     show('reviews')
     setInvite()
-    await replay.loadReviews(true)
+    await replay.loadReviews()
   }
-  bind('review-link', showHistory)
   bind('home-history', showHistory)
 
   async function showAdmin() {
     if (user?.role !== 'admin') { feedback('此账号没有管理员权限'); return }
     show('admin')
     setInvite()
-    await admin.renderAdmin()
+    await renderAdmin()
   }
 
-  bind('admin-link', async () => {
-    if (user?.role === 'admin') { await showAdmin(); return }
-    const setup = await api<{ available: boolean; initialized: boolean }>('auth/setup-status')
-    setNavigation(false)
-    if (setup.available) { dialog('setup-dialog').showModal(); return }
-    if (!setup.initialized) { feedback('尚未初始化管理员，请使用部署初始化配置'); return }
+  async function refreshAdminSetup() {
+    const status = await api<AdminSetupStatus>('auth/setup-status')
+    adminSetup = status
+    updateAdminVisibility()
+    return status
+  }
+
+  function openAdminSetup(status: AdminSetupStatus) {
+    const token = form('setup-form').elements.namedItem('token') as HTMLInputElement
+    const requiresToken = status.requiresToken !== false
+    token.disabled = !requiresToken
+    token.required = requiresToken
+    el('setup-token-field').hidden = !requiresToken
+    el('setup-error').hidden = true
+    const setup = dialog('setup-dialog')
+    if (!setup.open) setup.showModal()
+  }
+
+  function openAdminLogin() {
     pendingLogin = () => { void showAdmin().catch(showError) }
     openAccount('login')
     el('account-title').textContent = '管理员登录'
-  })
+  }
+
+  async function openAdminEntry() {
+    if (user?.role === 'admin') { await showAdmin(); return }
+    const startView = view
+    const setup = await refreshAdminSetup()
+    if (view !== startView || document.querySelector('dialog[open]')) return
+    setNavigation(false)
+    if (setup.available) { openAdminSetup(setup); return }
+    if (setup.initialized) { openAdminLogin(); return }
+    feedback('此访问地址的管理员设置需要部署配置')
+  }
+
+  bind('admin-link', openAdminEntry)
+  bind('first-run-admin', openAdminEntry)
 
   bind('refresh-rooms', loadRooms)
-  {
-    let roomsComposing = false
-    const roomsSearch = input('rooms-search')
-    roomsSearch.addEventListener('compositionstart', () => { roomsComposing = true })
-    roomsSearch.addEventListener('compositionend', () => {
-      roomsComposing = false
-      roomsSearchQuery = roomsSearch.value
+  bind('join-rooms-retry', loadRooms)
+  for (const id of ['rooms', 'join-rooms']) {
+    const search = input(`${id}-search`)
+    const mode = select(`${id}-mode`)
+    const direct = input(`${id}-direct`)
+    mode.append(...Object.entries(modeLabels).map(([value, label]) => new Option(label, value)))
+    search.addEventListener('compositionstart', () => { roomSearchComposition.add(search) })
+    search.addEventListener('compositionend', () => { roomSearchComposition.delete(search) })
+
+    function changeFilters() {
+      roomsSearchQuery = search.value
+      roomsMode = mode.value as typeof roomsMode
+      roomsDirect = direct.checked
       roomsPage = 0
       renderRoomsPage()
+    }
+    watchListSearch(search, changeFilters, 0)
+    mode.addEventListener('change', changeFilters)
+    direct.addEventListener('change', changeFilters)
+    bind(`${id}-clear`, () => {
+      search.value = ''
+      mode.value = ''
+      direct.checked = false
+      search.focus({ preventScroll: true })
+      changeFilters()
     })
-    roomsSearch.addEventListener('input', event => {
-      if ((event as InputEvent).isComposing || roomsComposing) return
-      roomsSearchQuery = roomsSearch.value
-      roomsPage = 0
-      renderRoomsPage()
+    bind(`${id}-prev`, () => {
+      roomsPage -= 1
+      renderRoomsPage(-1)
+    })
+    bind(`${id}-next`, () => {
+      roomsPage += 1
+      renderRoomsPage(1)
     })
   }
-  bind('rooms-prev', () => {
-    roomsPage = Math.max(0, roomsPage - 1)
-    renderRoomsPage()
-  })
-  bind('rooms-next', () => {
-    roomsPage += 1
-    renderRoomsPage()
-  })
 
   let editingRoom: string | undefined
   let roomPresets: RoomPreset[] = []
@@ -2166,12 +2622,16 @@ function initApp() {
     roomField('privateWords').disabled = source === 'default'
   }
 
-  function readRoomConfig(fields: FormData): RoomConfig & { password?: string } {
-    const values = Object.fromEntries(fields)
-    const privateWords = String(values.privateWords ?? '').split(/\r?\n/).map(line => {
+  function parsePrivateWords(text: string) {
+    return text.split(/\r?\n/).map(line => {
       const [word, ...aliases] = line.split('|').map(text => text.trim())
       return { word, aliases: aliases.filter(Boolean) }
     }).filter(entry => entry.word)
+  }
+
+  function readRoomConfig(fields: FormData): RoomConfig & { password?: string } {
+    const values = Object.fromEntries(fields)
+    const privateWords = parsePrivateWords(String(values.privateWords ?? ''))
     const password = String(values.password ?? '')
     return {
       title: String(values.title),
@@ -2181,7 +2641,7 @@ function initApp() {
       rounds: Number(values.rounds),
       seconds: Number(values.seconds),
       category: String(values.category ?? '全部'),
-      chooseWord: Boolean(values.chooseWord),
+      chooseWord: true,
       artistOrder: values.artistOrder as RoomConfig['artistOrder'],
       hints: values.hints as RoomConfig['hints'],
       wordSource: values.wordSource as RoomConfig['wordSource'],
@@ -2199,7 +2659,6 @@ function initApp() {
       }
       field.value = value
     }
-    ;(roomField('chooseWord') as HTMLInputElement).checked = config.chooseWord ?? false
     roomField('privateWords').value = config.privateWords.map(entry => [entry.word, ...entry.aliases].join(' | ')).join('\n')
     roomField('password').value = ''
     ;(roomField('clearPassword') as HTMLInputElement).checked = false
@@ -2244,7 +2703,171 @@ function initApp() {
   }
 
   bind('create-link', () => requireUser(() => { void openRoomForm().catch(showError) }))
-  bind('room-settings', async () => { if (state) await openRoomForm(state.room.id) })
+  function sendRoomSetting(payload: Command) {
+    el('round-settings-status').textContent = send(payload) ? '' : '画室连接暂不可用'
+  }
+
+  function canModerateRoom(room: RoomState) {
+    return room.canModerate ?? Boolean(user && (room.host === user.id || user.role === 'admin'))
+  }
+
+  function roomRoundActions(room: RoomState): RoomVoteVisibility {
+    const existing = getRoomVoteButtonVisibility(room, user?.id)
+    if (!canModerateRoom(room) || room.room.mode !== 'guess') return existing
+    const { phase } = room
+    return {
+      skip: phase === 'drawing', reroll: phase === 'choosing' || phase === 'drawing',
+      end: phase === 'choosing' || phase === 'drawing' || phase === 'reveal',
+      restart: phase !== 'lobby', skipVoted: false, rerollVoted: false, endVoted: false, restartVoted: false,
+    }
+  }
+
+  function roundActionLabel(room: RoomState, action: RoundAction) {
+    const label = voteKindLabels[action]
+    return canModerateRoom(room) ? label.slice('投票'.length) : label
+  }
+
+  function sendRoundAction(action: RoundAction, inSettings = false) {
+    if (!state) return
+    const payload: Command = canModerateRoom(state) ? { type: 'host-round-action', action } : { type: 'vote', kind: action }
+    if (inSettings) sendRoomSetting(payload)
+    else if (!send(payload)) showIslandNotice('画室连接暂不可用')
+  }
+
+  function renderRoundSettingsPlayers() {
+    const area = el('round-settings-players')
+    if (!state || !user) { area.replaceChildren(); return }
+    const next = state
+    const canModerate = canModerateRoom(next)
+    const shownPlayers = next.players.filter(player => player.id !== user?.id && !player.moderationProtected)
+    const list = document.createElement('ul')
+    list.className = 'room-list'
+    const vote = next.vote
+    for (const player of shownPlayers) {
+      const row = document.createElement('li')
+      const name = document.createElement('strong')
+      name.textContent = player.name
+      const actions = document.createElement('div')
+      actions.className = 'actions'
+      const muteKind = player.muted ? 'unmute' : 'mute'
+      const muteLabel = player.muted ? '解除禁言' : '禁言'
+      const mute = makeButton(canModerate ? muteLabel : '投票' + muteLabel, () => sendRoomSetting(canModerate
+        ? { type: 'host-mute', target: player.id, muted: !player.muted }
+        : { type: 'vote', kind: muteKind, target: player.id }), muteLabel + ' ' + player.name)
+      mute.className = canModerate ? 'quiet compact-btn player-host-mute-btn' : 'quiet compact-btn player-mute-vote-btn'
+      mute.disabled = !roomConnection?.joined || (!canModerate && (!player.online ||
+        (vote?.kind === muteKind && vote.targetId === player.id && vote.voters.includes(user.id))))
+      const kick = makeButton(canModerate ? '移出画室' : '投票移出', () => {
+        if (canModerate && !window.confirm(`将「${player.name}」移出画室？`)) return
+        sendRoomSetting(canModerate ? { type: 'host-kick', target: player.id }
+          : { type: 'vote', kind: 'kick', target: player.id })
+      }, '移出 ' + player.name)
+      kick.className = 'quiet compact-btn'
+      kick.hidden = !canModerate && player.id === next.host
+      kick.disabled = !roomConnection?.joined || (!canModerate && (!player.online ||
+        (vote?.kind === 'kick' && vote.targetId === player.id && vote.voters.includes(user.id))))
+      actions.append(mute, kick)
+      row.append(name, actions)
+      list.append(row)
+    }
+    area.replaceChildren(list)
+    form('round-wordbank-form').hidden = !next.wordbank
+    button('round-wordbank-submit').disabled = !roomConnection?.joined
+  }
+
+  function syncRoundWordSource() {
+    const source = select('round-word-source').value
+    el('round-private-words-label').hidden = el('round-word-source-label').hidden || source === 'default'
+    select('round-category').disabled = !el('round-word-source-label').hidden && source === 'private'
+  }
+
+  function openRoundSettings() {
+    const next = state
+    const solo = studioMode === 'solo' && Boolean(exercise)
+    if (!solo && !next) return
+    const dlg = dialog('round-settings-dialog')
+    if (dlg.open) return
+    const canModerate = next ? canModerateRoom(next) : false
+    const actions = el('round-settings-actions')
+    actions.replaceChildren()
+    el('round-settings-players').replaceChildren()
+    el('round-settings-status').textContent = ''
+    form('round-wordbank-form').reset()
+    const category = select('round-category')
+    category.replaceChildren(...Array.from(select('solo-categories').options, option => new Option(option.text, option.value)))
+    const currentCategory = solo ? exercise?.category : next?.wordbank?.category
+    if (currentCategory && ![...category.options].some(option => option.value === currentCategory)) {
+      category.add(new Option(currentCategory, currentCategory))
+    }
+    category.value = currentCategory ?? '全部'
+    const wordSource = select('round-word-source')
+    wordSource.value = next?.wordbank?.wordSource ?? 'default'
+    el('round-word-source-label').hidden = solo
+    el('round-seconds-label').hidden = !solo
+    const seconds = select('round-seconds')
+    seconds.querySelector('[data-current-seconds]')?.remove()
+    if (solo && exercise) {
+      const value = String(exercise.seconds)
+      if (![...seconds.options].some(option => option.value === value)) {
+        const option = new Option(value + ' 秒', value)
+        option.dataset.currentSeconds = ''
+        seconds.add(option)
+      }
+      seconds.value = value
+    }
+    button('round-wordbank-submit').textContent = solo || canModerate ? '保存设置' : '发起题库投票'
+    button('round-wordbank-submit').disabled = false
+    form('round-wordbank-form').hidden = !solo && !next?.wordbank
+    if (next) {
+      renderRoundSettingsPlayers()
+      const visibility = roomRoundActions(next)
+      for (const kind of ['skip', 'reroll', 'end', 'restart'] as const) {
+        if (!visibility[kind]) continue
+        const control = makeButton(roundActionLabel(next, kind), () => sendRoundAction(kind, true))
+        control.disabled = visibility[`${kind}Voted`] || !roomConnection?.joined
+        actions.append(control)
+      }
+      if (canModerate && ['lobby', 'finished'].includes(next.phase)) {
+        actions.append(makeButton('完整画室设置', () => {
+          dlg.close()
+          void openRoomForm(next.room.id).catch(showError)
+        }))
+      }
+    }
+    syncRoundWordSource()
+    dlg.showModal()
+    if (next && canModerate && next.wordbank?.wordSource !== 'default' && next.wordbank?.privateWordCount) {
+      const field = el<HTMLTextAreaElement>('round-private-words')
+      const source = wordSource.value
+      void api<{ config: RoomEditableConfig }>('rooms/' + next.room.id + '/config').then(({ config }) => {
+        if (dlg.open && state?.room.id === next.room.id && wordSource.value === source && !field.value) {
+          field.value = config.privateWords.map(entry => [entry.word, ...entry.aliases].join(' | ')).join('\n')
+        }
+      }).catch(error => {
+        if (dlg.open && state?.room.id === next.room.id) {
+          el('round-settings-status').textContent = error instanceof Error ? error.message : '私有词库读取失败'
+        }
+      })
+    }
+  }
+
+  bind('room-settings', openRoundSettings)
+  select('round-word-source').addEventListener('change', syncRoundWordSource)
+  submit('round-wordbank-form', fields => {
+    const category = String(fields.get('category') ?? '全部')
+    if (studioMode === 'solo' && exercise) {
+      const previousCategory = exercise.category
+      exercise.category = category
+      exercise.seconds = Number(fields.get('seconds'))
+      dialog('round-settings-dialog').close()
+      if (exercise.phase === 'choosing' && category !== previousCategory) void loadExerciseChoices(exercise)
+      else showIslandNotice('新设置从下一题生效')
+      return
+    }
+    const wordSource = select('round-word-source').value as RoomConfig['wordSource']
+    const privateWords = parsePrivateWords(String(fields.get('privateWords') ?? ''))
+    sendRoomSetting({ type: 'wordbank', category, wordSource, privateWords: wordSource === 'default' ? [] : privateWords })
+  })
   for (const [value, title] of Object.entries(modeLabels)) select('room-mode-select').add(new Option(title, value))
   roomField('mode').addEventListener('change', updateRoomFields)
   roomField('wordSource').addEventListener('change', updateRoomFields)
@@ -2274,7 +2897,7 @@ function initApp() {
     if (editingRoom) {
       await api('rooms/' + editingRoom + '/config', 'PATCH', config)
       dialog('create-dialog').close()
-      feedback('画室设置已保存')
+      showIslandNotice('画室设置已保存')
       return
     }
     const result = await api<{ room: RoomSummary }>('rooms', 'POST', config)
@@ -2304,6 +2927,44 @@ function initApp() {
   })
 
   bind('practice-link', () => { setInvite(); setupStudio('practice', '自由试画') })
+  const leaveDialog = dialog('leave-studio-dialog')
+  let pendingStudioExit: (() => void) | undefined
+
+  function requestStudioLeave(exit: () => void) {
+    if (leaveDialog.open) return
+    const practice = studioMode === 'practice'
+    painter.finishActiveStroke()
+    pendingStudioExit = exit
+    leaveDialog.returnValue = ''
+    button('leave-discard').textContent = practice ? '不保存并离开' : '确认离开'
+    button('leave-save').hidden = !practice
+    button('leave-save').disabled = practice && !painter.localMarkCount()
+    el('leave-studio-description').textContent = practice ? '可将当前笔迹保存为本机复盘。'
+      : studioMode === 'online' ? '离开后将退出当前画室。' : '离开后会结束当前练习。'
+    leaveDialog.showModal()
+  }
+
+  leaveDialog.addEventListener('close', () => {
+    const exit = pendingStudioExit
+    pendingStudioExit = undefined
+    if (leaveDialog.returnValue === 'leave' && (view === 'studio' || isPracticeOpen())) exit?.()
+  })
+  bind('leave-save', async () => {
+    const exit = pendingStudioExit
+    const save = button('leave-save')
+    save.disabled = true
+    try {
+      const { saveLocalReview } = await import('./local-boards.js')
+      if (pendingStudioExit !== exit || !leaveDialog.open || !isPracticeOpen()) return
+      if (!saveLocalReview(el('room-title').textContent || '自由试画', null, painter.snapshot(), maxLocalReviews)) {
+        throw new Error('请先画一点再保存')
+      }
+      reloadSavedReviews()
+      leaveDialog.close('leave')
+    } finally {
+      if (pendingStudioExit === exit && leaveDialog.open) save.disabled = !painter.localMarkCount()
+    }
+  })
   bind('leave', () => {
     if (studioMode === 'replay') {
       if (replay.isInMatchReplay()) { replay.finishMatchReplay(true); return }
@@ -2317,15 +2978,15 @@ function initApp() {
         return
       }
       const target = replay.getReturnTarget()
-      if (target === 'gallery') { void showGallery(true).catch(showError); return }
-      if (target === 'profile') { void showProfile().catch(showError); return }
+      if (target === 'gallery') { void openGallery(true).catch(showError); return }
+      if (target === 'profile') { void showProfile(true).catch(showError); return }
       if (target === 'leaderboard') { void showLeaderboard().catch(showError); return }
       show(target)
-      if (target === 'admin') void admin.renderAdmin().catch(showError)
-      else if (target === 'reviews') void replay.loadReviews(true).catch(showError)
+      if (target === 'admin') void renderAdmin().catch(showError)
+      else if (target === 'reviews') void replay.ensureReviews()?.catch(showError)
       else void loadRooms().catch(showError)
     } else {
-      lobby()
+      requestStudioLeave(() => lobby(true))
     }
   })
 
@@ -2337,7 +2998,7 @@ function initApp() {
     const href = inviteUrl.toString()
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(href)
-      feedback('邀请链接已复制')
+      showIslandNotice('邀请链接已复制')
     } else {
       const link = document.createElement('input')
       link.value = href
@@ -2354,11 +3015,11 @@ function initApp() {
   bind('voice-join', () => {
     requireUser(() => {
       if (!user || !roomConnection?.joined) {
-        feedback('请先加入联机画室')
+        showIslandNotice('请先加入联机画室')
         return
       }
       if (isSelfRoomMuted()) {
-        feedback('你已被禁言，暂时无法加入语音')
+        showIslandNotice('你已被禁言，暂时无法加入语音')
         return
       }
       void voiceClient.join(user.id).then(() => {
@@ -2371,7 +3032,7 @@ function initApp() {
   bind('voice-mute', () => {
     if (isSelfRoomMuted()) {
       if (voiceClient.isJoined() && !voiceClient.isMuted()) voiceClient.setMuted(true)
-      feedback('你已被禁言，暂时无法开麦')
+      showIslandNotice('你已被禁言，暂时无法开麦')
       return
     }
     voiceClient.toggleMuted()
@@ -2404,38 +3065,38 @@ function initApp() {
   submit('suggest-form', async fields => {
     await api('words/suggest', 'POST', { answer: suggestedAnswer, alias: fields.get('alias'), hint: fields.get('hint') })
     dialog('suggest-dialog').close()
-    feedback('建议已提交')
+    showIslandNotice('建议已提交')
   })
 
   bind('toggle-host-draw', () => { send({ type: 'toggle-host-draw' }) })
   bind('hint', () => { send({ type: 'hint' }) })
   bind('flower', () => { send({ type: 'flower' }) })
-  bind('skip', () => { if (!send({ type: 'vote', kind: 'skip' })) feedback('画室连接暂不可用') })
-  bind('restart', () => { if (!send({ type: 'vote', kind: 'restart' })) feedback('画室连接暂不可用') })
-  bind('vote-reroll', () => { if (!send({ type: 'vote', kind: 'reroll' })) feedback('画室连接暂不可用') })
-  bind('vote-end', () => { if (!send({ type: 'vote', kind: 'end' })) feedback('画室连接暂不可用') })
+  bind('skip', () => sendRoundAction('skip'))
+  bind('restart', () => sendRoundAction('restart'))
+  bind('vote-reroll', () => sendRoundAction('reroll'))
+  bind('vote-end', () => sendRoundAction('end'))
   bind('vote-follow', () => {
     const active = state?.vote
     if (!active) return
     const payload: Command = active.targetId
       ? { type: 'vote', kind: active.kind, target: active.targetId }
       : { type: 'vote', kind: active.kind }
-    if (!send(payload)) feedback('画室连接暂不可用')
+    if (!send(payload)) showIslandNotice('画室连接暂不可用')
   })
   submit('chat-form', fields => {
     const text = String(fields.get('message')).trim()
     if (!text) return
     if (studioMode !== 'online') {
-      pushIslandNotice(user?.name ?? '我', text, user?.id ?? 'local-user')
+      addLocalMessage(user?.name ?? '我', text, user?.id ?? 'local-user')
       form('chat-form').reset()
       return
     }
     if (isSelfRoomMuted()) {
-      feedback('你已被禁言，暂时无法发言或猜词')
+      showIslandNotice('你已被禁言，暂时无法发言或猜词')
       return
     }
     if (send({ type: 'chat', text })) form('chat-form').reset()
-    else feedback('画室连接暂不可用')
+    else showIslandNotice('画室连接暂不可用')
   })
   input('chat-input').addEventListener('focus', clearUnreadChat)
 
@@ -2455,13 +3116,13 @@ function initApp() {
       const marks = await importBoard(file)
       painter.loadBoard(marks)
       syncUndoRedo(true)
-      feedback('笔迹已导入')
+      showIslandNotice('笔迹已导入')
     }).catch(showError)
   })
   bind('export-board', async () => {
     const marks = painter.snapshot()
     if (!marks.length) {
-      feedback('请先画一点内容再导出')
+      showIslandNotice('请先画一点内容再导出')
       return
     }
     const { exportBoard } = await import('./local-boards.js')
@@ -2479,10 +3140,13 @@ function initApp() {
       painter.clear()
     }
   })
-  bind('export', () => painter.exportPng(select('export-background').value === 'dark' ? 'dark' : 'white'))
+  bind('export', () => {
+    const background = select('export-background').value
+    return painter.exportPng(background === 'white' || background === 'dark' ? background : 'paper')
+  })
 
-  let pendingSubmission: { answer: string | null; marks: Mark[]; title?: string; mode: ReviewMode } | undefined
-  function openSubmitDialog(payload: { answer: string | null; marks: Mark[]; title?: string; mode?: ReviewMode }) {
+  let pendingSubmission: { answer: string | null; marks: Mark[]; title?: string; mode: ReviewMode; activity?: DrawingActivity } | undefined
+  function openSubmitDialog(payload: { answer: string | null; marks: Mark[]; title?: string; mode?: ReviewMode; activity?: DrawingActivity }) {
     requireUser(() => {
       pendingSubmission = {
         ...payload,
@@ -2490,6 +3154,9 @@ function initApp() {
       }
       const f = form('submit-form')
       f.reset()
+      el('submit-activity-field').hidden = !payload.activity
+      input('submit-activity-enabled').disabled = !payload.activity
+      el('submit-activity-title').textContent = payload.activity ? `参加「${payload.activity.title}」主题活动` : ''
       ;(f.elements.namedItem('title') as HTMLInputElement).value = payload.title ?? ''
       if (!document.getElementById('submit-tags')) {
         const wrap = document.createElement('div')
@@ -2503,12 +3170,13 @@ function initApp() {
   }
   bind('submit-gallery', () => {
     const marks = painter.snapshot()
-    if (!marks.length) { feedback('请先画一点内容再投稿'); return }
+    if (!marks.length) { showIslandNotice('请先画一点内容再投稿'); return }
     openSubmitDialog({
-      answer: exercise ? exercise.words[exercise.index] : state?.prompt ?? null,
+      answer: studioActivity?.title ?? (exercise?.answer ?? state?.prompt ?? null),
       marks,
-      title: exercise ? exercise.words[exercise.index] : undefined,
+      title: exercise?.answer ?? undefined,
       mode: studioMode === 'online' && state ? state.room.mode : 'solo',
+      activity: studioActivity,
     })
   })
   submit('submit-form', async fields => {
@@ -2520,47 +3188,51 @@ function initApp() {
       marks: pendingSubmission.marks,
       tags: fields.getAll('tags').map(String),
       mode: pendingSubmission.mode,
+      activityId: fields.has('activity') ? pendingSubmission.activity?.id : undefined,
     })
     pendingSubmission = undefined
+    reloadSavedReviews()
     dialog('submit-dialog').close()
-    feedback('投稿成功，等待管理员设为精选')
+    showIslandNotice('投稿成功，等待管理员设为精选')
   })
 
   bind('save-review', async () => {
     if (studioMode === 'online') { send({ type: 'save' }); return }
     const { saveLocalReview } = await import('./local-boards.js')
-    feedback(saveLocalReview('自由试画', null, painter.snapshot(), maxLocalReviews) ? '本机复盘已保存' : '先画一点再保存')
+    const saved = saveLocalReview('自由试画', null, painter.snapshot(), maxLocalReviews)
+    if (saved) reloadSavedReviews()
+    showIslandNotice(saved ? '本机复盘已保存' : '先画一点再保存')
   })
 
   function captureExercise() {
-    if (!exercise) return
-    const answer = exercise.words[exercise.index]
+    if (!exercise || exercise.phase !== 'drawing' || !exercise.answer) return
+    const { answer } = exercise
     const marks = painter.snapshot()
     exercise.records.push({ answer, marks, painter: user?.name })
     if (user && marks.length) {
-      void api('reviews', 'POST', { title: '单人练习', answer, marks }).catch(showError)
+      void api('reviews', 'POST', { title: '单人练习', answer, marks }).then(reloadSavedReviews).catch(showError)
     }
   }
 
   function saveExercise(records: ExerciseRecord[]) {
     if (!records.length) return
     const captured = records.slice()
-    void import('./local-boards.js').then(module =>
-      module.saveLocalReviewSession('单人练习 · ' + captured.length + ' 题', captured, maxLocalReviews)).catch(showError)
+    void import('./local-boards.js').then(module => {
+      if (module.saveLocalReviewSession('单人练习 · ' + captured.length + ' 题', captured, maxLocalReviews)) reloadSavedReviews()
+    }).catch(showError)
   }
 
   function displayExerciseFinish() {
     painter.setEnabled(false)
     updateTools(false, false)
-    el('round-status').textContent = '练习完成'
-    el('clock').textContent = ''
-    showProgress(0)
+    setRoundStatus('练习完成')
+    renderClock(-1)
     button('solo-next').hidden = true
     button('mobile-solo-next').hidden = true
+    button('room-settings').hidden = true
     el('round-overlay').hidden = false
-    el('phase-heading').textContent = '单人练习完成'
+    el('phase-heading').textContent = '练习结果'
     el('phase-description').textContent = '本次完成 ' + (finishedExercise?.records?.length ?? 0) + ' 题'
-    el('phase-answer').hidden = true
     el('phase-players').replaceChildren()
     el('round-choices').hidden = true
     el('round-results').hidden = true
@@ -2568,50 +3240,131 @@ function initApp() {
     button('suggest-link').hidden = true
     button('export').hidden = false
     button('phase-review').hidden = !finishedExercise?.records?.some(record => record.marks.length)
+    if (!isChatOpen() && !studioLayout.isEditingLayout()) setChatOpen(true, { forPhase: true })
+  }
+
+  function showRoundReveal(round: string, answer: string, detail: string) {
+    el('round-reveal-label').textContent = round + ' · 答案'
+    el('round-reveal-answer').textContent = answer
+    el('round-reveal-detail').textContent = detail
+    el('round-reveal').hidden = false
+  }
+
+  function chooseExerciseWord(active: Exercise, word: string) {
+    if (exercise !== active || active.phase !== 'choosing' || active.choiceRequest || !active.choices.includes(word)) return
+    active.phase = 'drawing'
+    active.answer = word
+    active.roundSeconds = active.seconds
+    active.deadline = active.roundSeconds ? Date.now() + active.roundSeconds * 1000 : 0
+    el('round-overlay').hidden = true
+    el('round-choices').hidden = true
+    el('round-choices').replaceChildren()
+    renderClock(-1)
+    button('solo-next').hidden = false
+    button('mobile-solo-next').hidden = false
+    painter.setEnabled(true)
+    updateTools(true, true)
+    setRoundStatus(`第 ${active.index + 1}/${active.rounds} 题 · ${word}`)
+    if (chatOpenedForPhase && !studioLayout.getChatPinned()) setChatOpen(false)
+    renderLocalSidebar()
+    updateClock()
+  }
+
+  async function loadExerciseChoices(active: Exercise) {
+    if (exercise !== active || active.phase !== 'choosing') return
+    active.choiceRequest?.abort()
+    const request = new AbortController()
+    active.choiceRequest = request
+    active.deadline = 0
+    setRoundStatus(`第 ${active.index + 1}/${active.rounds} 题 · 请选择题目`)
+    el('round-overlay').hidden = false
+    el('phase-heading').textContent = '选题'
+    el('phase-description').textContent = '正在准备候选题…'
+    el('phase-players').replaceChildren()
+    button('phase-start').hidden = true
+    button('phase-review').hidden = true
+    const choices = el('round-choices')
+    choices.hidden = false
+    choices.replaceChildren()
+    if (!isChatOpen() && !studioLayout.isEditingLayout()) setChatOpen(true, { forPhase: true })
+    renderClock(-1)
+    renderLocalSidebar()
+    const query = new URLSearchParams({ category: active.category, rounds: '4', choices: '1' })
+    for (const word of active.choices) query.append('exclude', word)
+    try {
+      const { words } = await api<{ words: string[] }>('practice?' + query, 'GET', undefined, request.signal)
+      if (request.signal.aborted || exercise !== active) return
+      if (!words.length) throw new Error('该分类暂无可用题目')
+      active.choices = words
+      active.deadline = Date.now() + 5000
+      el('phase-description').textContent = '选择一题，5 秒后自动更换候选'
+      choices.replaceChildren(...words.map(word => makeButton(word, () => chooseExerciseWord(active, word))))
+    } catch (error) {
+      if (request.signal.aborted || exercise !== active) return
+      el('phase-description').textContent = error instanceof Error ? error.message : '候选题加载失败'
+      choices.replaceChildren(makeButton('重试', () => { void loadExerciseChoices(active) }))
+    } finally {
+      if (active.choiceRequest === request) active.choiceRequest = undefined
+    }
   }
 
   function nextExercise() {
-    if (!exercise) return
+    if (!exercise || exercise.phase !== 'drawing' || !exercise.answer) return
     painter.finishActiveStroke()
     captureExercise()
-    exercise.index++
-    if (exercise.index >= exercise.words.length) {
-      const { records } = exercise
+    exercise.phase = 'reveal'
+    exercise.deadline = Date.now() + 5000
+    painter.setEnabled(false)
+    updateTools(false, false)
+    button('solo-next').hidden = true
+    button('mobile-solo-next').hidden = true
+    setRoundStatus('答案：' + exercise.answer)
+    showRoundReveal(`第 ${exercise.index + 1}/${exercise.rounds} 题`, exercise.answer,
+      '完成笔画 ' + (exercise.records.at(-1)?.marks.length ?? 0) + ' 笔')
+    renderLocalSidebar()
+    updateClock()
+  }
+
+  function advanceExercise() {
+    const active = exercise
+    if (!active || active.phase !== 'reveal') return
+    el('round-reveal').hidden = true
+    active.index++
+    if (active.index >= active.rounds) {
+      const { records } = active
       exercise = undefined
-      finishedExercise = { title: '单人练习复盘', answer: records[0].answer, marks: records[0].marks, records, createdAt: Date.now() }
+      const [first] = records
+      finishedExercise = { title: '单人练习复盘', answer: first.answer, marks: first.marks, records, createdAt: Date.now() }
       const nonEmpty = records.filter(record => record.marks.length > 0)
       if (nonEmpty.length) saveExercise(nonEmpty)
       displayExerciseFinish()
       return
     }
-    exercise.deadline = Date.now() + exercise.seconds * 1000
+    active.phase = 'choosing'
+    active.answer = null
     painter.accept({ type: 'board', marks: [] })
     syncUndoRedo(true)
-    const statusText = '第 ' + (exercise.index + 1) + '/' + exercise.words.length + ' 题 · ' + exercise.words[exercise.index]
-    el('round-status').textContent = statusText
-    renderLocalSidebar()
-    pushIslandNotice('喵朵朵', statusText)
+    void loadExerciseChoices(active)
   }
 
   bind('solo-link', () => dialog('solo-dialog').showModal())
   bind('solo-next', nextExercise)
   bind('mobile-solo-next', nextExercise)
-  submit('solo-form', async fields => {
-    const query = new URLSearchParams({ category: String(fields.get('category')), rounds: String(fields.get('rounds')) })
-    const { words } = await api<{ words: string[] }>('practice?' + query)
+  submit('solo-form', fields => {
     const seconds = fields.has('untimed') ? 0 : Number(fields.get('seconds'))
     dialog('solo-dialog').close()
     setInvite()
     setupStudio('solo', '单人练习')
-    exercise = { words, index: 0, seconds, deadline: Date.now() + seconds * 1000, records: [] }
-    const statusText = '第 1/' + words.length + ' 题 · ' + words[0]
-    el('round-status').textContent = statusText
-    renderLocalSidebar()
-    pushIslandNotice('喵朵朵', statusText)
+    exercise = {
+      category: String(fields.get('category')), rounds: Number(fields.get('rounds')), index: 0,
+      seconds, roundSeconds: 0, phase: 'choosing', deadline: 0, choices: [], answer: null, records: [],
+    }
+    return loadExerciseChoices(exercise)
   })
 
   canvas.addEventListener('zoomchange', event => {
     const zoom = (event as CustomEvent<{ zoom: number }>).detail.zoom
+    el('studio-grid').classList.toggle('is-zoomed', zoom > 1.001)
     const pct = Math.round(zoom * 100) + '%'
     const badge = button('zoom-badge')
     badge.hidden = zoom <= 1.01
@@ -2698,13 +3451,11 @@ function initApp() {
   bind('chat-collapse', () => setChatOpen(false, { restoreToggleFocus: true }))
   bind('chat-pin', () => studioLayout.setChatPinned(!studioLayout.getChatPinned()))
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && !event.isComposing) {
+    if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented) {
+      if (document.querySelector('dialog[open]')) return
       if (button('nav-toggle').getAttribute('aria-expanded') === 'true') {
         setNavigation(false)
         button('nav-toggle').focus()
-      } else if (studioLayout.isLayoutMenuOpen()) {
-        studioLayout.closeLayoutMenu()
-        button('studio-layout-btn').focus()
       } else if (studioLayout.isDrawerOpen()) {
         studioLayout.closeDrawer(true)
       } else if (view === 'studio' && isChatOpen()) {
@@ -2718,6 +3469,7 @@ function initApp() {
     if (
       view === 'studio'
       && studioMode !== 'replay'
+      && !studioLayout.isEditingLayout()
       && drawingTools.getShortcutsEnabled()
       && !event.defaultPrevented
       && !event.isComposing
@@ -2862,26 +3614,26 @@ function initApp() {
     feedback('密码已更换，旧登录会话已失效')
   })
 
-  function applyTheme(dark: boolean) {
-    document.documentElement.dataset.theme = dark ? 'dark' : 'light'
-    input('settings-dark').checked = dark
-  }
-  applyTheme(readPreference('moew-theme') !== 'light')
-  input('settings-dark').addEventListener('change', () => {
-    const dark = input('settings-dark').checked
-    writePreference('moew-theme', dark ? 'dark' : 'light')
-    applyTheme(dark)
-  })
+  const paperControl = input('board-paper-color')
+  const savedPaper = readPreference('moew-board-paper-color')
+  if (savedPaper && /^#[a-f\d]{6}$/i.test(savedPaper)) painter.setPaperColor(savedPaper)
+  else painter.setDarkPaper(readPreference('moew-dark-paper') === 'on')
 
-  function applyDarkPaper(dark: boolean) {
-    painter.setDarkPaper(dark)
-    input('dark-paper').checked = dark
+  function syncPaperControls() {
+    const color = painter.getPaperColor()
+    paperControl.value = color
+    input('dark-paper').checked = document.documentElement.dataset.paper === 'dark'
   }
-  applyDarkPaper(readPreference('moew-dark-paper') === 'on')
+  syncPaperControls()
+  paperControl.addEventListener('input', () => {
+    painter.setPaperColor(paperControl.value)
+    syncPaperControls()
+  })
+  paperControl.addEventListener('change', () => writePreference('moew-board-paper-color', painter.getPaperColor()))
   input('dark-paper').addEventListener('change', () => {
-    const dark = input('dark-paper').checked
-    writePreference('moew-dark-paper', dark ? 'on' : 'off')
-    applyDarkPaper(dark)
+    painter.setDarkPaper(input('dark-paper').checked)
+    writePreference('moew-board-paper-color', painter.getPaperColor())
+    syncPaperControls()
   })
 
   input('settings-sound').checked = soundEnabled
@@ -2889,17 +3641,23 @@ function initApp() {
     setSoundEnabled(input('settings-sound').checked)
   })
 
-  function navigateToRoute(target: HashRoute) {
+  function navigateToRoute(target: HashRoute, confirmed = false) {
+    if (!confirmed && target !== 'settings' && isPracticeOpen()) {
+      const anchor = view === 'settings' ? '#settings' : studioOriginHash
+      history.replaceState(null, '', anchor)
+      requestStudioLeave(() => navigateToRoute(target, true))
+      return
+    }
     switch (target) {
-      case 'lobby': lobby(); break
-      case 'gallery': void showGallery(true).catch(showError); break
+      case 'lobby': lobby(confirmed); break
+      case 'gallery': void openGallery().catch(showError); break
       case 'profile': void showProfile().catch(showError); break
       case 'reviews': void showHistory().catch(showError); break
       case 'leaderboard': void showLeaderboard().catch(showError); break
       case 'settings': void openPreferences().catch(showError); break
       case 'admin':
-        if (user?.role === 'admin') void showAdmin().catch(showError)
-        else { feedback('需要管理员权限'); lobby() }
+        if (user?.role !== 'admin') lobby()
+        void openAdminEntry().catch(showError)
         break
     }
   }
@@ -2920,44 +3678,68 @@ function initApp() {
   window.setInterval(() => { if (view === 'lobby' && !document.hidden) void loadRooms().catch(() => undefined) }, 15_000)
   startArt()
 
-  void Promise.all([
-    api<{ user: User | null }>('me').then(result => {
-      updateUser(result.user)
-      applyFavoriteBrush(result.user?.favoriteBrush)
-      const invite = new URL(location.href).searchParams.get('room')?.trim().toUpperCase()
-      if (/^[A-Z2-9]{6}$/.test(invite ?? '')) {
-        const field = form('join-form').elements.namedItem('room') as HTMLInputElement
-        field.value = invite!
-        if (result.user && rememberedRoom() === invite && view === 'lobby' && !roomConnection) joinRoom(invite!, '')
-        else if (view === 'lobby') openJoin(invite!)
-        return
-      }
-      const authorId = parseAuthorHash(location.hash)
-      if (authorId) {
-        void openAuthorProfile(authorId).catch(showError)
-        return
-      }
-      const initialRoute = parseHashRoute(location.hash)
-      if (initialRoute && initialRoute !== 'lobby') {
-        navigateToRoute(initialRoute)
-      }
-    }),
-    api<{ available: boolean; initialized: boolean }>('auth/setup-status').then(status => {
-      setupAvailable = status.available
-      updateAdminVisibility()
-    }),
-    loadRooms(),
-    loadHome(),
-  ]).catch(showError)
+  const initialAccount = api<{ user: User | null }>('me').then(result => {
+    updateUser(result.user)
+    applyFavoriteBrush(result.user?.favoriteBrush)
+    const invite = new URL(location.href).searchParams.get('room')?.trim().toUpperCase()
+    if (/^[A-Z2-9]{6}$/.test(invite ?? '')) {
+      const field = form('join-form').elements.namedItem('room') as HTMLInputElement
+      field.value = invite!
+      if (result.user && rememberedRoom() === invite && view === 'lobby' && !roomConnection) joinRoom(invite!, '')
+      else if (view === 'lobby') openJoin(invite!)
+      return false
+    }
+    const authorId = parseAuthorHash(location.hash)
+    if (authorId) {
+      void openAuthorProfile(authorId).catch(showError)
+      return false
+    }
+    const initialRoute = parseHashRoute(location.hash)
+    if (initialRoute && initialRoute !== 'lobby') {
+      navigateToRoute(initialRoute)
+      return false
+    }
+    return true
+  })
 
+  void Promise.all([initialAccount, refreshAdminSetup()]).then(([plainLobby, status]) => {
+    if (plainLobby && status.available && status.requiresToken === false && user?.role !== 'admin'
+      && view === 'lobby' && !roomConnection && !document.querySelector('dialog[open]')) {
+      openAdminSetup(status)
+    }
+  }).catch(showError)
+  void Promise.all([loadRooms(), loadHome()]).catch(showError)
+
+  dialog('setup-dialog').addEventListener('close', () => form('setup-form').reset())
   submit('setup-form', async fields => {
-    const result = await api<{ user: User }>('auth/setup-admin', 'POST', Object.fromEntries(fields))
-    setupAvailable = false
+    const setupDialog = dialog('setup-dialog')
+    const errorOutput = el('setup-error')
+    errorOutput.hidden = true
+    let result: { user: User }
+    try {
+      result = await api<{ user: User }>('auth/setup-admin', 'POST', Object.fromEntries(fields))
+    } catch (error) {
+      const current = await refreshAdminSetup().catch(() => undefined)
+      if (!setupDialog.open) return
+      if (current?.initialized) {
+        form('setup-form').reset()
+        setupDialog.close()
+        openAdminLogin()
+        feedback('管理员已创建，请登录')
+      } else {
+        errorOutput.textContent = error instanceof Error ? error.message : '创建管理员失败，请重试'
+        errorOutput.hidden = false
+      }
+      return
+    }
+    adminSetup = { initialized: true, available: false, requiresToken: false }
     updateUser(result.user)
     form('setup-form').reset()
-    dialog('setup-dialog').close()
-    feedback('管理员已初始化')
-    await showAdmin()
+    if (setupDialog.open) {
+      setupDialog.close()
+      await showAdmin()
+      feedback('管理员账号已创建')
+    }
   })
 }
 

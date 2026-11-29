@@ -3,19 +3,21 @@ import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { formatBanRemaining } from '../src/browser/account-ban.js'
 import {
   buildAdminAuditQuery,
   buildAdminMatchesQuery,
   buildAdminReviewsQuery,
+  buildAdminUsersQuery,
   clampPageOffset,
-  filterAdminUsers,
   formatAdminActionLabel,
   getAdminReviewBadge,
   sanitizeCsvCell,
   serializeCsvRows,
   serializeJsonRows,
-  type AdminUser,
 } from '../src/browser/admin.js'
+import { AccountBannedLoginError, api } from '../src/browser/api.js'
+import { watchListSearch } from '../src/browser/list-search.js'
 import {
   buildGalleryQuery,
   escapeHtml,
@@ -49,15 +51,78 @@ import {
   isLayoutDefault,
   isNarrowStudioViewport,
   parseStudioLayout,
+  resizeStudioCard,
   serializeStudioLayout,
   shouldChatExpandUpward,
   shouldSnapToSidebar,
+  snapStudioCard,
   stepCardPosition,
   swapSidebarOrder,
+  type StudioLayoutState,
 } from '../src/browser/studio-layout.js'
 import type { RoomPlayer, RoomState, RoomSummary } from '../src/shared/protocol.js'
+import { defaultStudioShortcuts, parseStudioShortcuts } from '../src/browser/studio-shortcuts.js'
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+
+test('studio shortcuts preserve order, validate pins, and retain the three live controls', () => {
+  assert.deepEqual(parseStudioShortcuts(undefined), defaultStudioShortcuts())
+  assert.deepEqual(parseStudioShortcuts({
+    order: ['pinnedColor', 'color', 'color', 'unknown', 'previousColor', 'pinnedBrush'],
+    pinnedColor: '#AABBCC', pinnedBrush: 'fountain',
+  }), {
+    order: ['pinnedColor', 'color', 'previousColor', 'pinnedBrush', 'brush'],
+    pinnedColor: '#aabbcc', pinnedBrush: 'fountain',
+  })
+  assert.deepEqual(parseStudioShortcuts({
+    order: ['pinnedColor', 'pinnedBrush'],
+    pinnedBrush: 'toString', pinnedColor: 'transparent',
+  }), defaultStudioShortcuts())
+})
+
+test('moderation login errors expose typed ban details and format the remaining duration', async t => {
+  const ban = { reason: '违反画室规则', expiresAt: 61_000 }
+  const response = { error: '账号已封禁', code: 'account_banned', ban }
+  t.mock.method(globalThis, 'fetch', async () => Response.json(response, { status: 403 }))
+  await assert.rejects(api('auth/login', 'POST', {}), (error: unknown) =>
+    error instanceof AccountBannedLoginError && error.ban.expiresAt === ban.expiresAt && error.ban.reason === ban.reason)
+  await assert.rejects(api('admin/action', 'POST', {}), (error: unknown) =>
+    error instanceof Error && !(error instanceof AccountBannedLoginError))
+  assert.equal(formatBanRemaining(null, 0), '永久封禁')
+  assert.equal(formatBanRemaining(ban.expiresAt, 0), '1 分钟 1 秒')
+  assert.equal(formatBanRemaining(ban.expiresAt, ban.expiresAt), '封禁已到期，可以重新登录')
+})
+
+test('scoped list searches wait for composition to finish and stop after leaving a tab', () => {
+  const field = new EventTarget() as HTMLInputElement
+  const controller = new AbortController()
+  const updates: string[] = []
+  watchListSearch(field, () => updates.push('load'), 0, {
+    signal: controller.signal,
+    before: () => updates.push('invalidate'),
+  })
+  field.dispatchEvent(new Event('compositionstart'))
+  field.dispatchEvent(new Event('input'))
+  assert.deepEqual(updates, [])
+  field.dispatchEvent(new Event('compositionend'))
+  assert.deepEqual(updates, ['invalidate', 'load'])
+  controller.abort()
+  field.dispatchEvent(new Event('input'))
+  field.dispatchEvent(new Event('search'))
+  assert.deepEqual(updates, ['invalidate', 'load'])
+})
+
+test('API reads can be cancelled with a caller-provided signal', async t => {
+  const controller = new AbortController()
+  t.mock.method(globalThis, 'fetch', async (_path: string, options: RequestInit) => {
+    assert.equal(options.signal, controller.signal)
+    options.signal?.throwIfAborted()
+    return Response.json({ ok: true })
+  })
+  assert.deepEqual(await api('admin/users', 'GET', undefined, controller.signal), { ok: true })
+  controller.abort()
+  await assert.rejects(api('admin/users', 'GET', undefined, controller.signal), { name: 'AbortError' })
+})
 
 test('hash route and author deep-link parsing/serialization preserve ?room= query params', () => {
   for (const route of hashRoutes) {
@@ -122,6 +187,10 @@ test('buildGalleryQuery and getWorkStatusLabel format gallery queries and badges
     buildGalleryQuery({ sort: 'likes', tag: '萌宠', q: ' 小猫 ', offset: 24, limit: 12 }),
     'reviews?featured=1&sort=likes&tag=%E8%90%8C%E5%AE%A0&q=%E5%B0%8F%E7%8C%AB&offset=24&limit=12',
   )
+  assert.equal(
+    buildGalleryQuery({ sort: 'latest', tag: '全部', q: '', period: 'week', activityId: 5, offset: 0 }),
+    'reviews?featured=1&sort=latest&period=week&activityId=5&offset=0&limit=24',
+  )
 
   assert.equal(getWorkStatusLabel({ featured: 1, submitted: 1 }), '已精选')
   assert.equal(getWorkStatusLabel({ featured: 1, submitted: 0 }), '已精选')
@@ -135,7 +204,7 @@ test('filterPublicRooms and paginateRooms handle search, page boundaries, and sh
     title: i === 6 ? '猫咪茶绘屋' : `画室 ${i + 1}`,
     mode: i % 2 === 0 ? 'guess' : 'together',
     count: i + 1,
-    capacity: 8,
+    capacity: i === 3 ? 4 : 8,
     locked: i === 1,
     visibility: 'public',
   }))
@@ -144,6 +213,9 @@ test('filterPublicRooms and paginateRooms handle search, page boundaries, and sh
   assert.deepEqual(filterPublicRooms(rooms, 'rm0008').map(r => r.id), ['RM0008'])
   assert.deepEqual(filterPublicRooms(rooms, '茶绘').map(r => r.id), ['RM0003', 'RM0005', 'RM0007', 'RM0008'])
   assert.deepEqual(filterPublicRooms(rooms, '猫咪').map(r => r.id), ['RM0008'])
+  assert.deepEqual(filterPublicRooms(rooms, '', 'together', true).map(r => r.id), ['RM0007'])
+  assert.deepEqual(filterPublicRooms(rooms, '猫咪', 'guess', true).map(r => r.id), ['RM0008'])
+  assert.deepEqual(filterPublicRooms(rooms, '猫咪', 'together', true), [])
 
   const emptyPage = paginateRooms([], 2, 6)
   assert.deepEqual(emptyPage, { items: [], page: 0, totalPages: 1, total: 0 })
@@ -172,32 +244,31 @@ test('filterPublicRooms and paginateRooms handle search, page boundaries, and sh
   assert.equal(paginateRooms(rooms, Number.NaN, 6).page, 0)
 })
 
-test('admin pure helpers filter users, build queries, format audit actions, and serialize CSV/JSON', () => {
-  const users: AdminUser[] = [
-    { id: 'u1', name: '管理员A', username: 'admin_a', role: 'admin', banned: 0, email: 'admin@example.com' },
-    { id: 'u2', name: '小橘猫', username: 'orange', role: 'member', banned: 0, email: 'cat@example.com' },
-    { id: 'u3', name: '违规游客', username: null, role: 'guest', banned: 1, email: null },
-  ]
-
-  assert.equal(filterAdminUsers(users, '', 'all').length, 3)
-  assert.deepEqual(filterAdminUsers(users, '', 'banned').map(u => u.id), ['u3'])
-  assert.deepEqual(filterAdminUsers(users, '', 'member').map(u => u.id), ['u2'])
-  assert.deepEqual(filterAdminUsers(users, 'CAT@EXAMPLE', 'all').map(u => u.id), ['u2'])
-  assert.deepEqual(filterAdminUsers(users, '小橘', 'all').map(u => u.id), ['u2'])
-
+test('admin queries preserve independent filters and current-page offsets', () => {
+  assert.equal(
+    buildAdminUsersQuery({ q: ' cat+1@example.test ', role: 'member', ban: 'active', sort: 'login' }, 25),
+    'admin/users?role=member&ban=active&sort=login&limit=25&offset=25&q=cat%2B1%40example.test',
+  )
   assert.equal(
     buildAdminReviewsQuery({ status: 'pending', q: ' 橘猫 ', limit: 100, offset: 0 }),
     'admin/reviews?status=pending&q=%E6%A9%98%E7%8C%AB&limit=100&offset=0',
   )
+  assert.equal(buildAdminReviewsQuery({ status: 'featured', activityId: 5 }), 'admin/reviews?status=featured&activityId=5')
   assert.equal(
-    buildAdminAuditQuery({ q: 'review-reject', limit: 50, offset: 50 }),
-    'admin/audit?limit=50&offset=50&q=review-reject',
+    buildAdminReviewsQuery({ status: 'pending', activityId: 5, mode: 'guess', period: 'week' }),
+    'admin/reviews?status=pending&mode=guess&period=week&activityId=5',
   )
   assert.equal(
-    buildAdminMatchesQuery({ q: '茶绘', limit: 50, offset: 0 }),
-    'admin/matches?limit=50&offset=0&q=%E8%8C%B6%E7%BB%98',
+    buildAdminAuditQuery({ q: 'review-reject', action: 'review-reject', period: 'today', limit: 50, offset: 50 }),
+    'admin/audit?action=review-reject&period=today&limit=50&offset=50&q=review-reject',
   )
+  assert.equal(
+    buildAdminMatchesQuery({ q: '茶绘', period: 'month', limit: 50, offset: 0 }),
+    'admin/matches?period=month&limit=50&offset=0&q=%E8%8C%B6%E7%BB%98',
+  )
+})
 
+test('admin labels and export helpers preserve audit and review details', () => {
   assert.equal(formatAdminActionLabel('review-reject'), '驳回投稿')
   assert.equal(formatAdminActionLabel('custom-action'), 'custom-action')
 
@@ -256,16 +327,17 @@ test('index.html, main.ts, admin.ts, studio-layout.ts, and style.css satisfy all
     // #board-dock & #replay-controls
     'hand-tool', 'zoom-out', 'zoom-reset', 'zoom-in', 'import-board-file', 'import-board', 'export-board', 'export', 'undo', 'redo',
     'replay-author', 'replay-tags', 'replay-like', 'replay-submit', 'replay-remix', 'replay-png', 'replay-pdf',
-    // Chat island + voice, draggable cards, narrow sidebar drawer, invite & voting
-    'chat-island', 'chat-panel', 'chat-pin', 'chat-collapse', 'chat-voice-pill', 'chat-drag-handle', 'chat-dock-reset',
+    // Chat island + voice, movable floating panels, invite & voting
+    'chat-island', 'chat-panel', 'chat-pin', 'chat-collapse', 'chat-voice-pill',
     'voice-bar', 'voice-join', 'voice-mute', 'voice-leave', 'voice-members', 'voice-status',
     'messages', 'chat-form', 'chat-input', 'chat-send', 'copy-invite', 'chat-toggle', 'island-danmaku',
-    'studio-layout-btn', 'studio-layout-menu', 'layout-side-left', 'layout-side-right', 'layout-swap-cards', 'layout-reset-all',
-    'layout-announcer', 'studio-dock-hint', 'studio-sidebar', 'sidebar-backdrop', 'sidebar-drawer-toggle', 'sidebar-drawer-tab',
-    'sidebar-drawer-close', 'drawer-side-toggle', 'mobile-undo', 'mobile-redo', 'mobile-color-dot', 'mobile-solo-next',
-    'pen-panel', 'pen-drag-handle', 'pen-swap-btn', 'pen-reset-btn',
-    'room-sidebar', 'scoreboard-panel', 'scoreboard-drag-handle', 'scoreboard-swap-btn', 'scoreboard-reset-btn',
-    'dock-drag-handle', 'dock-reset-btn',
+    'studio-layout-btn', 'studio-layout-editor', 'layout-side-left', 'layout-side-right', 'layout-swap-cards', 'layout-reset-all',
+    'layout-announcer', 'layout-snap-x', 'layout-snap-y',
+    'studio-pen-panel-toggle', 'studio-pen-panel-close', 'studio-scoreboard-toggle', 'studio-scoreboard-close',
+    'mobile-undo', 'mobile-redo', 'mobile-solo-next',
+    'layout-preview', 'layout-active-card', 'layout-reset-card', 'layout-shortcut-editor', 'layout-editor-toolbar', 'layout-editor-settings-toggle',
+    'layout-cancel', 'studio-layout-done', 'mobile-pen-island', 'leave-studio-dialog',
+    'pen-panel', 'room-sidebar', 'scoreboard-panel',
     'vote-banner', 'vote-banner-text', 'vote-banner-progress', 'vote-follow', 'vote-reroll', 'vote-end',
     // Lobby (#21, #22, #23)
     'featured-cards', 'rooms-search', 'rooms-pagination', 'rooms-prev', 'rooms-page-info', 'rooms-next',
@@ -276,6 +348,12 @@ test('index.html, main.ts, admin.ts, studio-layout.ts, and style.css satisfy all
   for (const id of requiredIds) {
     assert.ok(htmlIds.has(id), `index.html missing required id="${id}"`)
   }
+  assert.equal(htmlIds.has('studio-sidebar'), false)
+  assert.equal(htmlIds.has('sidebar-backdrop'), false)
+  assert.equal(htmlIds.has('mobile-pen-toggle'), false)
+  assert.match(html, /<section id="pen-panel"[\s\S]*id="board-secondary-tools"/)
+  assert.match(html, /<div id="board-dock"[\s\S]*id="room-settings"[\s\S]*id="solo-next"/)
+  assert.ok(html.indexOf('id="leave"') < html.indexOf('id="room-title"'))
 
   for (const tab of ['rooms', 'users', 'words', 'reviews', 'audit', 'matches', 'data', 'settings']) {
     assert.ok(html.includes(`data-admin="${tab}"`), `index.html missing admin tab data-admin="${tab}"`)
@@ -307,7 +385,7 @@ test('index.html, main.ts, admin.ts, studio-layout.ts, and style.css satisfy all
 
   // Verify chat + voice placement on #chat-island & scoreboard controls inside #room-sidebar
   const chatIslandStart = html.indexOf('<div id="chat-island"')
-  const studioHeadingStart = html.indexOf('<div class="studio-heading">')
+  const studioHeadingStart = html.indexOf('<div class="studio-heading"')
   const chatIslandSlice = html.slice(chatIslandStart, studioHeadingStart)
   assert.ok(chatIslandSlice.includes('id="chat-panel"'), '#chat-panel must live inside #chat-island')
   assert.ok(chatIslandSlice.includes('id="voice-bar"'), '#voice-bar must live inside #chat-panel on #chat-island')
@@ -316,6 +394,13 @@ test('index.html, main.ts, admin.ts, studio-layout.ts, and style.css satisfy all
   assert.ok(chatIslandSlice.includes('id="chat-send"'), '#chat-send must live inside #chat-panel on #chat-island')
   assert.ok(chatIslandSlice.includes('id="chat-pin"'), '#chat-pin must live inside #chat-panel on #chat-island')
   assert.ok(chatIslandSlice.includes('id="chat-collapse"'), '#chat-collapse must live inside #chat-panel on #chat-island')
+  for (const id of [
+    'round-status', 'clock', 'round-progress', 'connection', 'island-notice', 'room-reconnect',
+    'island-vote-count', 'vote-banner', 'vote-follow', 'phase-start', 'round-choices', 'round-results', 'phase-review',
+  ]) {
+    assert.ok(chatIslandSlice.includes(`id="${id}"`), `#${id} must live inside #chat-island`)
+    assert.equal([...html.matchAll(new RegExp(`id="${id}"`, 'g'))].length, 1, `#${id} must be rendered once`)
+  }
 
   const roomSidebarStart = html.indexOf('<aside id="room-sidebar"')
   const roomSidebarSlice = html.slice(roomSidebarStart, html.indexOf('</aside>', roomSidebarStart))
@@ -323,8 +408,7 @@ test('index.html, main.ts, admin.ts, studio-layout.ts, and style.css satisfy all
   assert.ok(roomSidebarSlice.includes('id="vote-reroll"'), '#vote-reroll must be inside #room-sidebar')
   assert.ok(roomSidebarSlice.includes('id="vote-end"'), '#vote-end must be inside #room-sidebar')
 
-  const workbenchSlice = html.slice(html.indexOf('<div class="workbench">'), html.indexOf('<div class="board-stage">'))
-  assert.ok(workbenchSlice.includes('id="vote-banner"'), '#vote-banner must be placed inside .workbench before .board-stage')
+  assert.equal(html.includes('class="board-heading"'), false, 'the board must not show a duplicate round status')
 
   assert.equal(mainSrc.includes('auth-dialog'), false)
   assert.equal(mainSrc.includes('chat-close'), false)
@@ -334,8 +418,10 @@ test('index.html, main.ts, admin.ts, studio-layout.ts, and style.css satisfy all
   // Lobby #featured-cards must not carry .room-list and loadHome must render statically without rAF loop
   assert.ok(!/<ul id="featured-cards"[^>]*room-list/.test(html), '#featured-cards must not have room-list class')
   const loadHomeSlice = mainSrc.slice(mainSrc.indexOf('async function loadHome()'), mainSrc.indexOf('function setupStudio('))
-  assert.ok(loadHomeSlice.includes('renderMarksToCanvas('))
-  assert.equal(loadHomeSlice.includes('requestAnimationFrame'), false)
+  const thumbnailSlice = mainSrc.slice(mainSrc.indexOf('function cloudThumbnail('), mainSrc.indexOf('async function loadHome()'))
+  assert.ok(loadHomeSlice.includes('cloudThumbnail('))
+  assert.ok(thumbnailSlice.includes('renderMarksToCanvas('))
+  assert.equal((loadHomeSlice + thumbnailSlice).includes('requestAnimationFrame'), false)
 
   // Practice undo-safe clear, submit mode, voice integration, voting & self-mute sync, a11y
   assert.ok(mainSrc.includes('painter.loadBoard([])'))
@@ -351,21 +437,14 @@ test('index.html, main.ts, admin.ts, studio-layout.ts, and style.css satisfy all
   assert.ok(mainSrc.includes('voiceClient.setMuted(true)'))
   assert.ok(mainSrc.includes('thumb.tabIndex = 0'))
   assert.ok(mainSrc.includes("thumb.setAttribute('role', 'button')"))
-  assert.ok(mainSrc.includes('clearTimeout(gallerySearchTimer)'))
   assert.ok(mainSrc.includes('if (dlg.open) dlg.close()'))
 
   // Admin fixes
-  assert.ok(adminSrc.includes('td.colSpan = 10'))
-  assert.equal(adminSrc.includes('td.colSpan = 9'), false)
-  assert.ok(adminSrc.includes('td.colSpan = 7'))
   assert.ok(adminSrc.includes("'review-reject'"))
-  assert.ok(adminSrc.includes('compositionstart'))
+  assert.ok(adminSrc.includes('clampPageOffset(userOffset, data.total, pageLimit)'))
   assert.ok(adminSrc.includes('clampPageOffset(reviewOffset, data.total, pageLimit)'))
-  assert.ok(adminSrc.includes('clampPageOffset(auditOffset, data.total, pageLimit)'))
-  assert.ok(adminSrc.includes('clampPageOffset(matchesOffset, data.total, pageLimit)'))
-  assert.ok(adminSrc.includes('clearTimeout(reviewSearchTimer)'))
-  assert.ok(adminSrc.includes('clearTimeout(auditTimer)'))
-  assert.ok(adminSrc.includes('clearTimeout(matchesTimer)'))
+  assert.ok(adminSrc.includes('clampPageOffset(state.offset, data.total, pageLimit)'))
+  assert.ok(cssSrc.includes('.admin-card-table tbody tr'))
 
   // CSS contracts
   assert.equal(cssSrc.includes('var(--border)'), false)
@@ -378,24 +457,20 @@ test('index.html, main.ts, admin.ts, studio-layout.ts, and style.css satisfy all
   assert.ok(cssSrc.includes('.voice-bar {'))
   assert.ok(cssSrc.includes('.chat-island-panel {'))
   assert.ok(cssSrc.includes('.card-drag-handle {'))
-  assert.ok(cssSrc.includes('.sidebar-drawer-tab {'))
-  assert.ok(cssSrc.includes('.studio-dock-hint {'))
+  assert.ok(cssSrc.includes('.layout-snap-guide {'))
   assert.ok(cssSrc.includes('@media (max-width: 900px)'))
   assert.ok(cssSrc.includes('.vote-banner {'))
   assert.ok(cssSrc.includes('.player-muted-badge {'))
   assert.ok(cssSrc.includes('.player-mute-vote-btn {'))
   assert.ok(cssSrc.includes('.player-row-controls {'))
-  const scoreboardMatch = cssSrc.match(/#room-sidebar \.scoreboard-panel\s*\{([^}]+)\}/)
-  assert.ok(scoreboardMatch, 'style.css must define #room-sidebar .scoreboard-panel')
-  assert.ok(scoreboardMatch[1].includes('overflow-y: auto'), '#room-sidebar .scoreboard-panel must use overflow-y: auto')
-  assert.equal(scoreboardMatch[1].includes('overflow: hidden'), false, '#room-sidebar .scoreboard-panel must not use overflow: hidden')
-  const emptySidebarMatch = cssSrc.match(/\.studio-grid\.sidebar-empty:not\(\.solo\) \.studio-sidebar\s*\{([^}]+)\}/)
-  assert.ok(emptySidebarMatch, 'style.css must define .studio-grid.sidebar-empty:not(.solo) .studio-sidebar')
-  assert.equal(emptySidebarMatch[1].includes('z-index:'), false, '.sidebar-empty .studio-sidebar must not trap floating cards in a lower z-index stacking context')
-  assert.equal(emptySidebarMatch[1].includes('position: fixed'), false, '.sidebar-empty .studio-sidebar must not use position: fixed (which creates a stacking context in Chromium)')
+  assert.match(cssSrc, /#pen-panel, #room-sidebar\s*\{[^}]*position: fixed;[^}]*overflow: auto;/)
+  assert.match(cssSrc, /\.studio-grid\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\);/)
   assert.ok(cssSrc.includes('--chat-danmaku-shift-x'), 'danmaku must clamp horizontal shift inside viewport')
+  assert.match(cssSrc, /@keyframes danmakuScroll\s*{\s*from\s*{\s*transform: translateX\(var\(--danmaku-track-width\)\);\s*}\s*to\s*{\s*transform: translateX\(-100%\);/)
   assert.ok(cssSrc.includes('.chat-island-panel.is-compact'), 'compact chat island panel styling must protect #chat-form on short viewports')
-  assert.ok(cssSrc.includes('.is-drag-header'), 'desktop card headers must carry progressive drag affordances')
+  assert.match(html, /<dialog id="studio-layout-editor"[^>]*>/, 'layout controls must block ordinary studio input while editing')
+  assert.match(cssSrc, /dialog\.studio-layout-editor\[open\][^}]*background: transparent/, 'the live studio must remain visible under layout controls')
+  assert.equal(cssSrc.includes('--drawer-closed-offset'), false)
 
   const setupStudioSlice = mainSrc.slice(mainSrc.indexOf('function setupStudio('), mainSrc.indexOf('function updateTools('))
   assert.ok(setupStudioSlice.includes("button('save-review').disabled = false"))
@@ -403,7 +478,8 @@ test('index.html, main.ts, admin.ts, studio-layout.ts, and style.css satisfy all
   assert.ok(setupStudioSlice.includes("button('room-settings').disabled = false"))
 
   const setStudioModeSlice = mainSrc.slice(mainSrc.indexOf('setStudioMode: mode =>'), mainSrc.indexOf('restoreOnlineState:'))
-  assert.ok(setStudioModeSlice.includes("el('vote-banner').hidden = true"))
+  assert.ok(setStudioModeSlice.includes('renderVoteBanner(null)'))
+  assert.ok(setStudioModeSlice.includes("button('chat-toggle').disabled = true"), 'replay should keep a read-only status island')
 })
 
 test('vote UI helpers compute visibility, vote banner state, per-player mute controls, and self-mute UI', () => {
@@ -731,6 +807,24 @@ test('studio-layout pure helpers validate persistence, clamp positions, snap edg
     floating: { dock: { x: 120, y: 600 } },
     chatPinned: true,
   })
+  const mobileLayout: StudioLayoutState = {
+    ...defaultStudioLayout(),
+    floating: { mobilePen: { x: 40, y: 500 } },
+    narrowFloating: { mobilePen: { x: 16, y: 360 } },
+    narrowSizes: { dock: { width: 200, height: 100 } },
+    shortcuts: {
+      order: ['previousColor', 'brush', 'color', 'pinnedBrush', 'pinnedColor'],
+      pinnedBrush: 'fountain',
+      pinnedColor: '#121826',
+    },
+  }
+  assert.deepEqual(parseStudioLayout(serializeStudioLayout(mobileLayout)), mobileLayout)
+  assert.deepEqual(parseStudioLayout(JSON.stringify({ ...mobileLayout, mobilePenEdge: 'left' })), mobileLayout)
+  assert.deepEqual(parseStudioLayout(serializeStudioLayout({
+    ...mobileLayout,
+    shortcuts: { order: ['previousColor'], pinnedColor: 'invalid' },
+  })).shortcuts, { order: ['previousColor', 'brush', 'color'] })
+  assert.equal(isLayoutDefault(mobileLayout), false)
 
   // Narrow / mobile viewport detection
   assert.equal(isNarrowStudioViewport(360, 740), true)
@@ -777,6 +871,24 @@ test('studio-layout pure helpers validate persistence, clamp positions, snap edg
   assert.equal(shouldSnapToSidebar({ left: 1110, right: 1410, width: 300 }, 1440), 'right')
   assert.equal(shouldSnapToSidebar({ left: 400, right: 700, width: 300 }, 1440), null)
 
+  const viewport = { width: 800, height: 600 }
+  assert.deepEqual(
+    snapStudioCard({ x: 344, y: 253, width: 100, height: 100 }, [], viewport),
+    { x: 350, y: 250, width: 100, height: 100, xGuide: 400, yGuide: 300 },
+  )
+  assert.deepEqual(
+    snapStudioCard({ x: 109, y: 231, width: 80, height: 60 }, [{ x: 100, y: 150, width: 140, height: 80 }], viewport),
+    { x: 100, y: 230, width: 80, height: 60, xGuide: 100, yGuide: 230 },
+  )
+  assert.deepEqual(
+    snapStudioCard({ x: -80, y: 640, width: 100, height: 70 }, [{ x: 1, y: 598, width: 100, height: 80 }], viewport),
+    { x: 8, y: 522, width: 100, height: 70, xGuide: undefined, yGuide: undefined },
+  )
+  assert.deepEqual(
+    resizeStudioCard({ x: 425, y: 370, width: 170, height: 140 }, { x: 800, y: 500 }, viewport, { width: 150, height: 42 }),
+    { x: 425, y: 370, width: 367, height: 222 },
+  )
+
   // Chat island upward flip & horizontal edge clamping
   assert.equal(shouldChatExpandUpward({ top: 10, bottom: 48 }, 900), false)
   assert.equal(shouldChatExpandUpward({ top: 820, bottom: 858 }, 900), true)
@@ -788,6 +900,7 @@ test('studio-layout pure helpers validate persistence, clamp positions, snap edg
   assert.equal(computeChatPanelMaxHeight({ top: 10, bottom: 48 }, 900, false, 460), 460)
   assert.equal(computeChatPanelMaxHeight({ top: 10, bottom: 48 }, 360, false, 460), 298)
   assert.equal(computeChatPanelMaxHeight({ top: 260, bottom: 298 }, 900, true, 460), 246)
+  assert.equal(computeChatPanelMaxHeight({ top: 80, bottom: 125 }, 180, false), 41)
   // Short narrow viewport / mobile soft keyboard uses full available height instead of starving the form
   assert.equal(computeNarrowChatCap(260), 212)
   assert.equal(computeNarrowChatCap(390), 342)

@@ -16,8 +16,8 @@ import { Store } from '../src/host/store.js'
 import { RoomVoiceClient, type VoiceClientCommand } from '../src/browser/voice.js'
 import { commandSchema, voiceSignalSchema, voteKindSchema } from '../src/shared/validation.js'
 import type {
-  AdminAuditEntry, Command, LeaderboardEntry, Mark, MatchLogEntry,
-  PublicProfile, Review, ReviewDetail, ReviewSummary, RoomEvent, RoomSummary, User, VoiceMember, VoiceSignal, VoteKind,
+  AccountBannedResponse, AdminAuditEntry, Command, DrawingActivity, FeaturedActivity, LeaderboardEntry, Mark, MatchLogEntry,
+  PublicProfile, Review, ReviewDetail, ReviewDownloads, ReviewSummary, RoomEvent, RoomSummary, User, VoiceMember, VoiceSignal, VoteKind,
 } from '../src/shared/protocol.js'
 
 async function startHost(database: string, site: string, options: Partial<Parameters<typeof createHost>[0]> = {}) {
@@ -32,9 +32,9 @@ async function startHost(database: string, site: string, options: Partial<Parame
 async function request<T>(
   origin: string,
   path: string,
-  options: { body?: object; cookie?: string; source?: string; method?: string } = {},
+  options: { body?: object; cookie?: string; source?: string; method?: string; headers?: Record<string, string> } = {},
 ) {
-  const headers: Record<string, string> = { Origin: options.source ?? origin }
+  const headers: Record<string, string> = { Origin: options.source ?? origin, ...options.headers }
   if (options.cookie) headers.Cookie = options.cookie
   if (options.body) headers['Content-Type'] = 'application/json'
   const response = await fetch(origin + path, {
@@ -88,9 +88,189 @@ async function openSocket(t: TestContext, origin: string, cookie: string) {
   }
 }
 
+async function selectRoomWord(socket: Awaited<ReturnType<typeof openSocket>>, round = 1, timeout = 3000) {
+  const { state } = await socket.event('state', event => event.state.phase === 'choosing' &&
+    event.state.round === round && Boolean(event.state.choices?.length), timeout)
+  socket.send({ type: 'choose', index: 0, choiceSetId: state.choiceSetId })
+}
+
 function expectGuessPoints(points: number | undefined) {
   assert.equal(points, 5)
 }
+
+const adminSetupStatus = '/api/auth/setup-status'
+const setupAdminPath = '/api/auth/setup-admin'
+const firstAdmin = { name: '初始管理员', username: 'first-admin', password: 'local-test-admin-password' }
+
+test('first-run admin setup creates just one administrator and stays closed on reopen', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'moewdoodle-first-admin-'))
+  const database = join(folder, 'web.sqlite')
+  const options = { localAdminSetup: 'loopback' } as const
+  let host = await startHost(database, folder, options)
+  t.after(async () => {
+    await host.close()
+    await rm(folder, { recursive: true, force: true })
+  })
+
+  const member = { name: '原有成员', username: 'existing-member', password: 'existing-member-password' }
+  assert.equal((await request(host.origin, '/api/auth/register', { body: member })).response.status, 200)
+  const initial = await fetch(host.origin + adminSetupStatus)
+  assert.equal(initial.status, 200)
+  assert.equal(initial.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await initial.json(), { initialized: false, available: true, requiresToken: false })
+  assert.equal((await request(host.origin, setupAdminPath, {
+    source: 'https://drawing.example.test', body: firstAdmin,
+  })).response.status, 403)
+
+  const candidates = [firstAdmin, { ...firstAdmin, username: 'racing-admin' }]
+  const attempts = await Promise.all(candidates.map(body => request<{ user: User }>(host.origin, setupAdminPath, { body })))
+  assert.deepEqual(attempts.map(result => result.response.status).sort(), [200, 409])
+  const winnerIndex = attempts.findIndex(result => result.response.ok)
+  const winner = attempts[winnerIndex]
+  assert.equal(winner.data.user.role, 'admin')
+  assert.equal(Object.hasOwn(winner.data.user, 'password'), false)
+  assert.equal(attempts[1 - winnerIndex].response.headers.get('set-cookie'), null)
+  const cookie = sessionCookie(winner.response)
+  assert.deepEqual((await request(host.origin, '/api/me', { cookie })).data, { user: winner.data.user })
+  assert.equal((await request(host.origin, '/api/admin/overview', { cookie })).response.status, 200)
+
+  await host.close()
+  host = await startHost(database, folder, options)
+  assert.deepEqual((await request(host.origin, adminSetupStatus)).data, {
+    initialized: true, available: false, requiresToken: false,
+  })
+  assert.equal((await request(host.origin, setupAdminPath, { body: candidates[1 - winnerIndex] })).response.status, 409)
+  assert.equal((await request(host.origin, '/api/auth/login', { body: candidates[1 - winnerIndex] })).response.status, 401)
+  const persistedAdmin = await request<{ user: User }>(host.origin, '/api/auth/login', { body: candidates[winnerIndex] })
+  assert.equal(persistedAdmin.response.status, 200)
+  assert.equal(persistedAdmin.data.user.id, winner.data.user.id)
+  const persistedMember = await request<{ user: User }>(host.origin, '/api/auth/login', { body: member })
+  assert.equal(persistedMember.response.status, 200)
+  assert.equal(persistedMember.data.user.role, 'member')
+})
+
+test('first-run admin setup is unavailable when the host or forwarding configuration is ineligible', async t => {
+  const unavailable = { initialized: false, available: false, requiresToken: false }
+  const cases: {
+    label: string
+    options?: Partial<Parameters<typeof createHost>[0]>
+    source?: string
+    headers?: Record<string, string>
+  }[] = [
+    { label: 'local setup disabled' },
+    { label: 'public origin', options: { localAdminSetup: 'loopback', publicOrigin: 'https://drawing.example.test' }, source: 'https://drawing.example.test' },
+    { label: 'trusted proxy', options: { localAdminSetup: 'loopback', trustProxyHops: 1 } },
+    { label: 'forwarded local request', options: { localAdminSetup: 'loopback' }, headers: { Forwarded: 'for=192.0.2.10' } },
+    { label: 'forwarded published loopback request', options: { localAdminSetup: { gateway: '127.0.0.1' } }, headers: { 'X-Forwarded-For': '192.0.2.10' } },
+    { label: 'misconfigured setup token', options: { localAdminSetup: 'loopback', setupToken: 'too-short' } },
+  ]
+  for (const { label, options, source, headers } of cases) {
+    await t.test(label, async sub => {
+      const host = await startHost(':memory:', 'dist/site', options)
+      sub.after(() => host.close())
+      assert.deepEqual((await request(host.origin, adminSetupStatus, { headers, source })).data, unavailable)
+      const rejected = await request(host.origin, setupAdminPath, { headers, source, body: firstAdmin })
+      assert.equal(rejected.response.status, 403)
+      assert.equal(rejected.response.headers.get('set-cookie'), null)
+      assert.deepEqual((await request(host.origin, adminSetupStatus, { headers, source })).data, unavailable)
+    })
+  }
+})
+
+test('first-run admin setup checks the HTTP host even on a loopback connection', async t => {
+  const host = await startHost(':memory:', 'dist/site', { localAdminSetup: 'loopback' })
+  t.after(() => host.close())
+  const headers = { Host: 'drawing.example.test', Origin: 'http://drawing.example.test' }
+  const status = await rawGet(host.origin + adminSetupStatus, headers)
+  assert.equal(status.status, 200)
+  assert.deepEqual(JSON.parse(status.body.toString('utf8')), {
+    initialized: false, available: false, requiresToken: false,
+  })
+  const rejected = await rawRequest(host.origin + setupAdminPath, {
+    method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(firstAdmin),
+  })
+  assert.equal(rejected.status, 403)
+  assert.equal(rejected.headers['set-cookie'], undefined)
+})
+
+test('first-run admin setup continues to require the configured token', async t => {
+  const setupToken = 'test-only-first-run-admin-setup-token'
+  const local = await startHost(':memory:', 'dist/site', { localAdminSetup: 'loopback', setupToken })
+  const source = 'https://drawing.example.test'
+  const publicHost = await startHost(':memory:', 'dist/site', { publicOrigin: source, setupToken })
+  t.after(() => Promise.all([local.close(), publicHost.close()]))
+  const available = { initialized: false, available: true, requiresToken: true }
+  for (const host of [local, publicHost]) {
+    const origin = host === publicHost ? source : host.origin
+    assert.deepEqual((await request(host.origin, adminSetupStatus, { source: origin })).data, available)
+    for (const body of [firstAdmin, { ...firstAdmin, token: 'invalid-test-token' }]) {
+      const rejected = await request(host.origin, setupAdminPath, { source: origin, body })
+      assert.equal(rejected.response.status, 403)
+      assert.equal(rejected.response.headers.get('set-cookie'), null)
+    }
+  }
+  const configured = await request<{ user: User }>(publicHost.origin, setupAdminPath, {
+    source, body: { ...firstAdmin, token: setupToken },
+  })
+  assert.equal(configured.response.status, 200)
+  assert.equal(configured.data.user.role, 'admin')
+  assert.match(configured.response.headers.get('set-cookie') ?? '', /; Secure/)
+  assert.equal(JSON.stringify(configured.data).includes(setupToken), false)
+})
+
+test('shutdown keeps SQLite available until an abandoned asynchronous request settles', { timeout: 6000 }, async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'moewdoodle-shutdown-'))
+  const database = join(folder, 'web.sqlite')
+  const started = Promise.withResolvers<void>()
+  const delivery = Promise.withResolvers<void>()
+  const host = await startHost(database, folder, {
+    deliverVerification: () => { started.resolve(); return delivery.promise },
+  })
+  t.after(async () => {
+    delivery.resolve()
+    await host.close()
+    await rm(folder, { recursive: true, force: true })
+  })
+
+  const health = await request<{ status: string }>(host.origin, '/healthz')
+  assert.equal(health.response.status, 200)
+  assert.equal(health.data.status, 'ok')
+  assert.equal(health.response.headers.get('cache-control'), 'no-store')
+  const registration = await request(host.origin, '/api/auth/register', {
+    body: { username: 'shutdown.player', password: 'shutdown-password', name: '停机测试' },
+  })
+  const cookie = sessionCookie(registration.response)
+  assert.equal((await request(host.origin, '/api/user/bind-email', {
+    cookie, body: { email: 'shutdown@example.test' },
+  })).response.status, 200)
+
+  const abort = new AbortController()
+  const sending = fetch(host.origin + '/api/user/request-email-verification', {
+    method: 'POST', headers: { Origin: host.origin, Cookie: cookie }, signal: abort.signal,
+  })
+  await started.promise
+  abort.abort()
+  await assert.rejects(sending, { name: 'AbortError' })
+
+  let closed = false
+  const serverClosed = once(host.server, 'close')
+  const shutdown = host.close()
+  assert.equal(host.close(), shutdown)
+  void shutdown.then(() => { closed = true })
+  await serverClosed
+  // HTTP 已关闭，给关闭回调一次机会，剩下的工作只有异步邮件处理。
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(closed, false)
+  delivery.reject(new Error('模拟邮件发送失败'))
+  await shutdown
+
+  const db = new DatabaseSync(database, { readOnly: true })
+  try {
+    assert.equal(db.prepare('SELECT count(*) AS total FROM email_verifications').get()?.total, 0)
+  } finally {
+    db.close()
+  }
+})
 
 test('serves the browser and authenticated HTTP from one host, and keeps accounts across restarts', { timeout: 7000 }, async t => {
   const folder = await mkdtemp(join(tmpdir(), 'moewdoodle-test-'))
@@ -132,6 +312,109 @@ test('serves the browser and authenticated HTTP from one host, and keeps account
   const login = await request<{ user: User }>(host.origin, '/api/auth/login', { body: credentials })
   assert.equal(login.response.status, 200)
   assert.deepEqual(login.data.user, registration.data.user)
+})
+
+test('credentialed guests survive pruning and role changes revoke sessions', { timeout: 7000 }, async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'moewdoodle-account-roles-'))
+  const database = join(folder, 'roles.sqlite')
+  const adminCredentials = { username: 'role-admin', password: 'admin-test-password' }
+  await provisionAdmin(database, adminCredentials.username, adminCredentials.password)
+  let host = await startHost(database, folder)
+  t.after(async () => {
+    await host.close()
+    await rm(folder, { recursive: true, force: true })
+  })
+  const login = (body: { username: string; password: string }) => request<{ user: User }>(host.origin, '/api/auth/login', { body })
+  const admin = await login(adminCredentials)
+  const adminCookie = sessionCookie(admin.response)
+  const changeRole = (id: string, role: User['role']) => request(host.origin, '/api/admin/action', {
+    cookie: adminCookie, body: { type: 'account-role', id, role },
+  })
+  const memberCredentials = { username: 'role-member', password: 'member-test-password' }
+  const member = await request<{ user: User }>(host.origin, '/api/auth/register', {
+    body: { ...memberCredentials, name: '变更身份的画师' },
+  })
+  const memberCookie = sessionCookie(member.response)
+  const anonymous = await guest(host.origin, '未注册游客')
+  assert.equal((await changeRole(anonymous.user.id, 'member')).response.status, 409)
+  assert.equal((await changeRole(admin.data.user.id, 'guest')).response.status, 409)
+
+  const socket = await openSocket(t, host.origin, memberCookie)
+  const closed = once(socket.ws, 'close')
+  const id = member.data.user.id
+  assert.equal((await changeRole(id, 'guest')).response.status, 200)
+  assert.equal((await closed)[0], 4003)
+  assert.deepEqual((await request(host.origin, '/api/me', { cookie: memberCookie })).data, { user: null })
+
+  await host.close()
+  const store = new Store(database)
+  try { store.pruneExpired(Date.now() + 61 * 60_000) } finally { store.close() }
+  host = await startHost(database, folder)
+  const downgraded = await login(memberCredentials)
+  assert.equal(downgraded.response.status, 200)
+  assert.equal(downgraded.data.user.role, 'guest')
+  assert.equal(downgraded.data.user.id, id)
+  assert.equal((await changeRole(id, 'admin')).response.status, 200)
+  assert.deepEqual((await request(host.origin, '/api/me', { cookie: sessionCookie(downgraded.response) })).data, { user: null })
+  assert.equal((await login(memberCredentials)).data.user.role, 'admin')
+})
+
+test('timed bans revoke sessions, show details only after password checks, and expire without a sweep', { timeout: 7000 }, async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'moewdoodle-account-bans-'))
+  const database = join(folder, 'bans.sqlite')
+  const adminCredentials = { username: 'ban-admin', password: 'admin-test-password' }
+  await provisionAdmin(database, adminCredentials.username, adminCredentials.password)
+  const host = await startHost(database, folder)
+  t.after(async () => {
+    await host.close()
+    await rm(folder, { recursive: true, force: true })
+  })
+  const admin = await request<{ user: User }>(host.origin, '/api/auth/login', { body: adminCredentials })
+  const adminCookie = sessionCookie(admin.response)
+  const credentials = { username: 'ban-member', password: 'member-test-password' }
+  const member = await request<{ user: User }>(host.origin, '/api/auth/register', { body: { ...credentials, name: '定时封禁测试' } })
+  const id = member.data.user.id
+  const memberCookie = sessionCookie(member.response)
+  const ban = (options: object) => request(host.origin, '/api/admin/action', {
+    cookie: adminCookie, body: { type: 'ban', id, enabled: true, ...options },
+  })
+  assert.equal((await ban({ durationMinutes: 0 })).response.status, 400)
+  assert.equal((await ban({ id: admin.data.user.id })).response.status, 409)
+  const socket = await openSocket(t, host.origin, memberCookie)
+  const closed = once(socket.ws, 'close')
+  const store = new Store(database)
+  try { store.recordRanking(id, 10, 0) } finally { store.close() }
+  const start = Date.now()
+  assert.equal((await ban({ durationMinutes: 2, reason: '  违反画室规则  ' })).response.status, 200)
+  assert.equal((await closed)[0], 4003)
+  const badLogin = await request(host.origin, '/api/auth/login', { body: { ...credentials, password: 'wrong-password' } })
+  assert.equal(badLogin.response.status, 401)
+  assert.deepEqual(badLogin.data, { error: '账号或密码无效' })
+  const blocked = await request<AccountBannedResponse>(host.origin, '/api/auth/login', { body: credentials })
+  assert.equal(blocked.response.status, 403)
+  assert.equal(blocked.response.headers.get('set-cookie'), null)
+  assert.equal(blocked.data.code, 'account_banned')
+  assert.equal(blocked.data.ban.reason, '违反画室规则')
+  assert.ok(blocked.data.ban.expiresAt !== null && blocked.data.ban.expiresAt >= start + 120_000)
+  type AdminUser = { id: string; banned: number; banReason: string | null; banExpiresAt: number | null }
+  const inspect = async () => (await request<{ users: AdminUser[] }>(host.origin, '/api/admin', { cookie: adminCookie })).data.users.find(user => user.id === id)
+  const leaderboard = () => request<{ score: LeaderboardEntry[] }>(host.origin, '/api/leaderboard')
+  assert.equal((await inspect())?.banReason, '违反画室规则')
+  assert.equal((await leaderboard()).data.score.some(user => user.id === id), false)
+
+  const sqlite = new DatabaseSync(database)
+  try { sqlite.prepare('UPDATE accounts SET banExpiresAt = ? WHERE id = ?').run(Date.now() - 1, id) } finally { sqlite.close() }
+  assert.equal((await inspect())?.banned, 0)
+  assert.equal((await inspect())?.banExpiresAt, null)
+  assert.deepEqual((await request(host.origin, '/api/me', { cookie: memberCookie })).data, { user: null })
+  assert.equal((await leaderboard()).data.score.some(user => user.id === id), true)
+  assert.equal((await request(host.origin, '/api/auth/login', { body: credentials })).response.status, 200)
+  assert.equal((await ban({})).response.status, 200)
+  const permanent = await request<AccountBannedResponse>(host.origin, '/api/auth/login', { body: credentials })
+  assert.equal(permanent.response.status, 403)
+  assert.deepEqual(permanent.data.ban, { expiresAt: null, reason: '' })
+  assert.equal((await ban({ enabled: false })).response.status, 200)
+  assert.equal((await request(host.origin, '/api/auth/login', { body: credentials })).response.status, 200)
 })
 
 test('authoritative host enforces room and drawing permissions and replays the board on reconnect', { timeout: 7000 }, async t => {
@@ -216,6 +499,7 @@ test('keeps the answer with the artist until reveal and scopes reviews to partic
   guesser.send({ type: 'join', room, password: '' })
   await artist.event('state', event => event.state.players.length === 2)
   artist.send({ type: 'start' })
+  await selectRoomWord(artist)
   const drawing = await artist.event('state', event => event.state.phase === 'drawing')
   const answer = drawing.state.prompt
   assert(answer)
@@ -366,6 +650,7 @@ test('keeps invitation rooms and private words out of public responses and freez
   assert.equal((await request(host.origin, configPath, { method: 'PATCH', cookie: owner.cookie, body: { ...rest, title: '已修改画室' } })).response.status, 200)
   await first.event('state', event => event.state.room.title === '已修改画室')
   first.send({ type: 'start' })
+  await selectRoomWord(first)
   const drawing = await first.event('state', event => event.state.phase === 'drawing')
   assert.equal(drawing.state.artist, owner.user.id)
   assert.equal(drawing.state.prompt, config.privateWords[0].word)
@@ -379,7 +664,8 @@ test('keeps invitation rooms and private words out of public responses and freez
   expectGuessPoints(revealed.state.players.find(player => player.id === guesser.user.id)?.score)
 
   // The next round must keep the host as artist even though both players are still online.
-  const nextRound = await first.event('state', event => event.state.round === 2 && event.state.phase === 'drawing', 6500)
+  await selectRoomWord(first, 2, 6500)
+  const nextRound = await first.event('state', event => event.state.round === 2 && event.state.phase === 'drawing')
   assert.equal(nextRound.state.artist, owner.user.id)
 })
 
@@ -468,10 +754,12 @@ test('continues the original rotation after an earlier artist leaves', { timeout
   last.send({ type: 'join', room, password: '' })
   await last.event('state')
   artist.send({ type: 'start' })
+  await selectRoomWord(artist)
   await next.event('state', event => event.state.phase === 'drawing')
   artist.send({ type: 'leave' })
   await next.event('state', event => event.state.phase === 'reveal')
-  const nextRound = await next.event('state', event => event.state.phase === 'drawing' && event.state.round === 2, 6200)
+  await selectRoomWord(next, 2, 6200)
+  const nextRound = await next.event('state', event => event.state.phase === 'drawing' && event.state.round === 2)
   assert.equal(nextRound.state.artist, second.user.id)
   assert.equal(nextRound.state.canDraw, true)
 })
@@ -521,6 +809,7 @@ test('resumes the next round when a reserved player rejoins after the reveal tim
   guesser.send({ type: 'join', room, password: '' })
   await guesser.event('state')
   artist.send({ type: 'start' })
+  await selectRoomWord(artist)
   await guesser.event('state', event => event.state.phase === 'drawing')
   guesser.send({ type: 'chat', text: '小猫' })
   const reveal = await artist.event('state', event => event.state.phase === 'reveal')
@@ -533,7 +822,9 @@ test('resumes the next round when a reserved player rejoins after the reveal tim
   returning.send({ type: 'join', room, password: '' })
   const snapshot = await returning.event('state')
   assert.notEqual(snapshot.state.phase, 'finished')
-  const next = snapshot.state.phase === 'drawing' ? snapshot : await returning.event('state', event => event.state.phase === 'drawing')
+  assert.equal(snapshot.state.phase, 'choosing')
+  returning.send({ type: 'choose', index: 0, choiceSetId: snapshot.state.choiceSetId })
+  const next = await returning.event('state', event => event.state.phase === 'drawing')
   assert.equal(next.state.round, 2)
   assert.equal(next.state.artist, second.user.id)
   const scoreBefore = reveal.state.players.find(player => player.id === second.user.id)?.score
@@ -556,7 +847,7 @@ test('keeps word choices private and persists scores and a single flower per rou
   const created = await request<{ room: RoomSummary }>(host.origin, '/api/rooms', {
     cookie: artist.cookie,
     body: { title: '选词', mode: 'guess', chooseWord: true, wordSource: 'private',
-      privateWords: ['石头', '月亮', '树木'].map(word => ({ word })) },
+      privateWords: ['石头', '月亮', '树木', '星星'].map(word => ({ word })) },
   })
   const a = await openSocket(t, host.origin, artist.cookie)
   const b = await openSocket(t, host.origin, viewer.cookie)
@@ -565,7 +856,7 @@ test('keeps word choices private and persists scores and a single flower per rou
   await a.event('state', event => event.state.players.filter(player => player.online).length === 2)
   a.send({ type: 'start' })
   const choose = (await a.event('state', event => event.state.phase === 'choosing')).state
-  assert.equal(choose.choices?.length, 3)
+  assert.equal(choose.choices?.length, 4)
   assert.equal((await b.event('state', event => event.state.phase === 'choosing')).state.choices, undefined)
   b.send({ type: 'choose', index: 0 })
   assert.match((await b.event('error')).message, /选择/)
@@ -594,6 +885,246 @@ test('keeps word choices private and persists scores and a single flower per rou
   expectGuessPoints(ranking.score[0].score)
   assert.equal(ranking.score[1].score, 3)
   assert.equal(ranking.flowers[0].flowers, 1)
+})
+
+test('rotates four private choices, preserves seated reconnects, and reveals one shared result before resetting', { timeout: 8000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date'] })
+  const host = await startHost(':memory:', 'dist/site')
+  t.after(() => host.close())
+  const painter = await guest(host.origin, '本轮画师')
+  const first = await guest(host.origin, '先猜中')
+  const second = await guest(host.origin, '后猜中')
+  const privateWords = ['星星', '银河', '彩虹', '月亮', '风筝', '木船', '沙滩', '贝壳'].map(word => ({ word }))
+  const room = (await request<{ room: RoomSummary }>(host.origin, '/api/rooms', {
+    cookie: painter.cookie,
+    body: { title: '候选刷新', mode: 'guess', rounds: 2, seconds: 30, wordSource: 'private', privateWords },
+  })).data.room.id
+  const connect = async (cookie: string) => {
+    const socket = await openSocket(t, host.origin, cookie)
+    socket.send({ type: 'join', room, password: '' })
+    return socket
+  }
+  const artist = await connect(painter.cookie)
+  await artist.event('state')
+  const guesser = await connect(first.cookie)
+  await guesser.event('state')
+  const other = await connect(second.cookie)
+  await artist.event('state', event => event.state.players.filter(player => player.online).length === 3)
+  artist.send({ type: 'start' })
+  const initial = (await artist.event('state', event => event.state.phase === 'choosing')).state
+  const spectatorState = (await guesser.event('state', event => event.state.phase === 'choosing')).state
+  assert(initial.choices && initial.choiceSetId && initial.deadline)
+  assert.equal(new Set(initial.choices).size, 4)
+  assert.equal(initial.deadline - Date.now(), 5000)
+  assert.equal(initial.canDraw, false)
+  assert.equal(spectatorState.choices, undefined)
+  assert.equal(spectatorState.choiceSetId, undefined)
+  assert.equal(spectatorState.prompt, null)
+  guesser.send({ type: 'choose', index: 3, choiceSetId: initial.choiceSetId })
+  assert.match((await guesser.event('error')).message, /选择/)
+
+  t.mock.timers.setTime(initial.deadline)
+  const rotated = (await artist.event('state', event => event.state.choiceSetId !== undefined &&
+    event.state.choiceSetId !== initial.choiceSetId)).state
+  assert(rotated.choices && rotated.choiceSetId)
+  assert.equal(rotated.phase, 'choosing')
+  assert.equal(rotated.deadline! - Date.now(), 5000)
+  assert.equal(new Set([...initial.choices, ...rotated.choices]).size, 8)
+  artist.ws.close()
+  await other.event('state', event => event.state.players.some(player => player.id === painter.user.id && !player.online))
+  const returningArtist = await connect(painter.cookie)
+  const restored = (await returningArtist.event('state')).state
+  assert.deepEqual(restored.choices, rotated.choices)
+  assert.equal(restored.choiceSetId, rotated.choiceSetId)
+  assert.equal(restored.deadline, rotated.deadline)
+  await returningArtist.event('board')
+  returningArtist.send({ type: 'choose', index: 3, choiceSetId: initial.choiceSetId })
+  assert.match((await returningArtist.event('error')).message, /刷新/)
+  returningArtist.send({ type: 'choose', index: 3, choiceSetId: rotated.choiceSetId })
+  const drawing = (await returningArtist.event('state', event => event.state.phase === 'drawing')).state
+  const answer = rotated.choices[3]
+  assert.equal(drawing.prompt, answer)
+  assert.equal(drawing.deadline! - Date.now(), 30_000)
+  assert.equal((await guesser.event('state', event => event.state.phase === 'drawing')).state.prompt, null)
+
+  const id = randomUUID()
+  returningArtist.send({ type: 'begin', id, point: [0.5, 0.5, 1], pen: { brush: 'round', color: '#000000', width: 4 } })
+  returningArtist.send({ type: 'end', id })
+  await other.event('end', event => event.id === id)
+  guesser.send({ type: 'chat', text: answer })
+  await other.event('state', event => event.state.players.some(player => player.id === first.user.id && player.guessed))
+  guesser.ws.close()
+  await other.event('state', event => event.state.players.some(player => player.id === first.user.id && !player.online))
+  const returningGuesser = await connect(first.cookie)
+  const recovered = (await returningGuesser.event('state')).state
+  assert.equal(recovered.phase, 'drawing')
+  assert.equal(recovered.prompt, null)
+  assert.equal(recovered.players.find(player => player.id === first.user.id)?.score, 5)
+  returningGuesser.send({ type: 'chat', text: answer })
+  assert.match((await returningGuesser.event('error')).message, /本轮已知/)
+  other.send({ type: 'chat', text: answer })
+
+  const result = {
+    answer,
+    correctPlayers: [{ id: first.user.id, name: first.user.name }, { id: second.user.id, name: second.user.name }],
+  }
+  const reveal = (await returningArtist.event('state', event => event.state.phase === 'reveal')).state
+  assert.equal(reveal.deadline! - Date.now(), 5000)
+  assert.deepEqual(reveal.reveal, result)
+  for (const socket of [returningGuesser, other]) {
+    const { state } = await socket.event('state', event => event.state.phase === 'reveal')
+    assert.deepEqual(state.reveal, result)
+    assert.equal(state.canDraw, false)
+  }
+  t.mock.timers.setTime(reveal.deadline! - 1)
+  await assert.rejects(returningArtist.event('board', undefined, 100), { name: 'AbortError' })
+  t.mock.timers.setTime(reveal.deadline!)
+  assert.deepEqual((await returningArtist.event('board')).marks, [])
+  const nextRound = (await returningGuesser.event('state', event => event.state.phase === 'choosing' && event.state.round === 2)).state
+  assert.equal(nextRound.artist, first.user.id)
+  assert.equal(nextRound.prompt, null)
+  assert.equal(nextRound.reveal, undefined)
+})
+
+test('enforces direct room moderation and approves a validated room wordbank by quorum', { timeout: 8000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date'] })
+  const setupToken = 'room-moderation-test-setup-token'
+  const host = await startHost(':memory:', 'dist/site', { setupToken })
+  t.after(() => host.close())
+  const administrator = await request<{ user: User }>(host.origin, '/api/auth/setup-admin', {
+    body: { name: '管理员', username: 'room_admin', password: 'test-admin-password', token: setupToken },
+  })
+  const adminCookie = sessionCookie(administrator.response)
+  const owner = await guest(host.origin, '房主')
+  const proposer = await guest(host.origin, '发起人')
+  const participant = await guest(host.origin, '参与者')
+  const room = (await request<{ room: RoomSummary }>(host.origin, '/api/rooms', {
+    cookie: owner.cookie, body: { title: '房间治理', mode: 'guess' },
+  })).data.room.id
+  const connect = async (cookie: string, count: number) => {
+    const socket = await openSocket(t, host.origin, cookie)
+    socket.send({ type: 'join', room, password: '' })
+    const { state } = await socket.event('state', event => event.state.players.length === count)
+    return { socket, state }
+  }
+  const ownerConnection = await connect(owner.cookie, 1)
+  const proposerConnection = await connect(proposer.cookie, 2)
+  const { socket: voter } = await connect(participant.cookie, 3)
+  const adminConnection = await connect(adminCookie, 4)
+  const lobby = ownerConnection.socket
+  const member = proposerConnection.socket
+  const admin = adminConnection.socket
+  assert.equal(ownerConnection.state.canModerate, true)
+  assert.equal(proposerConnection.state.canModerate, false)
+  assert.equal(adminConnection.state.canModerate, true)
+  assert.equal(adminConnection.state.players.find(player => player.id === administrator.data.user.id)?.moderationProtected, true)
+  const configPath = `/api/rooms/${room}/config`
+  assert.equal((await request(host.origin, configPath, { cookie: proposer.cookie })).response.status, 404)
+  assert.equal((await request(host.origin, configPath, { cookie: adminCookie })).response.status, 200)
+
+  member.send({ type: 'host-kick', target: participant.user.id })
+  assert.match((await member.event('error')).message, /房主或管理员/)
+  member.send({ type: 'host-mute', target: participant.user.id, muted: true })
+  assert.match((await member.event('error')).message, /房主或管理员/)
+  member.send({ type: 'host-round-action', action: 'skip' })
+  assert.match((await member.event('error')).message, /房主或管理员/)
+  admin.send({ type: 'host-round-action', action: 'skip' })
+  assert.match((await admin.event('error')).message, /没有进行中的回合/)
+  admin.send({ type: 'host-mute', target: participant.user.id, muted: true })
+  await member.event('state', event => event.state.players.find(player => player.id === participant.user.id)?.muted === true)
+  voter.send({ type: 'chat', text: '不会发送' })
+  assert.match((await voter.event('error')).message, /禁言/)
+  admin.send({ type: 'host-mute', target: participant.user.id, muted: false })
+  await member.event('state', event => event.state.players.find(player => player.id === participant.user.id)?.muted === false)
+
+  lobby.send({ type: 'wordbank', category: '动物', wordSource: 'default', privateWords: [] })
+  await member.event('state', event => event.state.wordbank?.category === '动物')
+  admin.send({ type: 'wordbank', category: '全部', wordSource: 'private', privateWords: [{ word: '原有词库', aliases: [] }] })
+  await member.event('state', event => event.state.wordbank?.wordSource === 'private' && event.state.wordbank.privateWordCount === 1)
+
+  member.send({ type: 'wordbank', category: '全部', wordSource: 'private', privateWords: [{ word: '重复', aliases: [' 重复 '] }] })
+  assert.match((await member.event('error')).message, /重复/)
+  member.send({ type: 'vote', action: 'wordbank' })
+  assert.match((await member.event('error')).message, /词库投票/)
+  const proposal = ['星星', '银河', '彩虹', '月亮'].map(word => ({ word, aliases: [] }))
+  member.send({ type: 'wordbank', category: '全部', wordSource: 'private', privateWords: proposal })
+  const pending = (await lobby.event('state', event => event.state.vote?.kind === 'wordbank')).state
+  assert.deepEqual(pending.vote?.wordbank, { category: '全部', wordSource: 'private', privateWordCount: 4 })
+  assert.equal(pending.vote?.needed, 3)
+  assert.equal(pending.wordbank?.privateWordCount, 1)
+  assert.doesNotMatch(JSON.stringify(pending), /星星|银河|原有词库/)
+  member.send({ type: 'vote', kind: 'wordbank' })
+  voter.send({ type: 'vote', action: 'wordbank' })
+  const twoVotes = (await lobby.event('state', event => event.state.vote?.kind === 'wordbank' && event.state.vote.voters.length === 2)).state
+  assert.equal(twoVotes.wordbank?.privateWordCount, 1)
+  lobby.send({ type: 'vote', action: 'wordbank' })
+  await member.event('state', event => event.state.wordbank?.privateWordCount === 4 && event.state.vote === null)
+  const accepted = await request<{ config: { privateWords: typeof proposal } }>(host.origin, configPath, { cookie: adminCookie })
+  assert.deepEqual(accepted.data.config.privateWords, proposal)
+
+  lobby.send({ type: 'start' })
+  const choosing = (await lobby.event('state', event => event.state.phase === 'choosing')).state
+  const futureWords = ['蜻蜓', '鲤鱼', '丹顶鹤', '小熊猫'].map(word => ({ word, aliases: [] }))
+  member.send({ type: 'wordbank', category: '自定义', wordSource: 'private', privateWords: futureWords })
+  await voter.event('state', event => event.state.vote?.wordbank?.category === '自定义')
+  voter.send({ type: 'vote', action: 'wordbank' })
+  admin.send({ type: 'vote', action: 'wordbank' })
+  const updated = (await lobby.event('state', event => event.state.wordbank?.category === '自定义')).state
+  assert.deepEqual(updated.choices, choosing.choices)
+  assert.equal(updated.choiceSetId, choosing.choiceSetId)
+  assert.equal(updated.deadline, choosing.deadline)
+  assert.equal(updated.vote, null)
+  lobby.send({ type: 'choose', index: 3, choiceSetId: choosing.choiceSetId })
+  const oldAnswer = (await lobby.event('state', event => event.state.phase === 'drawing')).state.prompt
+  assert.equal(oldAnswer, choosing.choices?.[3])
+  admin.send({ type: 'host-round-action', action: 'reroll' })
+  const reveal = (await member.event('state', event => event.state.phase === 'reveal')).state
+  assert.equal(reveal.reveal?.answer, oldAnswer)
+  assert.equal(reveal.deadline! - Date.now(), 5000)
+  t.mock.timers.setTime(reveal.deadline!)
+  const newChoices = (await lobby.event('state', event => event.state.phase === 'choosing' &&
+    event.state.choiceSetId! > choosing.choiceSetId!)).state
+  assert.deepEqual(new Set(newChoices.choices), new Set(futureWords.map(word => word.word)))
+  lobby.send({ type: 'host-round-action', action: 'end' })
+  await admin.event('state', event => event.state.phase === 'finished')
+
+  lobby.send({ type: 'host-kick', target: participant.user.id })
+  assert.match((await voter.event('closed')).message, /房主移出/)
+  const removed = await request(host.origin, '/api/rooms/verify', { cookie: participant.cookie, body: { code: room } })
+  assert.equal(removed.response.status, 403)
+  admin.send({ type: 'host-kick', target: owner.user.id })
+  assert.match((await lobby.event('closed')).message, /管理员移出/)
+  await member.event('state', event => event.state.host === proposer.user.id && event.state.canModerate === true)
+})
+
+test('solo practice choices prefer fresh words and reuse excluded entries only in a small bank', async t => {
+  const setupToken = 'solo-practice-test-setup-token'
+  const host = await startHost(':memory:', 'dist/site', { setupToken })
+  t.after(() => host.close())
+  const admin = await request(host.origin, '/api/auth/setup-admin', {
+    body: { name: '管理员', username: 'practice_admin', password: 'test-admin-password', token: setupToken },
+  })
+  const category = '候选测试'
+  const words = ['狸花猫', '橘猫', '三花猫', '虎斑猫', '黑猫', '白猫']
+  const seeded = await request(host.origin, '/api/admin/action', {
+    cookie: sessionCookie(admin.response),
+    body: { type: 'word-batch-add', entries: words.map(word => ({ word, category })) },
+  })
+  assert.equal(seeded.response.status, 200)
+  const choices = new URLSearchParams({ category, rounds: '4', choices: '1' })
+  for (const word of words.slice(0, 4)) choices.append('exclude', word)
+  const fresh = await request<{ words: string[] }>(host.origin, '/api/practice?' + choices)
+  assert.equal(fresh.response.status, 200)
+  assert.deepEqual(new Set(fresh.data.words.slice(0, 2)), new Set(words.slice(4)))
+  assert.equal(new Set(fresh.data.words).size, 4)
+  choices.set('rounds', '12')
+  const distinct = await request<{ words: string[] }>(host.origin, '/api/practice?' + choices)
+  assert.equal(distinct.data.words.length, 6)
+  assert.deepEqual(new Set(distinct.data.words), new Set(words))
+  choices.delete('choices')
+  choices.delete('exclude')
+  const legacy = await request<{ words: string[] }>(host.origin, '/api/practice?' + choices)
+  assert.equal(legacy.data.words.length, 12)
 })
 
 test('logs into a case-sensitive Dart account and upgrades its password record', { timeout: 5000 }, async t => {
@@ -730,6 +1261,7 @@ test('awards 2 points for half-match and completes to 5 points for full or near-
   guesser.send({ type: 'join', room: room.id, password: '' })
   await artist.event('state', event => event.state.players.filter(p => p.online).length === 2)
   artist.send({ type: 'start' })
+  await selectRoomWord(artist)
   await Promise.all([
     artist.event('state', event => event.state.phase === 'drawing'),
     guesser.event('state', event => event.state.phase === 'drawing'),
@@ -1063,6 +1595,187 @@ test('filters gallery in SQLite across >60 rows with escaped LIKE, authorId, and
   assert.equal(invalidLimit.response.status, 400)
 })
 
+test('filters all owned cloud works before pagination and scopes history search to title and answer', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'moewdoodle-mine-filters-'))
+  const database = join(dir, 'web.sqlite')
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const seed = new Store(database)
+  const owner = await seed.createUser('作者词', 'owned_works', 'test-member-password')
+  const other = await seed.createUser('另一位画师', 'other_works', 'test-member-password')
+  const save = (title: string, answer: string | null, user: User, submitted: number) => {
+    const marks: Mark[] = [{
+      id: randomUUID(), owner: user.id, pen: { brush: 'round', color: '#111111', width: 4 },
+      points: [[0.2, 0.2, 0.8]], complete: true,
+    }]
+    const review = seed.saveReview(title, answer, marks, [user.id], {
+      mode: 'solo', author: user.name, authorId: user.id, submitted,
+    })
+    assert(review)
+    return review.id
+  }
+  const savedId = save('保存的旧稿', '星辰_100%', owner, 0)
+  const firstPendingId = save('星辰_100%', null, owner, 1)
+  const featuredId = save('精选作品', null, owner, 1)
+  seed.featureReview(featuredId, true)
+  save('星辰_100%', null, other, 1)
+  for (let i = 1; i <= 61; i++) {
+    save(`星辰X100Y ${i}`, null, owner, 1)
+  }
+  seed.close()
+
+  const host = await startHost(database, dir)
+  t.after(() => host.close())
+  const login = await request(host.origin, '/api/auth/login', {
+    body: { username: 'owned_works', password: 'test-member-password' },
+  })
+  assert.equal(login.response.status, 200)
+  const cookie = sessionCookie(login.response)
+  const works = (query: string, authenticated = true) => request<{ reviews: ReviewSummary[]; total: number; hasMore: boolean }>(
+    host.origin, '/api/reviews?' + query, authenticated ? { cookie } : {},
+  )
+  assert.equal((await works('mine=1&status=pending', false)).response.status, 401)
+  assert.equal((await works('mine=1&status=invalid')).response.status, 400)
+  assert.equal((await works('mine=1')).data.total, 64)
+  const pending = (await works('mine=1&status=pending&limit=1&offset=61')).data
+  assert.equal(pending.total, 62)
+  assert.equal(pending.hasMore, false)
+  assert.deepEqual(pending.reviews.map(review => review.id), [firstPendingId])
+  const keyword = encodeURIComponent('星辰_100%')
+  const saved = (await works(`mine=1&status=saved&limit=1&q=${keyword}`)).data
+  assert.equal(saved.total, 1)
+  assert.deepEqual(saved.reviews.map(review => review.id), [savedId])
+  const exactPending = (await works(`mine=1&status=pending&limit=1&q=${keyword}`)).data
+  assert.equal(exactPending.total, 1)
+  assert.deepEqual(exactPending.reviews.map(review => review.id), [firstPendingId])
+  const featured = (await works('mine=1&status=featured')).data
+  assert.equal(featured.total, 1)
+  assert.deepEqual(featured.reviews.map(review => review.id), [featuredId])
+  const author = encodeURIComponent(owner.name)
+  assert.equal((await works(`featured=1&q=${author}`, false)).data.total, 1)
+  assert.equal((await works(`featured=1&q=${author}&searchFields=title-answer`, false)).data.total, 0)
+  assert.equal((await works('featured=1&status=pending', false)).data.total, 1)
+  assert.equal((await works(`mine=1&q=${keyword}&searchFields=title-answer`)).data.total, 2)
+})
+
+test('manages drawing activities, composes gallery periods, and persists explicit export counts', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-08-13T12:00:00+08:00') })
+  const directory = await mkdtemp(join(tmpdir(), 'moewdoodle-activities-'))
+  const database = join(directory, 'web.sqlite')
+  const setupToken = 'local-test-activity-setup-secret'
+  let host = await startHost(database, directory, { setupToken })
+  t.after(async () => {
+    await host.close()
+    await rm(directory, { recursive: true, force: true })
+  })
+  const admin = await request(host.origin, '/api/auth/setup-admin', {
+    body: { token: setupToken, name: '管理员', username: 'activity_admin', password: 'test-admin-password' },
+  })
+  assert.equal(admin.response.status, 200)
+  const cookie = sessionCookie(admin.response)
+  const painter = await guest(host.origin, '活动画师')
+
+  const create = (title: string, account = cookie) => request<{ activity: DrawingActivity }>(host.origin, '/api/admin/activities', {
+    cookie: account, body: { title, description: '以此为主题创作' },
+  })
+  assert.equal((await create('普通玩家不能创建', painter.cookie)).response.status, 403)
+  const first = await create('海边风景')
+  const second = await create('街头猫咪')
+  assert.equal(first.response.status, 201)
+  assert.equal(second.response.status, 201)
+  const activityId = first.data.activity.id
+  const otherActivityId = second.data.activity.id
+  const getHome = () => request<{ activities: FeaturedActivity[] }>(host.origin, '/api/home')
+  assert.deepEqual((await getHome()).data.activities.map(activity => activity.id), [otherActivityId, activityId])
+
+  const submitWork = (title: string, activity: number) => request<{ review: Review }>(host.origin, '/api/reviews/submit', {
+    cookie: painter.cookie,
+    body: {
+      title, reason: '参赛', activityId: activity, tags: ['风景'],
+      marks: [{
+        id: randomUUID(), owner: painter.user.id, pen: { brush: 'round', color: '#123456', width: 6 },
+        points: [[0.3, 0.4, 1]], complete: true,
+      }],
+    },
+  })
+  assert.equal((await submitWork('未开放主题', 999_999)).response.status, 409)
+  const today = await submitWork('今日画作', activityId)
+  const yesterday = await submitWork('周内画作', activityId)
+  const beforeWeek = await submitWork('月内画作', activityId)
+  const beforeMonth = await submitWork('上个月画作', activityId)
+  const other = await submitWork('另一个主题画作', otherActivityId)
+  assert.equal(today.response.status, 201)
+  assert.equal(today.data.review.activityTitle, '海边风景')
+
+  const reviewId = today.data.review.id
+  const record = (format: string, account?: string) => request<ReviewDownloads>(host.origin, `/api/reviews/${reviewId}/download`, {
+    cookie: account, body: { format },
+  })
+  assert.equal((await record('png')).response.status, 404)
+  const editAward = (award: string | null) => request(host.origin, `/api/admin/reviews/${reviewId}/award`, {
+    cookie, method: 'PUT', body: { award },
+  })
+  assert.equal((await editAward('最佳作品')).response.status, 409)
+  const pending = await request<{ reviews: Review[]; total: number }>(host.origin, `/api/admin/reviews?status=pending&activityId=${activityId}`, { cookie })
+  assert.equal(pending.data.total, 4)
+  assert(pending.data.reviews.every(review => review.activityId === activityId))
+
+  const allIds = [today, yesterday, beforeWeek, beforeMonth, other].map(result => result.data.review.id)
+  const featured = await request(host.origin, '/api/admin/action', { cookie, body: { type: 'review-batch-feature', enabled: true, ids: allIds } })
+  assert.equal(featured.response.status, 200)
+  const db = new DatabaseSync(database)
+  try {
+    const move = db.prepare('UPDATE web_reviews SET createdAt = ? WHERE id = ?')
+    move.run(Date.parse('2026-08-13T00:00:00+08:00'), reviewId)
+    move.run(Date.parse('2026-08-12T23:59:59+08:00'), yesterday.data.review.id)
+    move.run(Date.parse('2026-08-09T23:59:59+08:00'), beforeWeek.data.review.id)
+    move.run(Date.parse('2026-07-31T23:59:59+08:00'), beforeMonth.data.review.id)
+  } finally {
+    db.close()
+  }
+  for (const [period, total] of [['today', 1], ['week', 2], ['month', 3], ['all', 4]] as const) {
+    const query = new URLSearchParams({ featured: '1', activityId: String(activityId), period, tag: '风景', limit: '1' })
+    const filtered = await request<{ reviews: Review[]; total: number; hasMore: boolean }>(host.origin, '/api/reviews?' + query)
+    assert.equal(filtered.response.status, 200)
+    assert.equal(filtered.data.total, total)
+    assert.equal(filtered.data.reviews[0].activityId, activityId)
+    assert.equal(filtered.data.hasMore, total > 1)
+  }
+  assert.equal((await request(host.origin, '/api/reviews?featured=1&period=invalid')).response.status, 400)
+
+  const detailPath = `/api/reviews/${reviewId}`
+  const thumbnail = await request<{ review: ReviewDetail }>(host.origin, detailPath)
+  const replay = await request<{ review: ReviewDetail }>(host.origin, detailPath + '?view=1')
+  assert.equal(thumbnail.data.review.views, 0)
+  assert.equal(replay.data.review.views, 1)
+  assert.equal(replay.data.review.pngDownloads, 0)
+  assert.equal(replay.data.review.pdfDownloads, 0)
+  assert.equal((await record('svg')).response.status, 400)
+  const downloads = await Promise.all([record('png'), record('png'), record('pdf')])
+  assert(downloads.every(result => result.response.status === 200))
+  assert.equal((await editAward('最佳作品')).response.status, 200)
+
+  const archived = await request<{ activity: DrawingActivity }>(host.origin, `/api/admin/activities/${activityId}`, {
+    cookie, method: 'PUT', body: { title: '海边风景', description: '已完成评选', active: false },
+  })
+  assert.equal(archived.data.activity.active, false)
+  assert.equal((await submitWork('活动关闭后的投稿', activityId)).response.status, 409)
+  await host.close()
+  host = await startHost(database, directory)
+  const restored = await request<{ review: ReviewDetail }>(host.origin, detailPath)
+  assert.equal(restored.data.review.pngDownloads, 2)
+  assert.equal(restored.data.review.pdfDownloads, 1)
+  assert.equal(restored.data.review.activityAward, '最佳作品')
+  const completed = (await getHome()).data.activities.find(activity => activity.id === activityId)
+  assert.equal(completed?.active, false)
+  assert.deepEqual(completed?.awards, [{
+    id: reviewId, title: '今日画作', author: painter.user.name, authorId: painter.user.id, award: '最佳作品',
+  }])
+  assert.equal((await editAward(null)).response.status, 200)
+  assert(!(await getHome()).data.activities.some(activity => activity.id === activityId))
+  const catalog = await request<{ activities: DrawingActivity[] }>(host.origin, '/api/activities')
+  assert(catalog.data.activities.some(activity => activity.id === activityId))
+})
+
 test('supports mine=1, enriched review detail with view increment, and owner-only unfeatured deletion', async t => {
   const token = 'setup-secret-token-for-testing-24chars'
   const host = await startHost(':memory:', 'dist/site', { setupToken: token })
@@ -1232,6 +1945,7 @@ test('validates profile fields, syncs WS room members on profile update, enriche
 
   // 完成一轮猜词并送花，验证 Room.archive 写入 authorId & 排行榜包含 id/avatarEmoji/avatarColor
   wsA.send({ type: 'start' })
+  await selectRoomWord(wsA)
   await wsA.event('state', e => e.state.phase === 'drawing')
   const strokeId = randomUUID()
   wsA.send({ type: 'begin', id: strokeId, point: [0.5, 0.5, 1], pen: { brush: 'round', color: '#000000', width: 4 } })
@@ -1263,6 +1977,180 @@ test('validates profile fields, syncs WS room members on profile update, enriche
 
   const aliceMine = await request<{ reviews: ReviewSummary[] }>(host.origin, '/api/reviews?mine=1', { cookie: aliceCookie })
   assert(aliceMine.data.reviews.some(r => r.mode === 'guess' && r.authorId === aliceRes.data.user.id && r.roomCode === room))
+})
+
+test('filters all admin users before pagination with literal search and current ban status', async t => {
+  const now = new Date('2026-08-13T12:00:00+08:00')
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const dir = await mkdtemp(join(tmpdir(), 'moewdoodle-admin-user-filters-'))
+  const database = join(dir, 'web.sqlite')
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const seed = new Store(database)
+  await seed.createUser('筛选管理员', 'filters_admin', 'test-admin-password', 'admin')
+  await seed.createUser('筛选玩家', 'filters_member', 'test-member-password')
+  seed.close()
+  const expiredId = randomUUID()
+  const permanentId = randomUUID()
+  const temporaryId = randomUUID()
+  const guestId = randomUUID()
+  const db = new DatabaseSync(database)
+  try {
+    const insert = db.prepare(`
+      INSERT INTO accounts(id, name, username, role, createdAt, lastLoginAt, banned, banExpiresAt, banReason)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    const timestamp = now.getTime()
+    insert.run(expiredId, '早期画师_100%', 'archived_artist', 'member', 10, timestamp - 1, 1, timestamp, '旧封禁')
+    insert.run(permanentId, '早期画师_100%', null, 'member', 11, 12, 1, null, '长期封禁')
+    insert.run(temporaryId, '早期画师_100%', null, 'member', 11, 11, 1, timestamp + 1, '临时封禁')
+    insert.run(guestId, '早期画师X100Y', 'archived_guest', 'guest', 11, null, 0, null, null)
+    db.prepare('INSERT INTO account_emails(account, email, verified) VALUES (?, ?, 1)')
+      .run(expiredId, 'archived_artist@example.test')
+    for (let i = 0; i < 502; i++) {
+      insert.run(randomUUID(), `新玩家 ${i}`, null, 'member', 100, null, 0, null, null)
+    }
+  } finally {
+    db.close()
+  }
+
+  const host = await startHost(database, dir)
+  t.after(() => host.close())
+  const admin = await request(host.origin, '/api/auth/login', {
+    body: { username: 'filters_admin', password: 'test-admin-password' },
+  })
+  const member = await request(host.origin, '/api/auth/login', {
+    body: { username: 'filters_member', password: 'test-member-password' },
+  })
+  const cookie = sessionCookie(admin.response)
+  type AdminUserRow = { id: string; role: User['role']; banned: number; banExpiresAt: number | null; banReason: string | null }
+  const users = (query = '') => request<{ users: AdminUserRow[]; total: number }>(host.origin, '/api/admin/users?' + query, { cookie })
+  assert.equal((await request(host.origin, '/api/admin/users', { cookie: sessionCookie(member.response) })).response.status, 403)
+  assert.equal((await request(host.origin, '/api/admin/users')).response.status, 403)
+  assert.equal((await users('limit=101')).response.status, 400)
+  assert.equal((await users('role=moderator')).response.status, 400)
+  const first = (await users()).data
+  assert.equal(first.total, 508)
+  assert.equal(first.users.length, 25)
+  const next = (await users('offset=25')).data
+  assert.equal(next.total, first.total)
+  assert.equal(next.users.length, 25)
+  assert.equal(new Set([...first.users, ...next.users].map(user => user.id)).size, 50)
+  const oldOverview = await request<{ users: AdminUserRow[] }>(host.origin, '/api/admin', { cookie })
+  assert.equal(oldOverview.data.users.length, 500)
+  assert(!oldOverview.data.users.some(user => user.id === expiredId))
+
+  const keyword = encodeURIComponent('早期画师_100%')
+  const literal = (await users(`q=${keyword}&role=member`)).data
+  assert.equal(literal.total, 3)
+  assert.deepEqual(literal.users.map(user => user.id), [temporaryId, permanentId, expiredId])
+  const active = (await users(`q=${keyword}&role=member&ban=active&limit=1&offset=1`)).data
+  assert.equal(active.total, 2)
+  assert.deepEqual(active.users.map(user => user.id), [permanentId])
+  assert.equal(active.users[0].banned, 1)
+  const normal = (await users(`q=${keyword}&ban=normal`)).data
+  assert.equal(normal.total, 1)
+  assert.equal(normal.users[0].id, expiredId)
+  assert.equal(normal.users[0].banned, 0)
+  assert.equal(normal.users[0].banExpiresAt, null)
+  assert.equal(normal.users[0].banReason, null)
+  const lastLogin = (await users(`q=${keyword}&sort=login`)).data
+  assert.deepEqual(lastLogin.users.map(user => user.id), [expiredId, permanentId, temporaryId])
+  for (const q of [expiredId, 'archived_artist', 'archived_artist@example.test']) {
+    const match = (await users(`q=${encodeURIComponent(q)}`)).data
+    assert.deepEqual(match.users.map(user => user.id), [expiredId])
+  }
+  const guests = (await users('role=guest&ban=normal')).data
+  assert.equal(guests.total, 1)
+  assert.deepEqual(guests.users.map(user => user.id), [guestId])
+})
+
+test('filters admin reviews and logs by Beijing date alongside their existing filters', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-08-13T12:00:00+08:00') })
+  const dir = await mkdtemp(join(tmpdir(), 'moewdoodle-admin-period-filters-'))
+  const database = join(dir, 'web.sqlite')
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const seed = new Store(database)
+  const admin = await seed.createUser('日期管理员', 'period_admin', 'test-admin-password', 'admin')
+  const save = (title: string, mode: 'solo' | 'guess') => {
+    const marks: Mark[] = [{
+      id: randomUUID(), owner: admin.id, pen: { brush: 'round', color: '#111111', width: 4 },
+      points: [[0.2, 0.2, 0.8]], complete: true,
+    }]
+    const review = seed.saveReview(title, null, marks, [admin.id], { mode, author: admin.name, authorId: admin.id, submitted: 1 })
+    assert(review)
+    return review.id
+  }
+  const oldTitle = '测试_场 旧记录'
+  const todayTitle = '测试_场 今日'
+  const otherTitle = '测试X场 未匹配'
+  const oldId = save(oldTitle, 'solo')
+  const todayId = save(todayTitle, 'solo')
+  seed.featureReview(save(todayTitle, 'guess'), true)
+  seed.audit(admin.id, 'review-reject', oldTitle)
+  seed.audit(admin.id, 'review-reject', todayTitle)
+  seed.audit(admin.id, 'review-reject-extra', todayTitle)
+  seed.logMatch(oldTitle, 2, 1, 'OLDCODE', null)
+  seed.logMatch(todayTitle, 2, 1, 'TODAYCODE', null)
+  seed.logMatch(otherTitle, 2, 1, 'OTHER', null)
+  seed.close()
+
+  const db = new DatabaseSync(database)
+  try {
+    const boundary = Date.parse('2026-08-13T00:00:00+08:00')
+    const dateReview = db.prepare('UPDATE web_reviews SET createdAt = ? WHERE id = ?')
+    dateReview.run(boundary - 1, oldId)
+    dateReview.run(boundary, todayId)
+    const dateAudit = db.prepare('UPDATE admin_audit SET createdAt = ? WHERE target = ?')
+    dateAudit.run(boundary - 1, oldTitle)
+    dateAudit.run(boundary, todayTitle)
+    const dateMatch = db.prepare('UPDATE match_logs SET createdAt = ? WHERE title = ?')
+    dateMatch.run(boundary - 1, oldTitle)
+    dateMatch.run(boundary, todayTitle)
+  } finally {
+    db.close()
+  }
+
+  const host = await startHost(database, dir)
+  t.after(() => host.close())
+  const login = await request(host.origin, '/api/auth/login', {
+    body: { username: 'period_admin', password: 'test-admin-password' },
+  })
+  const cookie = sessionCookie(login.response)
+  const keyword = encodeURIComponent('测试_场')
+  const reviews = await request<{ reviews: ReviewSummary[]; total: number; pendingCount: number; featuredCount: number }>(
+    host.origin, `/api/admin/reviews?period=today&mode=solo&status=pending&q=${keyword}&limit=1`, { cookie },
+  )
+  assert.equal(reviews.response.status, 200)
+  assert.equal(reviews.data.total, 1)
+  assert.deepEqual(reviews.data.reviews.map(review => review.id), [todayId])
+  assert.equal(reviews.data.pendingCount, 2)
+  assert.equal(reviews.data.featuredCount, 1)
+  const weekly = await request<{ reviews: ReviewSummary[]; total: number }>(
+    host.origin, '/api/admin/reviews?period=week&mode=solo&limit=1&offset=1', { cookie },
+  )
+  assert.equal(weekly.data.total, 2)
+  assert.deepEqual(weekly.data.reviews.map(review => review.id), [oldId])
+  assert.equal((await request(host.origin, '/api/admin/reviews?mode=unknown', { cookie })).response.status, 400)
+
+  const audit = await request<{ entries: AdminAuditEntry[]; total: number }>(
+    host.origin, `/api/admin/audit?period=today&action=review-reject&q=${keyword}`, { cookie },
+  )
+  assert.equal(audit.response.status, 200)
+  assert.equal(audit.data.total, 1)
+  assert.deepEqual(audit.data.entries.map(entry => entry.target), [todayTitle])
+  const matches = await request<{ matches: MatchLogEntry[]; total: number }>(
+    host.origin, `/api/admin/matches?period=today&q=${keyword}`, { cookie },
+  )
+  assert.equal(matches.response.status, 200)
+  assert.equal(matches.data.total, 1)
+  assert.deepEqual(matches.data.matches.map(match => match.title), [todayTitle])
+
+  for (const [list, key] of [['reviews', 'reviews'], ['audit', 'entries'], ['matches', 'matches']]) {
+    const distantPage = await request<Record<string, unknown>>(host.origin, `/api/admin/${list}?offset=10001`, { cookie })
+    assert.equal(distantPage.response.status, 200)
+    assert.equal(distantPage.data.total, 3)
+    assert.deepEqual(distantPage.data[key], [])
+  }
 })
 
 test('exposes admin audit, match logs, review filters, and review-reject without deleting reviews', async t => {
@@ -1347,6 +2235,7 @@ test('exposes admin audit, match logs, review filters, and review-reject without
   ws2.send({ type: 'join', room, password: '' })
   await ws1.event('state', e => e.state.players.length === 2)
   ws1.send({ type: 'start' })
+  await selectRoomWord(ws1)
   await ws1.event('state', e => e.state.phase === 'drawing')
   ws2.send({ type: 'chat', text: '西瓜' })
   await ws2.event('state', e => e.state.phase === 'reveal')
@@ -1385,6 +2274,9 @@ test('safely migrates legacy web_reviews missing authorId column without data lo
   assert.equal(list.data.total, 1)
   assert.equal(list.data.reviews[0].title, '历史精选')
   assert.equal(list.data.reviews[0].authorId, null)
+  assert.equal(list.data.reviews[0].pngDownloads, 0)
+  assert.equal(list.data.reviews[0].pdfDownloads, 0)
+  assert.equal(list.data.reviews[0].activityId, null)
 })
 
 test('blocks same-display-name impostors on legacy authorId=NULL reviews without review_access', async t => {
@@ -1523,6 +2415,7 @@ test('uses updated profile on WS join after pre-join profile update and preserve
 
   // 验证画师在绘画阶段中途离开时，归档复盘仍保留 author 与 authorId
   wsAlice.send({ type: 'start' })
+  await selectRoomWord(wsAlice)
   await wsAlice.event('state', e => e.state.phase === 'drawing')
   const strokeId = randomUUID()
   wsAlice.send({ type: 'begin', id: strokeId, point: [0.5, 0.5, 1], pen: { brush: 'round', color: '#000000', width: 4 } })
@@ -2416,9 +3309,13 @@ test('RoomVoiceClient suppresses teardown InvalidStateError reports and resets m
   }
 })
 
-function rawGet(url: string, headers: Record<string, string> = {}, timeoutMs = 4000) {
+function rawRequest(
+  url: string,
+  { method = 'GET', headers, body, timeoutMs = 4000 }:
+    { method?: string; headers?: Record<string, string>; body?: string; timeoutMs?: number } = {},
+) {
   return new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }>((resolve, reject) => {
-    const req = httpRequest(url, { method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs) }, res => {
+    const req = httpRequest(url, { method, headers, signal: AbortSignal.timeout(timeoutMs) }, res => {
       const chunks: Buffer[] = []
       res.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
       res.on('end', () => resolve({
@@ -2429,8 +3326,12 @@ function rawGet(url: string, headers: Record<string, string> = {}, timeoutMs = 4
       res.on('error', reject)
     })
     req.on('error', reject)
-    req.end()
+    req.end(body)
   })
+}
+
+function rawGet(url: string, headers: Record<string, string> = {}, timeoutMs = 4000) {
+  return rawRequest(url, { headers, timeoutMs })
 }
 
 test('F29: configures SQLite WAL/PRAGMAs/indexes and performs bounded pruneExpired & isSessionActive checks', async t => {
@@ -2867,9 +3768,9 @@ test('F29: sendRaw enforces two-tier WS backpressure and Rooms evicts idle rooms
   }
 })
 
-test('F30: validates expanded vote and host-mute schemas with backward compatibility', () => {
+test('F30: validates expanded votes, direct moderation and choice schemas with backward compatibility', () => {
   const targetId = randomUUID()
-  const allKinds: VoteKind[] = ['skip', 'restart', 'kick', 'mute', 'unmute', 'reroll', 'end']
+  const allKinds: VoteKind[] = ['skip', 'restart', 'kick', 'mute', 'unmute', 'reroll', 'end', 'wordbank']
   for (const kind of allKinds) {
     assert.equal(voteKindSchema.parse(kind), kind)
     assert.equal(commandSchema.parse({ type: 'vote', action: kind, target: targetId }).action, kind)
@@ -2884,6 +3785,9 @@ test('F30: validates expanded vote and host-mute schemas with backward compatibi
   assert.throws(() => commandSchema.parse({ type: 'vote', action: 'bogus-action' }))
   assert.throws(() => commandSchema.parse({ type: 'host-mute', target: 'not-a-uuid', muted: true }))
   assert.throws(() => commandSchema.parse({ type: 'host-mute', target: targetId, muted: 'yes' }))
+  assert.doesNotThrow(() => commandSchema.parse({ type: 'choose', index: 3 }))
+  assert.throws(() => commandSchema.parse({ type: 'choose', index: 4 }))
+  assert.throws(() => commandSchema.parse({ type: 'host-kick', target: 'not-a-uuid' }))
 })
 
 test('F30: enforces vote mute/unmute, host-mute, strict muted boolean, chat/guess block, and voice mute', { timeout: 9000 }, async t => {
@@ -2957,6 +3861,7 @@ test('F30: enforces vote mute/unmute, host-mute, strict muted boolean, chat/gues
 
   // Start match: muted p3 sending exact answer must be blocked (no score, no reveal, no guess-feedback)
   ws1.send({ type: 'start' })
+  await selectRoomWord(ws1)
   const drawState = await ws1.event('state', e => e.state.phase === 'drawing')
   const answer = drawState.state.prompt!
   ws3.send({ type: 'chat', text: answer })
@@ -2987,6 +3892,7 @@ test('F30: enforces vote mute/unmute, host-mute, strict muted boolean, chat/gues
 })
 
 test('F30: handles vote reroll (drawing & choosing), vote end with match_logs, and disconnect quorum recalculation', { timeout: 9000 }, async t => {
+  t.mock.timers.enable({ apis: ['Date'] })
   const token = 'setup-secret-token-for-testing-24chars'
   const host = await startHost(':memory:', 'dist/site', { setupToken: token })
   t.after(() => host.close())
@@ -3023,6 +3929,7 @@ test('F30: handles vote reroll (drawing & choosing), vote end with match_logs, a
   assert((await ws1.event('error')).message)
 
   ws1.send({ type: 'start' })
+  await selectRoomWord(ws1)
   const d1 = await ws1.event('state', e => e.state.phase === 'drawing')
   const d2 = await ws2.event('state', e => e.state.phase === 'drawing')
   const d3 = await ws3.event('state', e => e.state.phase === 'drawing')
@@ -3042,15 +3949,21 @@ test('F30: handles vote reroll (drawing & choosing), vote end with match_logs, a
   const rerollProgress = await ws1.event('state', e => e.state.vote?.kind === 'reroll')
   assert.equal(rerollProgress.state.vote?.targetId, undefined)
   voters[1].send({ type: 'vote', action: 'reroll' })
+  const rerollReveal = await artistWs.event('state', e => e.state.phase === 'reveal')
+  assert.equal(rerollReveal.state.reveal?.answer, oldPrompt)
+  t.mock.timers.setTime(rerollReveal.state.deadline!)
   const cleared = await ws1.event('board', e => e.marks.length === 0)
   assert.deepEqual(cleared.marks, [])
+  await selectRoomWord(artistWs)
   const rerolled = await artistWs.event('state', e => e.state.phase === 'drawing' && e.state.prompt !== oldPrompt)
   assert.equal(rerolled.state.round, 1)
   assert.notEqual(rerolled.state.prompt, oldPrompt)
 
-  // Majority end transitions immediately to finished and records match log
+  // Majority end reveals the current answer and records the match after the result timer.
   ws1.send({ type: 'vote', action: 'end' })
   ws2.send({ type: 'vote', action: 'end' })
+  const endReveal = await ws1.event('state', e => e.state.phase === 'reveal' && e.state.prompt !== oldPrompt)
+  t.mock.timers.setTime(endReveal.state.deadline!)
   const finished = await ws1.event('state', e => e.state.phase === 'finished')
   assert.equal(finished.state.phase, 'finished')
   assert.equal(finished.state.artist, null)
@@ -3085,7 +3998,7 @@ test('F30: handles vote reroll (drawing & choosing), vote end with match_logs, a
   const cArtistWs = cArtistId === p1.user.id ? cw1 : cArtistId === p2.user.id ? cw2 : cw3
   const cArtistState = cArtistId === p1.user.id ? c1 : cArtistId === p2.user.id ? c2 : c3
   const oldChoices = cArtistState.state.choices!
-  assert.equal(oldChoices.length, 3)
+  assert.equal(oldChoices.length, 4)
 
   const cVoters = [cw1, cw2, cw3].filter(w => w !== cArtistWs)
   cVoters[0].send({ type: 'vote', action: 'reroll' })
@@ -3095,7 +4008,7 @@ test('F30: handles vote reroll (drawing & choosing), vote end with match_logs, a
     e => e.state.phase === 'choosing' && JSON.stringify(e.state.choices) !== JSON.stringify(oldChoices),
   )
   assert.equal(rerolledChoose.state.round, 1)
-  assert.equal(rerolledChoose.state.choices?.length, 3)
+  assert.equal(rerolledChoose.state.choices?.length, 4)
 
   // 3. Peer disconnect recalculates vote quorum without hanging + target leave cancels targeted vote
   const room3 = (await request<{ room: RoomSummary }>(host.origin, '/api/rooms', {

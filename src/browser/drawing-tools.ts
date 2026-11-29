@@ -1,13 +1,14 @@
 import { legacyBrush } from '../shared/legacy-strokes.js'
 import { brushes, type Pen } from '../shared/protocol.js'
-import { drawStroke } from './brushes.js'
+import { drawStroke, penInkOpacity } from './brushes.js'
 import type { DrawingCanvas } from './canvas.js'
 
-type BrushOptions = Pick<Pen, 'width'> & { opacity: number; pressure: boolean; smoothing?: number }
+type BrushOptions = Pick<Pen, 'width' | 'smoothing' | 'strength'> & { opacity: number; pressure: boolean }
 interface Settings {
   brush?: Pen['brush']
   color?: string
   palette: string[]
+  recentColors: string[]
   paletteVersion?: number
   shortcuts: boolean
   options: Partial<Record<Pen['brush'], BrushOptions>>
@@ -15,6 +16,7 @@ interface Settings {
 
 const storageKey = 'moew-drawing-tools'
 const colorPattern = /^#[0-9a-f]{6}$/i
+const recentColorLabels = ['上个颜色', '上上个颜色']
 export const defaultPalette = [
   '#152633', '#4b5563', '#9ca3af', '#ffffff',
   '#d84543', '#f4943c', '#f1cb47', '#84cc16',
@@ -48,6 +50,7 @@ const brushDefaults: Record<Pen['brush'], BrushOptions> = {
   crayon: { width: 9, opacity: 0.9, pressure: true },
   calligraphy: { width: 10, opacity: 1, pressure: true },
   pixel: { width: 10, opacity: 1, pressure: false },
+  fountain: { width: 7, opacity: 1, pressure: true },
   eraser: { width: 16, opacity: 1, pressure: true },
   fill: { width: 1, opacity: 1, pressure: false },
 }
@@ -63,8 +66,13 @@ const brushSvgs: Record<Pen['brush'], string> = {
   crayon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l2-6 9.5-9.5 4 4L10 18l-6 2z"/><path d="M13.5 6.5l4 4"/></svg>',
   calligraphy: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 4c-4.5 1-8.5 5-11 10l-3 5 5-3c5-2.5 9-6.5 10-11z"/></svg>',
   pixel: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="6" height="6"/><rect x="10" y="10" width="6" height="6"/><rect x="14" y="4" width="6" height="6"/><rect x="4" y="14" width="6" height="6"/></svg>',
+  fountain: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m16.5 3.5 4 4-4 4-4-4 4-4zM13.2 8.2 7 10l-3.5 10.5L14 17l1.8-6.2M3.5 20.5l6.2-6.2"/><circle cx="11" cy="13" r="1"/></svg>',
   eraser: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 19h12"/><path d="M4.5 14.5l7.5-7.5 5.5 5.5-5 5H7l-2.5-3z"/></svg>',
   fill: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12l7-7 6 6-7 7-6-6z"/><path d="M18.5 14.5s2 2.2 2 3.5a2 2 0 1 1-4 0c0-1.3 2-3.5 2-3.5z"/></svg>',
+}
+
+export function brushIcon(kind: Pen['brush']): string {
+  return brushSvgs[kind]
 }
 
 const toolSvgs = {
@@ -94,7 +102,7 @@ export function legacyDrawingPreference(key: string): string | null {
 }
 
 function readSettings(): Settings {
-  const initial: Settings = { palette: defaultPalette.slice(), paletteVersion: 2, shortcuts: true, options: {} }
+  const initial: Settings = { palette: defaultPalette.slice(), recentColors: [], paletteVersion: 2, shortcuts: true, options: {} }
   try {
     const parsed = JSON.parse(localStorage.getItem(storageKey) ?? 'null') as Partial<Settings> | null
     if (!parsed || typeof parsed !== 'object') {
@@ -109,7 +117,7 @@ function readSettings(): Settings {
       return initial
     }
     if (typeof parsed.brush === 'string' && Object.hasOwn(brushes, parsed.brush)) initial.brush = parsed.brush
-    if (typeof parsed.color === 'string' && colorPattern.test(parsed.color)) initial.color = parsed.color
+    if (typeof parsed.color === 'string' && colorPattern.test(parsed.color)) initial.color = parsed.color.toLowerCase()
     if (typeof parsed.shortcuts === 'boolean') initial.shortcuts = parsed.shortcuts
     if (Array.isArray(parsed.palette)) {
       const clean = parsed.palette.filter(color => typeof color === 'string' && colorPattern.test(color)).slice(0, 24)
@@ -118,6 +126,16 @@ function readSettings(): Settings {
         if (!merged.some(m => m.toLowerCase() === c.toLowerCase())) merged.push(c)
       }
       initial.palette = merged.slice(0, 24)
+    }
+    if (Array.isArray(parsed.recentColors)) {
+      const recentColors = new Set<string>()
+      for (const value of parsed.recentColors) {
+        if (typeof value !== 'string' || !colorPattern.test(value)) continue
+        const swatch = value.toLowerCase()
+        if (swatch !== initial.color) recentColors.add(swatch)
+        if (recentColors.size === recentColorLabels.length) break
+      }
+      initial.recentColors = [...recentColors]
     }
     for (const name of Object.keys(brushes) as Pen['brush'][]) {
       const options = parsed.options?.[name]
@@ -128,6 +146,7 @@ function readSettings(): Settings {
         opacity: typeof options.opacity === 'number' && options.opacity >= 0.05 && options.opacity <= 1 ? options.opacity : defaults.opacity,
         pressure: typeof options.pressure === 'boolean' ? options.pressure : defaults.pressure,
         smoothing: typeof options.smoothing === 'number' && options.smoothing >= 0 && options.smoothing <= 1 ? options.smoothing : 1,
+        strength: typeof options.strength === 'number' && options.strength >= 0 && options.strength <= 1 ? options.strength : 1,
       }
     }
   } catch { /* 浏览器可能禁用存储。 */ }
@@ -158,7 +177,7 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
     control.type = 'button'
     control.className = 'has-tip'
     control.dataset.tip = label
-    control.innerHTML = brushSvgs[kind]
+    control.innerHTML = brushIcon(kind)
     control.setAttribute('aria-label', label)
     control.addEventListener('click', () => selectBrush(kind))
     ;(coreBrushes.has(kind) ? icons : moreIcons).append(control)
@@ -174,6 +193,7 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
       <legend class="drawing-fieldset-label">画笔参数</legend>
       <div class="drawing-tool-row">
         <label>不透明度 <input data-opacity type="range" min="5" max="100" value="100"><output data-opacity-value>100%</output></label>
+        <label>力度 <input data-strength type="range" min="0" max="100" value="100"><output data-strength-value>100%</output></label>
         <label>平滑度 <input data-smoothing type="range" min="0" max="100" value="100"></label>
         <label><input data-pressure type="checkbox"> 压感</label>
         <button type="button" data-reset-brush>重置笔刷</button>
@@ -185,19 +205,30 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
       <div class="drawing-tool-row">
         <button type="button" data-save-color>收藏当前色</button>
         <button type="button" data-remove-color>移除当前色</button>
-        <small data-palette-status class="muted" aria-live="polite"></small>
       </div>
     </fieldset>`
   icons.closest('.tools')!.after(panel)
 
   const opacity = panel.querySelector<HTMLInputElement>('[data-opacity]')!
   const opacityValue = panel.querySelector<HTMLOutputElement>('[data-opacity-value]')!
+  const strength = panel.querySelector<HTMLInputElement>('[data-strength]')!
+  const strengthValue = panel.querySelector<HTMLOutputElement>('[data-strength-value]')!
   const smoothing = panel.querySelector<HTMLInputElement>('[data-smoothing]')!
   const pressure = panel.querySelector<HTMLInputElement>('[data-pressure]')!
   const saveColor = panel.querySelector<HTMLButtonElement>('[data-save-color]')!
   const removeColor = panel.querySelector<HTMLButtonElement>('[data-remove-color]')!
-  const paletteStatus = panel.querySelector<HTMLElement>('[data-palette-status]')
   const fieldset = panel.querySelector('fieldset')!
+  const recentColorButtons = recentColorLabels.map(label => {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'recent-color has-tip'
+    button.dataset.recentColor = label
+    button.setAttribute('aria-label', label)
+    button.addEventListener('click', () => {
+      if (button.value) selectColor(button.value)
+    })
+    return button
+  })
   const preview = panel.querySelector<HTMLCanvasElement>('[data-brush-preview]')!
   const caption = panel.querySelector<HTMLElement>('[data-brush-caption]')!
   const sample = Array.from({ length: 47 }, (_, index): [number, number, number] => {
@@ -215,7 +246,7 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
     if (!context) return
     context.clearRect(0, 0, preview.width, preview.height)
     if (pen.brush === 'fill') {
-      context.globalAlpha = pen.opacity ?? 1
+      context.globalAlpha = penInkOpacity(pen)
       context.fillStyle = pen.color
       context.fillRect(28, 16, preview.width - 56, 52)
       context.globalAlpha = 1
@@ -242,30 +273,24 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
 
   function markSelectedColor() {
     const current = color.value.toLowerCase()
+    for (const [index, button] of recentColorButtons.entries()) {
+      const swatch = settings.recentColors[index] ?? ''
+      button.value = swatch
+      button.style.backgroundColor = swatch || 'transparent'
+      button.dataset.tip = swatch ? `${recentColorLabels[index]} · ${swatch}` : recentColorLabels[index]
+    }
     for (const swatch of quickPalette.querySelectorAll('button')) {
-      swatch.setAttribute('aria-pressed', String(swatch.value.toLowerCase() === current))
+      swatch.disabled = fieldset.disabled || !swatch.value
+      if (!swatch.dataset.recentColor) swatch.setAttribute('aria-pressed', String(swatch.value.toLowerCase() === current))
     }
     const exists = settings.palette.some(item => item.toLowerCase() === current)
     const isDefault = isDefaultPaletteColor(current)
     saveColor.disabled = settings.palette.length >= 24 || exists
     removeColor.disabled = settings.palette.length <= 1 || !exists || isDefault
-    if (isDefault) {
-      removeColor.title = '默认颜色不可移除'
-      removeColor.setAttribute('aria-label', '移除当前色（默认颜色不可移除）')
-      if (paletteStatus) paletteStatus.textContent = '默认颜色不可移除'
-    } else if (!exists) {
-      removeColor.title = '当前颜色不在色板中'
-      removeColor.setAttribute('aria-label', '移除当前色（当前颜色不在色板中）')
-      if (paletteStatus) paletteStatus.textContent = ''
-    } else {
-      removeColor.title = '移除当前自定义颜色'
-      removeColor.setAttribute('aria-label', '移除当前自定义颜色')
-      if (paletteStatus) paletteStatus.textContent = ''
-    }
   }
 
   function drawPalette() {
-    quickPalette.replaceChildren(...settings.palette.map(swatch => {
+    const swatches = settings.palette.map(swatch => {
       const item = document.createElement('button')
       item.type = 'button'
       item.className = 'has-tip'
@@ -273,22 +298,35 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
       item.value = swatch
       item.style.backgroundColor = swatch
       item.setAttribute('aria-label', '颜色 ' + swatch)
-      item.addEventListener('click', () => {
-        color.value = swatch
-        if (selected === 'eraser') selectBrush(lastPaintBrush)
-        else updatePen()
-      })
+      item.addEventListener('click', () => selectColor(swatch))
       return item
-    }))
+    })
+    quickPalette.replaceChildren(...recentColorButtons, ...swatches)
     markSelectedColor()
   }
 
+  function selectColor(value: string) {
+    color.value = value
+    if (selected === 'eraser') selectBrush(lastPaintBrush)
+    else updatePen()
+  }
+
   function updatePen() {
-    const options = { width: Number(width.value), opacity: Number(opacity.value) / 100, pressure: pressure.checked, smoothing: Number(smoothing.value) / 100 }
+    const options = {
+      width: Number(width.value), opacity: Number(opacity.value) / 100, strength: Number(strength.value) / 100,
+      pressure: pressure.checked, smoothing: Number(smoothing.value) / 100,
+    }
     settings.options[selected] = options
     settings.brush = selected
-    settings.color = color.value
+    const current = color.value.toLowerCase()
+    if (settings.color && current !== settings.color) {
+      settings.recentColors = [settings.color, ...settings.recentColors]
+        .filter(swatch => swatch !== current).slice(0, recentColorLabels.length)
+    }
+    settings.color = current
     opacityValue.value = opacity.value + '%'
+    strengthValue.value = strength.value + '%'
+    strength.setAttribute('aria-valuetext', strengthValue.value)
     widthOutput.value = width.value
     width.setAttribute('aria-valuetext', width.value + ' 像素')
     markSelectedColor()
@@ -308,6 +346,7 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
     const options = settings.options[name] ?? brushDefaults[name]
     width.value = String(options.width)
     opacity.value = String(Math.round(options.opacity * 100))
+    strength.value = String(Math.round((options.strength ?? 1) * 100))
     pressure.checked = options.pressure
     smoothing.value = String(Math.round((options.smoothing ?? 1) * 100))
     smoothing.disabled = name === 'fill'
@@ -317,22 +356,20 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
   }
 
   color.value = settings.color ?? color.value
+  settings.color = color.value.toLowerCase()
+  settings.recentColors = settings.recentColors.filter(swatch => swatch !== settings.color)
   painter.setShortcutsEnabled(settings.shortcuts)
   drawPalette()
   selectBrush(selected)
 
-  for (const control of [color, width, opacity, pressure, smoothing]) control.addEventListener('input', updatePen)
-  color.addEventListener('input', () => {
-    if (selected === 'eraser') selectBrush(lastPaintBrush)
-  })
+  for (const control of [width, opacity, strength, pressure, smoothing]) control.addEventListener('input', updatePen)
+  color.addEventListener('input', () => selectColor(color.value))
   pick.addEventListener('click', () => {
     const active = pick.getAttribute('aria-pressed') === 'true'
     pick.setAttribute('aria-pressed', String(!active))
     painter.pickColor(value => {
       pick.setAttribute('aria-pressed', 'false')
-      color.value = value
-      if (selected === 'eraser') selectBrush(lastPaintBrush)
-      else updatePen()
+      selectColor(value)
     })
   })
   saveColor.addEventListener('click', () => {
@@ -378,8 +415,34 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
     selectBrush(keys[key as keyof typeof keys])
   })
 
+  function mountShortcutTools(kind: 'brush' | 'color', container: HTMLElement) {
+    const controls = kind === 'brush'
+      ? [icons, moreBrushes, width.closest('label')!, panel]
+      : [quickPalette.closest('.palette-row')!, saveColor.closest('.drawing-tool-row')!]
+    // 现有控件带着事件与状态一起移动，关闭时回到原工具面板。
+    const placeholders = controls.map(control => {
+      const placeholder = document.createComment('')
+      control.before(placeholder)
+      container.append(control)
+      return placeholder
+    })
+    const wasOpen = panel.open
+    if (kind === 'brush') {
+      panel.open = true
+      drawPreview()
+    }
+    return () => {
+      placeholders.forEach((placeholder, index) => placeholder.replaceWith(controls[index]))
+      if (kind === 'brush') panel.open = wasOpen
+    }
+  }
+
   return {
     selectBrush,
+    selectColor,
+    getPen: () => pen,
+    getPreviousColor: (): string | undefined => settings.recentColors[0],
+    mountShortcutTools,
     getShortcutsEnabled: () => settings.shortcuts,
     setShortcutsEnabled(enabled: boolean) {
       settings.shortcuts = enabled
@@ -389,7 +452,7 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
     setEnabled(enabled: boolean) {
       fieldset.disabled = !enabled
       for (const control of brushButtons.values()) control.disabled = !enabled
-      for (const swatch of quickPalette.querySelectorAll('button')) swatch.disabled = !enabled
+      markSelectedColor()
       if (!enabled) pick.setAttribute('aria-pressed', 'false')
       width.disabled = !enabled || selected === 'fill'
     },

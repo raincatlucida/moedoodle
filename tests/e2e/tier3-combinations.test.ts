@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { after, before, describe, test } from 'node:test'
+import { formatAdminActionLabel, serializeCsvRows, serializeJsonRows } from '../../src/browser/admin.js'
+import { filterPublicRooms, paginateRooms } from '../../src/browser/main.js'
+import type { RoomSummary } from '../../src/shared/protocol.js'
 import {
   createClient,
   fetchServedSite,
@@ -372,7 +375,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
       colorInput.value = '#334455'
       colorInput.dispatchEvent({ type: 'input' })
       removeBtn.click()
-      assert.equal((elems.get('quick-palette') as { children: unknown[] }).children.length, 16)
+      assert.equal((elems.get('quick-palette') as { children: unknown[] }).children.slice(2).length, 16)
     })
   })
 
@@ -466,7 +469,8 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
       ]) {
         assert(bundle.allJs.includes(token), `missing ${token} in served SPA bundle`)
       }
-      assert(/colSpan\s*=\s*10\b/.test(bundle.allJs))
+      assert(bundle.allJs.includes('admin-users-table') && bundle.allJs.includes('暂无匹配成员'))
+      assert.match(bundle.css, /\.admin-card-table tbody tr\s*\{[^}]*display:\s*grid\b/)
     })
 
     test('T3.20 (F12+F13+F19) served SPA wires replay-remix, replay-submit guard, user-link avatar sync, and selectBrush', () => {
@@ -494,6 +498,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
       ws2.send({ type: 'join', room: room.data.room.id, password: '' })
       await ws1.waitFor('state', e => e.state.players.length === 2)
       ws1.send({ type: 'start' })
+      await ws1.selectWord()
       const drawState = await ws1.waitFor('state', e => e.state.phase === 'drawing')
 
       const guesserWs = drawState.state.artist === (await p1.get<{ user: { id: string } }>('/api/me')).data.user.id ? ws2 : ws1
@@ -540,7 +545,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
 
     test('T3.23 (F23+Rooms) lobby #rooms-pagination contracts integrate with multi-page room creation & closing', async t => {
       assert.match(bundle.html, /id="rooms"[\s\S]*id="rooms-pagination"/)
-      assert(bundle.allJs.includes('rooms-pagination'))
+      assert.match(bundle.html, /id="join-rooms"[\s\S]*id="join-rooms-pagination"/)
       assert(/[.#]rooms-pagination\b/.test(bundle.css))
 
       const roomHost = await startE2EHost({}, t)
@@ -557,12 +562,19 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
         createdIds.push(r1.data.room.id, r2.data.room.id)
       }
       await u1.post('/api/rooms', { title: '私密房间', mode: 'together', visibility: 'invite' })
-      assert.equal((await admin.get<{ rooms: unknown[] }>('/api/rooms')).data.rooms.length, 10)
+      const { rooms } = (await admin.get<{ rooms: RoomSummary[] }>('/api/rooms')).data
+      const lastPage = paginateRooms(rooms, 1)
+      assert.equal(lastPage.total, 10)
+      assert.equal(lastPage.totalPages, 2)
+      assert.equal(lastPage.items.length, 4)
+      assert.equal(paginateRooms(filterPublicRooms(rooms, '房间B', 'guess', true), 1).items.length, 5)
 
       for (const id of createdIds.slice(0, 8)) {
-        await admin.post('/api/admin/action', { type: 'room-close', id })
+        assert.equal((await admin.post('/api/admin/action', { type: 'room-close', id })).status, 200)
       }
-      assert.equal((await admin.get<{ rooms: unknown[] }>('/api/rooms')).data.rooms.length, 2)
+      const { rooms: remaining } = (await admin.get<{ rooms: RoomSummary[] }>('/api/rooms')).data
+      assert.deepEqual(paginateRooms(remaining, lastPage.page), { items: remaining, page: 0, totalPages: 1, total: 2 })
+      assert.deepEqual(filterPublicRooms(remaining, '房间B', 'guess', true).map(room => room.id), [createdIds[9]])
     })
 
     test('T3.24 (F24+F10+F8) Shift-constrained stroke + zoom/resetView + high-res downloadMarksPng + undo/redo', async () => {
@@ -623,7 +635,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
 
     test('T3.26 (F26+F7) Admin audit/matches search + review status summary + CSV/JSON export contracts', async t => {
       assert(bundle.allJs.includes('admin/audit') && bundle.allJs.includes('admin/matches'))
-      assert(bundle.allJs.includes('moewdoodle-audit.csv') && bundle.allJs.includes('moewdoodle-matches.json'))
+      assert(bundle.allJs.includes('导出 CSV') && bundle.allJs.includes('导出 JSON'))
 
       const hostEnv = await startE2EHost({}, t)
       const admin = createClient(hostEnv.origin)
@@ -637,7 +649,11 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
 
       const audit = await admin.get<{ entries: AdminAuditEntryDto[]; total: number }>('/api/admin/audit?q=review-reject')
       assert.equal(audit.status, 200)
-      assert(audit.data.entries.some(e => e.action === 'review-reject' && e.target === String(sub.data.review.id)))
+      const rejected = audit.data.entries.find(e => e.action === 'review-reject' && e.target === String(sub.data.review.id))
+      assert(rejected)
+      const csv = serializeCsvRows([['操作人 ID', '动作', '目标'], [rejected.actor, formatAdminActionLabel(rejected.action), rejected.target ?? '']])
+      assert.equal(csv, `\uFEFF"操作人 ID","动作","目标"\n"${rejected.actor}","驳回投稿","${sub.data.review.id}"`)
+      assert.deepEqual(JSON.parse(serializeJsonRows(audit.data.entries)), audit.data.entries)
       const revSummary = await admin.get<{ pendingCount: number; featuredCount: number }>('/api/admin/reviews?status=all')
       assert.equal(revSummary.data.pendingCount, 0)
     })
@@ -757,6 +773,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
 
       // Start match, capture initial word, reroll to a fresh word
       ws1.send({ type: 'start' })
+      await ws1.selectWord()
       const s1 = await ws1.waitFor('state', e => e.state.phase === 'drawing')
       const s2 = await ws2.waitFor('state', e => e.state.phase === 'drawing')
       const s3 = await ws3.waitFor('state', e => e.state.phase === 'drawing')
@@ -766,6 +783,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
       const nonArtists = [ws1, ws2, ws3].filter(w => w !== artistWs)
       nonArtists[0].send({ type: 'vote', action: 'reroll' })
       nonArtists[1].send({ type: 'vote', action: 'reroll' })
+      await artistWs.selectWord(1, 7000)
       const rerolled = await artistWs.waitFor(
         'state',
         e => e.state.phase === 'drawing' && Boolean(e.state.prompt) && e.state.prompt !== oldWord,
@@ -784,7 +802,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
       // Majority vote end -> finished -> match log recorded
       ws1.send({ type: 'vote', action: 'end' })
       ws2.send({ type: 'vote', action: 'end' })
-      await ws1.waitFor('state', e => e.state.phase === 'finished')
+      await ws1.waitFor('state', e => e.state.phase === 'finished', 7000)
       const matches = await admin.get<{ matches: MatchLogEntryDto[] }>('/api/admin/matches?limit=10')
       assert(matches.data.matches.some(m => m.roomCode === room.data.room.id))
     })

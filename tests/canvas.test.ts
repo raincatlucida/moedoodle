@@ -77,6 +77,7 @@ interface Poly {
 }
 
 class MockPath2D {
+  static arcCalls = 0
   subpaths: Poly[] = []
   private current: [number, number][] = []
   private cx = 0
@@ -97,6 +98,7 @@ class MockPath2D {
   }
 
   arc(x: number, y: number, r: number, start: number, end: number, ccw = false) {
+    MockPath2D.arcCalls++
     const steps = 12
     const sweep = ccw
       ? (end > start ? end - start - Math.PI * 2 : end - start)
@@ -545,6 +547,8 @@ class MockElement {
     }
     makeChild('input', 'data-opacity', '100')
     makeChild('output', 'data-opacity-value', '100%')
+    makeChild('input', 'data-strength', '100')
+    makeChild('output', 'data-strength-value', '100%')
     makeChild('input', 'data-smoothing', '100')
     makeChild('input', 'data-pressure')
     makeChild('button', 'data-reset-brush')
@@ -554,7 +558,6 @@ class MockElement {
     makeChild('figcaption', 'data-brush-caption')
     makeChild('button', 'data-save-color')
     makeChild('button', 'data-remove-color')
-    makeChild('small', 'data-palette-status')
     this.append(fieldset)
   }
 
@@ -994,6 +997,97 @@ test('Feature #17: touch draws with 0ms provisional ink, cancels cleanly on 2nd 
   assert.ok(snap[0].points.length >= 90)
 })
 
+test('new remote watercolor samples render only the changed part of an active stroke', t => {
+  const env = installDomEnv(t)
+  const canvas = new MockCanvas()
+  const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, () => true)
+  const points: Mark['points'] = Array.from({ length: 160 }, (_, index) => [0.1 + index * 0.004, 0.4, 0.7])
+  painter.accept({ type: 'mark', mark: {
+    id: 'remote-watercolor', owner: 'peer', pen: { brush: 'watercolor', color: '#315291', width: 7, smoothing: 0.75 },
+    points, complete: false,
+  } })
+  env.flushRaf()
+  const before = MockPath2D.arcCalls
+  painter.accept({ type: 'points', id: 'remote-watercolor', points: [[0.74, 0.4, 0.65]] })
+  env.flushRaf()
+  const newArcs = MockPath2D.arcCalls - before
+  assert.ok(newArcs > 0 && newArcs < 40, `single remote point painted ${newArcs} watercolor dabs`)
+})
+
+test('later remote ink stays above an active local stroke in server draw order', t => {
+  const env = installDomEnv(t, { pixelBacked: true })
+  const canvas = new MockCanvas(true)
+  const commands: Command[] = []
+  const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, command => { commands.push(command); return true })
+  painter.setEnabled(true)
+  painter.setPen({ brush: 'round', color: '#d84543', width: 20 })
+  canvas.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 1, clientX: 400, clientY: 300 }) as unknown as { type: string })
+  const local = commands.find(command => command.type === 'begin')!
+  painter.accept({ type: 'mark', mark: { id: local.id, owner: 'self', pen: local.pen, points: [local.point], complete: false } })
+  painter.accept({ type: 'mark', mark: {
+    id: 'later-remote', owner: 'peer', pen: { brush: 'round', color: '#2783be', width: 20 },
+    points: [[0.5, 0.5, 1]], complete: true,
+  } })
+  env.flushRaf()
+  assert.deepEqual([...canvas.ctx!.getImageData(800, 600, 1, 1).data], [0x27, 0x83, 0xbe, 0xff])
+  canvas.dispatchEvent(makePointerEvent('pointercancel', { pointerId: 1, clientX: 400, clientY: 300 }) as unknown as { type: string })
+})
+
+test('large PNG exports yield and keep the board snapshot captured when requested', async t => {
+  const env = installDomEnv(t, { pixelBacked: true })
+  const marks: Mark[] = Array.from({ length: 81 }, (_, index) => ({
+    id: String(index), owner: '', pen: { brush: 'round', color: '#152633', width: 8 },
+    points: [[0.5, 0.5, 1]], complete: true,
+  }))
+  let downloads = 0
+  const exported = downloadMarksPng(marks, '批量导出', '#65a4c9', () => { downloads++ })
+  assert.equal(downloads, 0)
+  marks.length = 0
+  await exported
+  assert.equal(downloads, 1)
+  const pixels = env.createdCanvases.at(-1)!.ctx!
+  assert.deepEqual([...pixels.getImageData(800, 600, 1, 1).data], [0x15, 0x26, 0x33, 0xff])
+  assert.deepEqual([...pixels.getImageData(0, 0, 1, 1).data], [0x65, 0xa4, 0xc9, 0xff])
+})
+
+test('hidden boards release backing canvases while custom paper remains available for picking and export', async t => {
+  const env = installDomEnv(t, { pixelBacked: true })
+  const canvas = new MockCanvas(true)
+  const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, () => true)
+  painter.setActive(false)
+  painter.setLocal(true)
+  painter.setEnabled(true)
+  painter.setPaperColor('#65A4C9')
+  painter.loadBoard([{
+    id: 'persisted-studio-stroke', owner: '', pen: { brush: 'round', color: '#123456', width: 6 },
+    points: [[0.7, 0.7, 1]], complete: true,
+  }])
+  env.flushRaf()
+  assert.equal(canvas.width, 0)
+  assert.equal(env.createdCanvases.length, 0)
+  assert.equal(painter.snapshot().length, 1)
+
+  painter.setActive(true)
+  env.flushRaf()
+  const settled = env.createdCanvases[0]
+  assert.equal(canvas.width, 1600)
+  assert.equal(settled.width, 1600)
+  let sampled = ''
+  painter.pickColor(color => { sampled = color })
+  canvas.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 1, clientX: 100, clientY: 100 }) as unknown as { type: string })
+  assert.equal(painter.getPaperColor(), '#65a4c9')
+  assert.equal(sampled, '#65a4c9')
+  await painter.exportPng()
+  assert.deepEqual([...env.createdCanvases.at(-1)!.ctx!.getImageData(0, 0, 1, 1).data], [0x65, 0xa4, 0xc9, 0xff])
+  await painter.exportPng('white')
+  assert.deepEqual([...env.createdCanvases.at(-1)!.ctx!.getImageData(0, 0, 1, 1).data], [255, 255, 255, 255])
+
+  painter.setActive(false)
+  assert.equal(settled.width, 0)
+  assert.equal(canvas.width, 0)
+  assert.equal(painter.snapshot().length, 1)
+})
+
 test('Feature #17: LiveStrokeBuffer renders long active strokes incrementally in O(1) per move', t => {
   const env = installDomEnv(t)
   const targetCanvas = env.docObj.createElement('canvas') as MockCanvas
@@ -1001,7 +1095,7 @@ test('Feature #17: LiveStrokeBuffer renders long active strokes incrementally in
   targetCanvas.height = 1200
   const targetCtx = targetCanvas.getContext('2d', { willReadFrequently: false })!
 
-  for (const brush of ['round', 'marker', 'spray', 'crayon', 'pencil'] as const) {
+  for (const brush of ['round', 'marker', 'spray', 'crayon', 'pencil', 'fountain'] as const) {
     const live = new LiveStrokeBuffer()
     const mark: Mark = {
       id: `live-${brush}`,
@@ -1028,6 +1122,34 @@ test('Feature #17: LiveStrokeBuffer renders long active strokes incrementally in
     const lateAvg = perMoveCalls.slice(120).reduce((a, b) => a + b, 0) / 30
     assert.ok(lateAvg <= Math.max(earlyMax * 1.5, 12), `Expected O(1) incremental calls for ${brush}, got earlyMax=${earlyMax}, lateAvg=${lateAvg}`)
   }
+})
+
+test('full workspace keeps normalized board positions and pans to edges at 100%', t => {
+  const env = installDomEnv(t)
+  const stage = new MockElement('div')
+  stage.bounds = { left: 100, top: 50, width: 1200, height: 500, right: 1300, bottom: 550 }
+  const canvas = new MockCanvas()
+  stage.append(canvas)
+  const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, () => true)
+  painter.setLocal(true)
+  painter.setEnabled(true)
+  env.flushRaf()
+
+  const pointer = (type: string, clientX: number, clientY: number) => {
+    canvas.dispatchEvent(makePointerEvent(type, { clientX, clientY }) as unknown as { type: string })
+  }
+  pointer('pointerdown', 115, 65)
+  pointer('pointerup', 115, 65)
+  assert.deepEqual(painter.snapshot()[0].points[0].slice(0, 2), [0.0125, 0.2389])
+
+  painter.setHandMode(true)
+  pointer('pointerdown', 700, 200)
+  pointer('pointermove', 700, 445)
+  pointer('pointerup', 700, 445)
+  painter.setHandMode(false)
+  pointer('pointerdown', 115, 65)
+  pointer('pointerup', 115, 65)
+  assert.deepEqual(painter.snapshot()[1].points[0].slice(0, 2), [0.0125, 0.0167])
 })
 
 test('Feature #18 & #10: GPU transform zoom/pan avoids per-frame redraws, maps zoomed coords accurately, and loadBoard/undo/redo work', t => {
@@ -1060,7 +1182,7 @@ test('Feature #18 & #10: GPU transform zoom/pan avoids per-frame redraws, maps z
   assert.equal(canvas.style.transform, '')
   env.flushRaf()
 
-  // Wheel zoom applies GPU CSS transform with zero display redraws during gesture
+  // Desktop wheel leaves the board view and its rendered buffer untouched.
   const drawsBeforeWheel = canvas.ctx!.calls.drawImage
   const clearsBeforeWheel = canvas.ctx!.calls.clearRect
   for (let i = 0; i < 6; i++) {
@@ -1076,12 +1198,13 @@ test('Feature #18 & #10: GPU transform zoom/pan avoids per-frame redraws, maps z
       preventDefault() {},
     })
   }
-  assert.ok(painter.getZoom() > 1)
-  assert.match(canvas.style.transform, /^translate3d\(.*scale\(/)
+  assert.equal(painter.getZoom(), 1)
+  assert.equal(canvas.style.transform, '')
   assert.equal(canvas.ctx!.calls.drawImage, drawsBeforeWheel)
   assert.equal(canvas.ctx!.calls.clearRect, clearsBeforeWheel)
 
   // Hand mode pan via primary drag uses GPU CSS transform, settles on pointerup
+  painter.zoomBy(2)
   painter.setHandMode(true)
   assert.equal(painter.isHandMode(), true)
   assert.equal(canvas.classList.contains('is-hand'), true)
@@ -1089,6 +1212,7 @@ test('Feature #18 & #10: GPU transform zoom/pan avoids per-frame redraws, maps z
   const drawsBeforePan = canvas.ctx!.calls.drawImage
   canvas.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 1, clientX: 500, clientY: 350 }) as unknown as { type: string })
   canvas.dispatchEvent(makePointerEvent('pointermove', { pointerId: 1, clientX: 560, clientY: 390 }) as unknown as { type: string })
+  assert.match(canvas.style.transform, /^translate3d\(.*scale\(/)
   assert.equal(canvas.ctx!.calls.drawImage, drawsBeforePan)
   canvas.dispatchEvent(makePointerEvent('pointerup', { pointerId: 1, clientX: 560, clientY: 390 }) as unknown as { type: string })
   env.flushRaf()
@@ -1102,7 +1226,9 @@ test('Feature #18 & #10: GPU transform zoom/pan avoids per-frame redraws, maps z
   // At 2x zoom centered around (400, 300), viewX = -200, viewY = -150.
   // Screen center (left + 400, top + 300) -> board (400, 300) -> normalized (0.5, 0.5).
   canvas.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 2, clientX: 500, clientY: 350 }) as unknown as { type: string })
+  assert.equal(painter.localMarkCount(), 0)
   canvas.dispatchEvent(makePointerEvent('pointerup', { pointerId: 2, clientX: 500, clientY: 350 }) as unknown as { type: string })
+  assert.equal(painter.localMarkCount(), 1)
   const drawn = painter.snapshot()
   assert.equal(drawn.length, 1)
   assert.deepEqual(drawn[0].points[0].slice(0, 2), [0.5, 0.5])
@@ -1125,6 +1251,7 @@ test('Feature #18 & #10: GPU transform zoom/pan avoids per-frame redraws, maps z
 
   painter.undo()
   assert.equal(painter.canRedo(), true)
+  assert.equal(painter.localMarkCount(), 1)
   assert.equal(painter.snapshot().length, 1)
   assert.equal(painter.snapshot()[0].id, drawn[0].id)
 
@@ -1134,6 +1261,7 @@ test('Feature #18 & #10: GPU transform zoom/pan avoids per-frame redraws, maps z
   // Feature #24: Shift straight-line drawing commits 2-point straight line from anchor to endpoint
   painter.resetView()
   painter.clear()
+  assert.equal(painter.localMarkCount(), 0)
   canvas.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 3, clientX: 180, clientY: 110 }) as unknown as { type: string })
   canvas.dispatchEvent(makePointerEvent('pointermove', { pointerId: 3, clientX: 340, clientY: 230, shiftKey: true }) as unknown as { type: string })
   canvas.dispatchEvent(makePointerEvent('pointermove', { pointerId: 3, clientX: 500, clientY: 350, shiftKey: true }) as unknown as { type: string })
@@ -1190,24 +1318,26 @@ test('Feature #19: protects defaultPalette colors from removal and exposes selec
   const quickPalette = registerEl('quick-palette', 'div', toolsContainer)
   registerEl('brush-icons', 'div', toolsContainer)
   const moreBrushes = registerEl('more-brushes', 'details', toolsContainer)
-  registerEl('more-brush-icons', 'div', moreBrushes)
+  const moreIcons = registerEl('more-brush-icons', 'div', moreBrushes)
 
   const canvas = new MockCanvas()
   const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, () => true)
   const tools = setupDrawingTools(painter, canvas as unknown as HTMLCanvasElement)
+  const recentColors = quickPalette.children.filter(button => button.dataset.recentColor)
+  assert.deepEqual(recentColors.map(button => button.getAttribute('aria-label')), ['上个颜色', '上上个颜色'])
+  assert.ok(recentColors.every(button => button.disabled))
 
-  const swatches = quickPalette.querySelectorAll('button').map(b => b.value.toLowerCase())
+  const swatches = quickPalette.children.filter(b => !b.dataset.recentColor).map(b => b.value.toLowerCase())
   for (const hex of defaultPalette) {
     assert.ok(swatches.includes(hex.toLowerCase()), `Default color ${hex} must remain in palette`)
   }
   assert.ok(swatches.includes('#123456'))
 
   const removeBtn = env.docObj.body.querySelector<MockElement>('[data-remove-color]')!
-  const statusEl = env.docObj.body.querySelector<MockElement>('[data-palette-status]')!
 
   // Selecting default color disables remove button & refuses removal even on forced click
   assert.equal(removeBtn.disabled, true)
-  assert.match(statusEl.textContent, /默认颜色不可移除/)
+  assert.doesNotMatch(removeBtn.parentElement!.parentElement!.innerHTML, /默认颜色不可移除/)
   removeBtn.click()
   assert.ok(quickPalette.querySelectorAll('button').some(b => b.value.toLowerCase() === '#152633'))
 
@@ -1215,15 +1345,72 @@ test('Feature #19: protects defaultPalette colors from removal and exposes selec
   colorInput.value = '#123456'
   colorInput.dispatchEvent({ type: 'input' })
   assert.equal(removeBtn.disabled, false)
-  assert.equal(statusEl.textContent, '')
   removeBtn.click()
   assert.equal(quickPalette.querySelectorAll('button').some(b => b.value.toLowerCase() === '#123456'), false)
   assert.ok(quickPalette.querySelectorAll('button').length >= defaultPalette.length)
 
-  // selectBrush('crayon') expands #more-brushes and updates active brush
+  // Color picker and recent shortcuts update the same distinct history.
+  colorInput.value = '#ffffff'
+  colorInput.dispatchEvent({ type: 'input' })
+  assert.deepEqual(recentColors.map(button => button.value), ['#123456', '#152633'])
+  recentColors[1].click()
+  assert.equal(colorInput.value, '#152633')
+  assert.deepEqual(recentColors.map(button => button.value), ['#ffffff', '#123456'])
+  assert.deepEqual(JSON.parse(env.storage.get('moew-drawing-tools')!).recentColors, ['#ffffff', '#123456'])
+
+  // Fountain lives in the overflow panel and stores strength per brush.
   moreBrushes.open = false
-  tools.selectBrush('crayon')
+  const fountain = moreIcons.children.find(button => button.getAttribute('aria-label') === '压感钢笔')!
+  fountain.click()
   assert.equal(moreBrushes.open, true)
+  assert.equal(fountain.getAttribute('aria-pressed'), 'true')
+  const strengthInput = env.docObj.body.querySelector<MockElement>('[data-strength]')!
+  strengthInput.value = '35'
+  strengthInput.dispatchEvent({ type: 'input' })
+  tools.selectBrush('round')
+  assert.equal(strengthInput.value, '100')
+  tools.selectBrush('fountain')
+  assert.equal(strengthInput.value, '35')
+})
+
+test('fountain and strength preserve legacy stroke appearance and agree across live and rendered boards', t => {
+  const env = installDomEnv(t, { pixelBacked: true })
+  const pen: Mark['pen'] = { brush: 'fountain', color: '#152633', width: 20, opacity: 0.8, smoothing: 0 }
+  const mark: Mark = {
+    id: 'fountain-strength', owner: '', pen, complete: false,
+    points: [[0.1, 0.5, 0.2], [0.4, 0.5, 0.2], [0.6, 0.5, 1], [0.9, 0.5, 1]],
+  }
+  assert.equal(penSchema.safeParse({ ...pen, strength: -0.01 }).success, false)
+  assert.equal(penSchema.safeParse({ ...pen, strength: 1.01 }).success, false)
+
+  const canvasForTest = () => {
+    const canvas = env.docObj.createElement('canvas') as MockCanvas
+    canvas.width = 100
+    canvas.height = 60
+    return canvas.getContext('2d')! as unknown as CanvasRenderingContext2D
+  }
+  const active = canvasForTest()
+  const rendered = canvasForTest()
+  const current = { ...mark, pen: { ...pen, strength: 0.25 } }
+  new LiveStrokeBuffer().render(active, current, 100)
+  renderMarksToCanvas(rendered, [{ ...current, complete: true }], 100, 'transparent')
+  for (const context of [active, rendered]) {
+    assert.equal(context.getImageData(25, 30, 1, 1).data[3], 51)
+    assert.equal(context.getImageData(25, 35, 1, 1).data[3], 0, 'light pressure creates a thin line')
+    assert.equal(context.getImageData(75, 35, 1, 1).data[3], 51, 'heavy pressure creates a broad line')
+  }
+
+  const legacy = canvasForTest()
+  const fullStrength = canvasForTest()
+  const legacyPen = { brush: 'round', color: '#152633', width: 10 } as const
+  drawStroke(legacy, { ...mark, pen: legacyPen }, 100)
+  drawStroke(fullStrength, { ...mark, pen: { ...legacyPen, strength: 1 } }, 100)
+  assert.deepEqual(legacy.getImageData(0, 0, 100, 60).data, fullStrength.getImageData(0, 0, 100, 60).data)
+
+  const filled = canvasForTest()
+  const fill: Mark = { ...current, pen: { ...current.pen, brush: 'fill' }, complete: true }
+  renderMarksToCanvas(filled, [fill], 100, 'transparent')
+  assert.equal(filled.getImageData(25, 30, 1, 1).data[3], 51)
 })
 
 // ---------------------------------------------------------------------------
@@ -1243,11 +1430,11 @@ test('Feature #8 & #12: replay supports profile/leaderboard origins, submit guar
     'replay-pdf', 'replay-png', 'replay-remix', 'replay-like', 'replay-author', 'replay-tags',
     'replay-progress', 'replay-speed', 'replay-grid', 'round-status', 'room-mode',
     'round-overlay', 'board-dock', 'replay-controls', 'room-sidebar', 'studio-grid', 'leave',
-    'review-more', 'review-source', 'review-list', 'review-count', 'feedback',
+    'review-more', 'review-source', 'review-search', 'review-clear', 'review-retry', 'review-list', 'review-count', 'feedback',
   ]
   for (const id of ids) {
     const tag = id === 'replay-round' || id === 'replay-speed' || id === 'review-source' ? 'select'
-      : id === 'replay-progress' ? 'input'
+      : id === 'replay-progress' || id === 'review-search' ? 'input'
       : 'button'
     const el = new MockElement(tag)
     el.id = id
@@ -1262,10 +1449,25 @@ test('Feature #8 & #12: replay supports profile/leaderboard origins, submit guar
   let authorClicked: [string, string] | undefined
   let likeResult: [number, boolean, number] | undefined
   let likeStatus = 401
+  const historyRequests: URLSearchParams[] = []
+  let historyPageStatus = 503
 
   Object.defineProperty(globalThis, 'fetch', {
     configurable: true,
     value: async (url: string) => {
+      if (url.startsWith('/api/reviews?')) {
+        const query = new URL(url, 'http://localhost').searchParams
+        historyRequests.push(query)
+        if (query.has('before') && historyPageStatus === 503) return Response.json({ error: '暂时不可用' }, { status: 503 })
+        const appended = query.has('before')
+        return Response.json({
+          reviews: [appended
+            ? { id: 42, title: '云端较早', answer: '彩虹', createdAt: 1500, featured: 0 }
+            : { id: 43, title: '云端较新', answer: '彩虹', createdAt: 2000, featured: 0 }],
+          total: 2,
+          hasMore: !appended,
+        })
+      }
       if (url === '/api/reviews/42/like') {
         if (likeStatus === 401) {
           return new Response(JSON.stringify({ error: '请先登录后再点赞' }), {
@@ -1319,6 +1521,7 @@ test('Feature #8 & #12: replay supports profile/leaderboard origins, submit guar
     setupStudio: () => { currentView = 'studio' },
     setInvite: () => undefined,
     showProgress: () => undefined,
+    setRoundStatus: text => { env.elements.get('round-status')!.textContent = text },
     restoreOnlineState: () => undefined,
     openSubmitDialog: payload => { submittedPayload = payload },
     getUser: () => ({ id: 'other-user', name: '其他用户', role: 'member' }),
@@ -1481,6 +1684,32 @@ test('Feature #8 & #12: replay supports profile/leaderboard origins, submit guar
   env.docObj.activeElement = null
 
   replay.stop()
+
+  currentView = 'reviews'
+  localStorage.setItem('moew-local-reviews', JSON.stringify([
+    { id: 'local-1', title: '较早的多轮练习', createdAt: 1000, answer: '珠宝', marks: [], records: [{ answer: '彩虹', marks: [] }] },
+    { id: 'local-2', title: '无关练习', createdAt: 5000, answer: '苹果', marks: [] },
+  ]))
+  env.elements.get('review-source')!.value = 'all'
+  env.elements.get('review-search')!.value = ' 彩虹 '
+  const titles = () => env.elements.get('review-list')!.children.map(row => row.children[0].children[0].textContent)
+  await replay.loadReviews()
+  assert.equal(historyRequests[0].get('q'), '彩虹')
+  assert.equal(historyRequests[0].get('searchFields'), 'title-answer')
+  assert.deepEqual(titles(), ['云端较新', '较早的多轮练习'])
+  await replay.loadReviews(false)
+  assert.equal(historyRequests[1].get('before'), '43')
+  assert.equal(env.elements.get('review-retry')!.hidden, false)
+  assert.deepEqual(titles(), ['云端较新', '较早的多轮练习'])
+  historyPageStatus = 200
+  env.elements.get('review-retry')!.click()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(historyRequests[2].get('q'), '彩虹')
+  assert.equal(historyRequests[2].get('before'), '43')
+  assert.deepEqual(titles(), ['云端较新', '云端较早', '较早的多轮练习'])
+  assert.equal(env.elements.get('review-retry')!.hidden, true)
+  assert.equal(env.elements.get('review-more')!.hidden, true)
+  assert.equal(env.elements.get('review-count')!.textContent, '已加载 3 / 3')
 })
 
 // ---------------------------------------------------------------------------
@@ -1504,6 +1733,72 @@ function diffPixelStats(a: Uint8ClampedArray, b: Uint8ClampedArray) {
   }
   return { diffPixels, maxChannelDiff }
 }
+
+test('dense pressure strokes reuse completed sampling blocks and keep the unfinished tail identical', t => {
+  const env = installDomEnv(t, { pixelBacked: true })
+  function makeContext() {
+    const canvas = env.docObj.createElement('canvas') as MockCanvas
+    canvas.width = 96
+    canvas.height = 72
+    return canvas.getContext('2d')!
+  }
+  const initial = Array.from({ length: 1803 }, (_, index): Mark['points'][number] => [
+    .05 + .86 * index / 2048, .5 + .28 * Math.sin(index / 36), .5 + .45 * Math.cos(index / 15),
+  ])
+  let reads = 0
+  const points = new Proxy(initial, {
+    get(target, key, receiver) {
+      if (typeof key === 'string' && /^\d+$/.test(key)) reads++
+      return Reflect.get(target, key, receiver)
+    },
+  })
+  const mark: Mark = {
+    id: 'dense-pressure', owner: '', complete: false,
+    pen: { brush: 'fountain', color: '#33577a', width: 3, smoothing: .7 },
+    points,
+  }
+  const buffer = new LiveStrokeBuffer()
+  const live = makeContext()
+  buffer.render(live as unknown as CanvasRenderingContext2D, mark, 96)
+
+  for (const count of [3, 4, 1, 8]) {
+    for (let index = 0; index < count; index++) {
+      const i = initial.length
+      initial.push([.05 + .86 * i / 2048, .5 + .28 * Math.sin(i / 36), .5 + .45 * Math.cos(i / 15)])
+    }
+    reads = 0
+    live.clearRect(0, 0, 96, 72)
+    buffer.render(live as unknown as CanvasRenderingContext2D, mark, 96)
+    assert.ok(reads < 40, `dense update re-read ${reads} raw points`)
+    const reference = makeContext()
+    drawStroke(reference as unknown as CanvasRenderingContext2D, { ...mark, points: initial }, 96)
+    assert.deepEqual(diffPixelStats(live.pixels!, reference.pixels!), { diffPixels: 0, maxChannelDiff: 0 })
+  }
+})
+
+test('self point echoes update authoritative ink without queuing an extra preview repaint', t => {
+  const env = installDomEnv(t)
+  const canvas = new MockCanvas()
+  const sent: Command[] = []
+  const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, command => {
+    sent.push(command)
+    return true
+  })
+  painter.setEnabled(true)
+  canvas.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 1, clientX: 100, clientY: 100 }) as unknown as { type: string })
+  const begin = sent[0] as Extract<Command, { type: 'begin' }>
+  painter.accept({ type: 'mark', mark: { id: begin.id, owner: 'self', pen: begin.pen, points: [begin.point], complete: false } })
+  canvas.dispatchEvent(makePointerEvent('pointerup', { pointerId: 1, clientX: 300, clientY: 160 }) as unknown as { type: string })
+  env.flushRaf()
+  const points = sent.find((command): command is Extract<Command, { type: 'points' }> => command.type === 'points')!
+  const renders = canvas.ctx!.drawImageCalls.length
+  painter.accept({ type: 'points', id: begin.id, points: points.points })
+  env.flushRaf()
+  assert.equal(canvas.ctx!.drawImageCalls.length, renders)
+  painter.accept({ type: 'end', id: begin.id })
+  env.flushRaf()
+  assert.deepEqual(painter.snapshot()[0].points, [begin.point, ...points.points])
+})
 
 test('Regression: LiveStrokeBuffer resets globalAlpha=1 across marker->round and multi-frame pencil specksCommitted blits', t => {
   const env = installDomEnv(t, { pixelBacked: true })

@@ -1,5 +1,5 @@
 import type { Mark } from '../shared/protocol.js'
-import { BOARD_W, renderMarksToCanvas } from './board-render.js'
+import { LIGHT_PAPER, renderMarksInBatches } from './board-render.js'
 import type { LocalReview } from './local-boards.js'
 
 const artWidth = 1200
@@ -7,12 +7,13 @@ const artHeight = 900
 const pageWidth = 1240
 const pageHeight = 1754
 
-function renderMarksCanvas(marks: Mark[]): HTMLCanvasElement {
+async function renderMarksCanvas(marks: Mark[], background: string) {
   const canvas = document.createElement('canvas')
   canvas.width = artWidth
   canvas.height = artHeight
-  const ctx = canvas.getContext('2d', { willReadFrequently: true })!
-  renderMarksToCanvas(ctx, marks, BOARD_W, '#ffffff')
+  const ctx = canvas.getContext('2d', { willReadFrequently: marks.some(mark => mark.pen.brush === 'fill') })
+  if (!ctx) throw new Error('浏览器无法初始化 PDF 导出')
+  await renderMarksInBatches(ctx, marks, background)
   return canvas
 }
 
@@ -21,18 +22,19 @@ function drawRoundedRect(ctx: CanvasRenderingContext2D, x: number, y: number, w:
   ctx.roundRect(x, y, w, h, r)
 }
 
-function renderPageJpeg(
+async function renderPageJpeg(
   reviewTitle: string,
   createdText: string,
   totalCount: number,
   pageIndex: number,
   totalPages: number,
   items: { roundLabel: string; answer: string; painter: string; strokes: number; canvas: HTMLCanvasElement }[],
-): Uint8Array {
+): Promise<Uint8Array> {
   const page = document.createElement('canvas')
   page.width = pageWidth
   page.height = pageHeight
-  const ctx = page.getContext('2d')!
+  const ctx = page.getContext('2d')
+  if (!ctx) throw new Error('浏览器无法排版 PDF')
   ctx.fillStyle = '#ffffff'
   ctx.fillRect(0, 0, pageWidth, pageHeight)
 
@@ -118,12 +120,17 @@ function renderPageJpeg(
   ctx.textAlign = 'right'
   ctx.fillText(`第 ${pageIndex + 1} / ${totalPages} 页`, pageWidth - margin, pageHeight - 38)
 
-  const dataUrl = page.toDataURL('image/jpeg', 0.92)
-  const base64 = dataUrl.split(',')[1]
-  const binary = atob(base64)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-  return bytes
+  try {
+    const image = await new Promise<Blob>((resolve, reject) => {
+      page.toBlob(blob => {
+        if (blob) resolve(blob)
+        else reject(new Error('浏览器无法编码 PDF 页面'))
+      }, 'image/jpeg', 0.92)
+    })
+    return new Uint8Array(await image.arrayBuffer())
+  } finally {
+    page.width = 0
+  }
 }
 
 function buildPdfBlob(pages: Uint8Array[]): Blob {
@@ -195,7 +202,7 @@ function buildPdfBlob(pages: Uint8Array[]): Blob {
   return new Blob(chunks as BlobPart[], { type: 'application/pdf' })
 }
 
-export function exportReviewPdf(review: LocalReview) {
+export async function exportReviewPdf(review: LocalReview, background = LIGHT_PAPER) {
   const records = review.records?.length
     ? review.records
     : [{ answer: review.answer, marks: review.marks, painter: undefined }]
@@ -203,26 +210,25 @@ export function exportReviewPdf(review: LocalReview) {
     year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
   })
 
-  const prepared = records.map((record, index) => ({
-    roundLabel: records.length > 1 ? `第 ${index + 1} 题` : '单幅作品',
-    answer: record.answer || '自由创作',
-    painter: record.painter ? `画家：${record.painter}` : '画室作品',
-    strokes: record.marks.length,
-    canvas: renderMarksCanvas(record.marks),
-  }))
-
   const perPage = 2
-  const totalPages = Math.max(1, Math.ceil(prepared.length / perPage))
+  const totalPages = Math.max(1, Math.ceil(records.length / perPage))
   const jpegs: Uint8Array[] = []
   for (let p = 0; p < totalPages; p++) {
-    jpegs.push(renderPageJpeg(
-      review.title,
-      createdText,
-      prepared.length,
-      p,
-      totalPages,
-      prepared.slice(p * perPage, (p + 1) * perPage),
-    ))
+    const items = records.slice(p * perPage, (p + 1) * perPage)
+    const canvases: HTMLCanvasElement[] = []
+    try {
+      for (const record of items) canvases.push(await renderMarksCanvas(record.marks, background))
+      const prepared = items.map((record, index) => ({
+        roundLabel: records.length > 1 ? `第 ${p * perPage + index + 1} 题` : '单幅作品',
+        answer: record.answer || '自由创作',
+        painter: record.painter ? `画家：${record.painter}` : '画室作品',
+        strokes: record.marks.length,
+        canvas: canvases[index],
+      }))
+      jpegs.push(await renderPageJpeg(review.title, createdText, records.length, p, totalPages, prepared))
+    } finally {
+      for (const canvas of canvases) canvas.width = 0
+    }
   }
 
   const blob = buildPdfBlob(jpegs)

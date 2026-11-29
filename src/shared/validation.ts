@@ -3,10 +3,11 @@ import { z } from 'zod'
 const ratio = z.number().min(0).max(1)
 export const pointSchema = z.tuple([ratio, ratio, ratio])
 export const penSchema = z.object({
-  brush: z.enum(['round', 'pencil', 'marker', 'watercolor', 'spray', 'glow', 'fine', 'crayon', 'calligraphy', 'pixel', 'eraser', 'fill']),
+  brush: z.enum(['round', 'pencil', 'marker', 'watercolor', 'spray', 'glow', 'fine', 'crayon', 'calligraphy', 'pixel', 'fountain', 'eraser', 'fill']),
   color: z.string().regex(/^#[0-9a-f]{6}$/i),
   width: z.number().min(1).max(80),
   opacity: z.number().min(0.05).max(1).optional(),
+  strength: ratio.optional(),
   pressure: z.boolean().optional(),
   smoothing: ratio.optional(),
 })
@@ -31,6 +32,7 @@ export const roomConfig = z.object({
 })
 export const roomOptions = roomConfig.extend({ password: z.string().max(64).default('') })
 export const editRoomConfig = roomConfig.extend({ password: z.string().max(64).optional() })
+export const roomWordbank = roomConfig.pick({ category: true, wordSource: true, privateWords: true })
 export const presetInput = z.object({ name: z.string().trim().min(1).max(40), config: roomConfig })
 export const roomId = z.string().regex(/^[A-Z2-9]{6}$/)
 
@@ -68,7 +70,8 @@ export const voiceSignalSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('answer'), sdp: z.string().min(1).max(32_768) }),
   z.object({ type: z.literal('candidate'), candidate: voiceCandidateSchema }),
 ])
-export const voteKindSchema = z.enum(['skip', 'restart', 'kick', 'mute', 'unmute', 'reroll', 'end'])
+export const voteKindSchema = z.enum(['skip', 'restart', 'kick', 'mute', 'unmute', 'reroll', 'end', 'wordbank'])
+export const roundActionSchema = z.enum(['skip', 'restart', 'reroll', 'end'])
 export const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('join'), room: z.string().regex(/^[A-Z2-9]{6}$/), password: z.string().max(64).default('') }),
   z.object({ type: z.literal('begin'), id: identifier, pen: penSchema, point: pointSchema }),
@@ -76,7 +79,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('end'), id: identifier }),
   z.object({ type: z.literal('cancel'), id: identifier }),
   z.object({ type: z.enum(['undo', 'redo', 'clear', 'start', 'hint', 'flower', 'leave', 'save', 'toggle-host-draw']) }),
-  z.object({ type: z.literal('choose'), index: z.number().int().min(0).max(2) }),
+  z.object({ type: z.literal('choose'), index: z.number().int().min(0).max(3), choiceSetId: z.number().int().positive().optional() }),
   z.object({ type: z.literal('chat'), text: z.string().trim().min(1).max(240) }),
   z.object({
     type: z.literal('vote'),
@@ -86,6 +89,9 @@ export const commandSchema = z.discriminatedUnion('type', [
     targetId: z.string().max(36).optional(),
   }),
   z.object({ type: z.literal('host-mute'), target: identifier, muted: z.boolean() }),
+  z.object({ type: z.literal('host-kick'), target: identifier }),
+  z.object({ type: z.literal('host-round-action'), action: roundActionSchema }),
+  roomWordbank.extend({ type: z.literal('wordbank') }),
   z.object({ type: z.literal('voice-join') }),
   z.object({ type: z.literal('voice-leave') }),
   z.object({ type: z.literal('voice-mute'), muted: z.boolean() }),
@@ -120,18 +126,24 @@ export const reviewSubmitSchema = z.object({
   marks: completedMarks.refine(items => new Set(items.map(item => item.id)).size === items.length),
   tags: z.array(galleryTagSchema).max(5).default([]),
   mode: z.enum(['solo', 'multiplayer', 'guess', 'together', 'host']).default('solo'),
+  activityId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
 })
 
 const adminNumericId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
 const adminCategory = z.string().trim().min(1).max(20).refine(value => value !== '全部')
+const banOptions = {
+  enabled: z.boolean(),
+  durationMinutes: z.number().int().min(1).max(365 * 24 * 60).nullable().optional(),
+  reason: z.string().trim().max(300).optional(),
+}
 export const adminActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('announcement'), value: z.string().trim().max(2000) }),
   z.object({ type: z.literal('broadcast'), value: z.string().trim().min(1).max(240) }),
-  z.object({ type: z.literal('account-role'), id: z.uuid(), role: z.enum(['member', 'admin']) }),
+  z.object({ type: z.literal('account-role'), id: z.uuid(), role: z.enum(['guest', 'member', 'admin']) }),
   z.object({ type: z.literal('account-remove'), id: z.uuid() }),
   z.object({ type: z.literal('email-verify'), id: z.uuid(), enabled: z.boolean() }),
-  z.object({ type: z.literal('ban'), id: z.uuid(), enabled: z.boolean() }),
-  z.object({ type: z.literal('user-batch-ban'), ids: z.array(z.uuid()).min(1).max(200), enabled: z.boolean() }),
+  z.object({ type: z.literal('ban'), id: z.uuid(), ...banOptions }),
+  z.object({ type: z.literal('user-batch-ban'), ids: z.array(z.uuid()).min(1).max(200), ...banOptions }),
   z.object({ type: z.literal('review-remove'), id: adminNumericId }),
   z.object({ type: z.literal('feature'), id: adminNumericId, enabled: z.boolean() }),
   wordEntry.extend({ type: z.literal('word-add'), category: adminCategory }),

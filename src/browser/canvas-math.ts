@@ -2,13 +2,20 @@ export function clampRatio(value: number): number {
   return Math.round(Math.min(1, Math.max(0, value)) * 10000) / 10000
 }
 
-export function clampView(x: number, y: number, zoom: number, boardWidth: number, boardHeight: number): { x: number; y: number } {
-  if (zoom <= 1) return { x: 0, y: 0 }
-  const minX = boardWidth * (1 - zoom)
-  const minY = boardHeight * (1 - zoom)
+export function clampView(
+  x: number,
+  y: number,
+  zoom: number,
+  boardWidth: number,
+  boardHeight: number,
+  viewport = { width: boardWidth, height: boardHeight },
+): { x: number; y: number } {
+  const scale = Math.max(1, zoom)
+  const freeX = viewport.width - boardWidth * scale
+  const freeY = viewport.height - boardHeight * scale
   return {
-    x: Math.max(minX, Math.min(0, x)),
-    y: Math.max(minY, Math.min(0, y)),
+    x: freeX >= 0 ? freeX / 2 : Math.max(freeX, Math.min(0, x)),
+    y: freeY >= 0 ? freeY / 2 : Math.max(freeY, Math.min(0, y)),
   }
 }
 

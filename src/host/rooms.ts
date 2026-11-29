@@ -1,6 +1,6 @@
 import { randomInt, scryptSync, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { WebSocket } from 'ws'
-import type { ChatLine, Command, Mark, Player, RoomConfig, RoomEditableConfig, RoomEvent, RoomOptions, RoomState, RoomSummary, RoomVoteState, User, VoiceMember, VoteKind } from '../shared/protocol.js'
+import type { ChatLine, Command, Mark, Player, RoomConfig, RoomEditableConfig, RoomEvent, RoomOptions, RoomState, RoomSummary, RoomVoteState, RoomWordbank, RoomWordbankSummary, RoundAction, User, VoiceMember, VoteKind } from '../shared/protocol.js'
 import { normalizeWord, validatePrivateWords } from '../shared/validation.js'
 import type { Store } from './store.js'
 
@@ -8,8 +8,18 @@ const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const maxBoardPoints = 16_000
 const maxMarks = 600
 const gracePeriod = 45_000
+const choiceDuration = 5_000
+const revealDuration = 5_000
+const choiceCount = 4
+const unavailableRoundAction: Record<RoundAction, string> = {
+  skip: '当前没有进行中的回合',
+  restart: '当前无法重开',
+  reroll: '当前阶段无法换题',
+  end: '当前阶段无法结束对局',
+}
 
 type RoomCommand = Exclude<Command, { type: 'join' }>
+type RevealTransition = 'advance' | 'reroll' | 'restart' | 'finish'
 interface Question { word: string; aliases: string[]; category?: string }
 
 function questions(config: RoomConfig, store: Store) {
@@ -25,7 +35,12 @@ function questions(config: RoomConfig, store: Store) {
   return [...byAnswer.values()]
 }
 
+function summarizeWordbank({ category, wordSource, privateWords }: RoomWordbank): RoomWordbankSummary {
+  return { category, wordSource, privateWordCount: privateWords.length }
+}
+
 interface Member extends Player {
+  role: User['role']
   socket?: WebSocket
   disconnectedAt?: number
   active?: string
@@ -38,6 +53,7 @@ interface VoteEntry {
   kind: VoteKind
   targetId?: string
   targetName?: string
+  wordbank?: RoomWordbank
   initiatorId: string
   voters: Set<string>
 }
@@ -73,19 +89,24 @@ export class Room {
   private readonly votes = new Map<string, VoteEntry>()
   private activeVoteKey: string | null = null
   private readonly playedWords = new Set<string>()
-  private readonly removed = new Set<string>()
+  private readonly removed = new Map<string, string>()
   private roundPlayers: string[] = []
   private nextArtistIndex = 0
   private phase: RoomState['phase'] = 'lobby'
   private deadline: number | null = null
   private round = 0
+  private completedRounds = 0
   private waitingForReconnect = false
   private artist: string | null = null
   private word: Question | null = null
   private choices: Question[] = []
+  private choiceSetId = 0
+  private readonly correctPlayers = new Map<string, Pick<Player, 'id' | 'name'>>()
+  private afterReveal: RevealTransition = 'advance'
   private flowers = new Set<string>()
   private halfGuessed = new Set<string>()
   private gameWords: Question[] = []
+  private excludedChoiceWord?: string
   private fixedArtist: string | null = null
   private hintLevel = 0
   private wordHintAt = 0
@@ -137,7 +158,7 @@ export class Room {
     if (voiceChanged) this.broadcastVoiceState()
   }
 
-  isHost(user: string) { return this.host === user }
+  canModerate(user: Pick<User, 'id' | 'role'>) { return user.id === this.host || user.role === 'admin' }
 
   config(): RoomEditableConfig {
     return { ...this.options, hasPassword: this.password !== null }
@@ -155,8 +176,11 @@ export class Room {
       this.artist = null
       this.word = null
       this.round = 0
+      this.completedRounds = 0
       this.deadline = null
       this.choices = []
+      this.correctPlayers.clear()
+      this.afterReveal = 'advance'
       this.hintLevel = 0
       this.flowers.clear()
       this.halfGuessed.clear()
@@ -169,6 +193,7 @@ export class Room {
         member.guessed = false
       }
     }
+    this.clearVote('wordbank')
     this.options = config
     this.broadcastStates()
     return this.config()
@@ -190,7 +215,8 @@ export class Room {
   }
 
   verifyJoin(user: string, password: string) {
-    if (this.removed.has(user)) return { status: 403, error: '你已被投票移出房间' }
+    const removal = this.removed.get(user)
+    if (removal) return { status: 403, error: removal }
     if (this.members.has(user)) return
     if (this.password && !timingSafeEqual(this.password, scryptSync(password, this.salt, 32, { N: 1024 }))) {
       return { status: 403, error: '画室密码不正确' }
@@ -209,6 +235,7 @@ export class Room {
       if (!this.members.has(this.host)) this.host = user.id
     } else {
       member.name = user.name
+      member.role = user.role
       if (user.avatarEmoji !== undefined) member.avatarEmoji = user.avatarEmoji
       if (user.avatarColor !== undefined) member.avatarColor = user.avatarColor
       if (user.showOnline !== undefined) member.showOnline = user.showOnline
@@ -224,7 +251,8 @@ export class Room {
     member.disconnectedAt = undefined
     send(socket, { type: 'board', marks: [...this.marks.values()] })
     for (const line of this.messages) send(socket, { type: 'message', line })
-    this.broadcastStates()
+    if (this.waitingForReconnect) this.advance(Date.now())
+    else this.broadcastStates()
     if (voiceRemoved) this.broadcastVoiceState()
   }
 
@@ -256,7 +284,9 @@ export class Room {
     this.marks.clear()
     this.messages.length = 0
     this.choices = []
+    this.correctPlayers.clear()
     this.gameWords = []
+    this.excludedChoiceWord = undefined
     this.playedWords.clear()
     this.flowers.clear()
     this.halfGuessed.clear()
@@ -287,9 +317,13 @@ export class Room {
       }
       this.host = successorId ?? this.members.keys().next().value!
     }
-    if (this.artist === id && ['drawing', 'choosing'].includes(this.phase)) {
-      if (this.phase === 'choosing') this.beginDrawing(0, Date.now())
-      this.reveal(Date.now(), member.name)
+    if (this.artist === id && this.phase === 'drawing') {
+      this.reveal(Date.now(), 'advance', member.name)
+    } else if (this.artist === id && this.phase === 'choosing') {
+      this.round--
+      this.advance(Date.now())
+    } else if (this.waitingForReconnect) {
+      this.advance(Date.now())
     } else {
       const executed = this.reconcileVotes()
       if (!executed) this.broadcastStates()
@@ -316,9 +350,9 @@ export class Room {
       return false
     }
     if (this.deadline !== null && now >= this.deadline) {
-      if (this.phase === 'choosing') this.beginDrawing(0, now)
+      if (this.phase === 'choosing') this.offerChoices(now, this.choices)
       else if (this.phase === 'drawing') this.reveal(now)
-      else if (this.phase === 'reveal') this.advance(now)
+      else if (this.phase === 'reveal') this.finishReveal(now)
     } else if (this.phase === 'drawing' && this.deadline !== null && this.options.hints === 'automatic') {
       if (now >= this.wordHintAt && this.hintLevel === 0) this.hint(1)
       else if (this.deadline - now <= 15_000 && this.hintLevel === 1) this.hint(2)
@@ -329,12 +363,18 @@ export class Room {
   command(id: string, socket: WebSocket, command: RoomCommand) {
     const member = this.members.get(id)
     if (member?.socket !== socket) throw new Error('请重新加入房间')
-    this.lastActivityAt = Date.now()
-    if (this.deadline !== null && Date.now() >= this.deadline) this.tick(Date.now())
+    const now = Date.now()
+    this.lastActivityAt = now
+    const choicesExpired = this.phase === 'choosing' && this.deadline !== null && now >= this.deadline
+    if (this.deadline !== null && now >= this.deadline) this.tick(now)
+    if (member.socket !== socket || !this.members.has(id)) throw new Error('请重新加入房间')
     if (command.type === 'leave') return this.remove(id, '已离开画室')
     if (command.type === 'choose') {
       if (this.phase !== 'choosing' || id !== this.artist || !this.choices[command.index]) throw new Error('当前无法选择该题目')
-      return this.beginDrawing(command.index, Date.now())
+      if (choicesExpired || (command.choiceSetId !== undefined && command.choiceSetId !== this.choiceSetId)) {
+        throw new Error('题目已刷新，请重新选择')
+      }
+      return this.beginDrawing(command.index, now)
     }
     if (command.type === 'chat') return this.chat(member, command.text)
     if (command.type === 'vote') {
@@ -343,6 +383,17 @@ export class Room {
       return this.vote(member, kind, command.target ?? command.targetId)
     }
     if (command.type === 'host-mute') return this.hostMute(member, command.target, command.muted)
+    if (command.type === 'host-kick') return this.hostKick(member, command.target)
+    if (command.type === 'host-round-action') {
+      if (!this.canModerate(member)) throw new Error('只有房主或管理员可以直接调整对局')
+      this.requireRoundAction(command.action)
+      this.clearVote(command.action)
+      return this.applyRoundAction(command.action, member.id === this.host ? '房主' : '管理员')
+    }
+    if (command.type === 'wordbank') {
+      const { category, wordSource, privateWords } = command
+      return this.proposeWordbank(member, { category, wordSource, privateWords })
+    }
     if (command.type === 'hint') {
       if (this.phase === 'drawing' && this.options.hints !== 'off' && this.hintLevel < 2) {
         const maximum = this.options.hints === 'manual' ? 2 : 1
@@ -482,6 +533,7 @@ export class Room {
     return {
       id: user.id,
       name: user.name,
+      role: user.role,
       online: false,
       score: 0,
       guessed: false,
@@ -525,7 +577,7 @@ export class Room {
 
   private broadcastStates() {
     const players: Player[] = []
-    for (const { id, name, online, score, guessed, muted, avatarEmoji, avatarColor, showOnline } of this.members.values()) {
+    for (const { id, name, online, score, guessed, muted, avatarEmoji, avatarColor, showOnline, role } of this.members.values()) {
       players.push({
         id,
         name,
@@ -537,19 +589,25 @@ export class Room {
         avatarEmoji: avatarEmoji ?? '🐱',
         avatarColor: avatarColor ?? '#3b82f6',
         showOnline: showOnline ?? true,
+        ...(role === 'admin' ? { moderationProtected: true } : {}),
       })
     }
     const voice = this.voiceMembers()
     const vote = this.currentVoteState()
     const room = this.summary()
     const choices = this.phase === 'choosing' ? this.choices.map(entry => entry.word) : undefined
+    const reveal = this.phase === 'reveal' && this.word
+      ? { answer: this.word.word, correctPlayers: [...this.correctPlayers.values()] }
+      : undefined
+    const wordbank = this.canEditWordbank() ? summarizeWordbank(this.options) : undefined
     const serialized = new Map<string, string>()
 
     for (const member of this.members.values()) {
       if (!member.socket || member.socket.readyState !== member.socket.OPEN) continue
       const isArtist = member.id === this.artist
       const canDraw = this.canDraw(member.id)
-      const cacheKey = `${isArtist ? 1 : 0}:${canDraw ? 1 : 0}`
+      const canModerate = this.canModerate(member)
+      const cacheKey = `${isArtist ? 1 : 0}:${canDraw ? 1 : 0}:${canModerate ? 1 : 0}`
       let payload = serialized.get(cacheKey)
       if (!payload) {
         const prompt = this.phase === 'drawing' && !isArtist ? null : this.word?.word ?? null
@@ -561,13 +619,16 @@ export class Room {
           phase: this.phase,
           round: this.round,
           drawSeconds: this.options.seconds,
-          ...(choices && isArtist ? { choices } : {}),
+          ...(choices && isArtist ? { choices, choiceSetId: this.choiceSetId } : {}),
+          ...(reveal ? { reveal } : {}),
+          ...(wordbank ? { wordbank } : {}),
           rounds: this.options.rounds,
           artistOrder: this.options.artistOrder,
           hints: this.options.hints,
           deadline: this.deadline,
           prompt,
           canDraw,
+          canModerate,
           voice,
           vote,
         }
@@ -615,6 +676,7 @@ export class Room {
 
   private chat(member: Member, text: string) {
     if (member.muted) throw new Error('你已被禁言，暂时无法发言或猜词')
+    if (this.phase === 'choosing' && member.id === this.artist) throw new Error('选题期间画师暂时无法发言')
     if (this.phase === 'drawing' && this.word) {
       if (member.id === this.artist || member.guessed) throw new Error('本轮已知答案，揭晓后可以发言')
       const answer = normalizeWord(text)
@@ -626,6 +688,7 @@ export class Room {
         const points = alreadyHalf ? fullScore - 2 : fullScore
         const artistPoints = 3
         member.guessed = true
+        this.correctPlayers.set(member.id, { id: member.id, name: member.name })
         member.score += points
         const artist = this.artist && this.members.get(this.artist)
         if (artist) {
@@ -696,14 +759,17 @@ export class Room {
     if (kind === 'restart') return this.options.mode === 'guess' && this.phase !== 'lobby'
     if (kind === 'reroll') return this.options.mode === 'guess' && ['choosing', 'drawing'].includes(this.phase)
     if (kind === 'end') return this.options.mode === 'guess' && ['choosing', 'drawing', 'reveal'].includes(this.phase)
+    if (kind === 'wordbank') return this.canEditWordbank()
     return true
   }
 
+  private clearVote(key: string) {
+    this.votes.delete(key)
+    if (this.activeVoteKey === key) this.activeVoteKey = null
+  }
+
   private clearRoundVotes() {
-    for (const key of ['skip', 'reroll', 'end', 'restart']) {
-      this.votes.delete(key)
-      if (this.activeVoteKey === key) this.activeVoteKey = null
-    }
+    for (const key of ['skip', 'reroll', 'end', 'restart']) this.clearVote(key)
   }
 
   private currentVoteState(): RoomVoteState | null {
@@ -726,6 +792,7 @@ export class Room {
       action: entry.kind,
       ...(entry.targetId ? { targetId: entry.targetId } : {}),
       ...(entry.targetName ? { targetName: entry.targetName } : {}),
+      ...(entry.wordbank ? { wordbank: summarizeWordbank(entry.wordbank) } : {}),
       initiatorId: entry.initiatorId,
       voters,
       needed: this.voteThreshold(entry.kind, eligible.length),
@@ -789,46 +856,91 @@ export class Room {
     if (voiceChanged) this.broadcastVoiceState()
   }
 
-  private hostMute(actor: Member, targetId: string, muted: boolean) {
-    if (actor.id !== this.host) throw new Error('只有房主可以执行禁言操作')
-    if (targetId === actor.id) throw new Error('不能对自己执行禁言操作')
+  private moderationTarget(actor: Member, targetId: string) {
+    if (!this.canModerate(actor)) throw new Error('只有房主或管理员可以直接管理玩家')
+    if (targetId === actor.id) throw new Error('不能对自己执行此操作')
     const target = this.members.get(targetId)
     if (!target) throw new Error('目标玩家不在房间内')
-    this.applyMute(target, muted, muted ? `房主已禁言 ${target.name}。` : `房主已解除 ${target.name} 的禁言。`)
+    if (target.role === 'admin') throw new Error('不能对管理员执行此操作')
+    return target
+  }
+
+  private hostMute(actor: Member, targetId: string, muted: boolean) {
+    const target = this.moderationTarget(actor, targetId)
+    const operator = actor.id === this.host ? '房主' : '管理员'
+    this.applyMute(target, muted, muted ? `${operator}已禁言 ${target.name}。` : `${operator}已解除 ${target.name} 的禁言。`)
+  }
+
+  private hostKick(actor: Member, targetId: string) {
+    const target = this.moderationTarget(actor, targetId)
+    const operator = actor.id === this.host ? '房主' : '管理员'
+    this.kick(target.id, `你已被${operator}移出房间`)
+  }
+
+  private kick(id: string, message: string) {
+    if (this.removed.size >= 100) throw new Error('该画室已达到移出记录上限')
+    this.removed.set(id, message)
+    this.remove(id, message)
+  }
+
+  private canEditWordbank() {
+    return this.options.mode === 'guess'
+  }
+
+  private updateWordbank(wordbank: RoomWordbank, notice: string) {
+    const config = { ...this.options, ...wordbank }
+    const nextWords = questions(config, this.store)
+    this.options = config
+    // 已显示的候选与已经选中的答案保留到当前阶段结束。
+    this.gameWords = nextWords
+    this.clearVote('wordbank')
+    this.say(notice)
+    this.broadcastStates()
+  }
+
+  private proposeWordbank(member: Member, wordbank: RoomWordbank) {
+    if (!this.canEditWordbank()) throw new Error('只有你画我猜房间可以修改词库')
+    if (this.canModerate(member)) {
+      this.updateWordbank(wordbank, '房间词库已更新。')
+      return
+    }
+    if (this.votes.has('wordbank')) throw new Error('房间已有进行中的词库投票')
+    questions({ ...this.options, ...wordbank }, this.store)
+    this.vote(member, 'wordbank', undefined, wordbank)
   }
 
   private executeVote(entry: VoteEntry) {
-    this.votes.delete(entry.key)
-    if (this.activeVoteKey === entry.key) this.activeVoteKey = null
-    if (entry.kind === 'kick' && entry.targetId) {
-      if (this.removed.size >= 100) throw new Error('该画室已达到移出记录上限')
-      this.removed.add(entry.targetId)
-      this.remove(entry.targetId, '你已被投票移出房间')
-    } else if (entry.kind === 'skip') {
-      this.reveal()
-    } else if (entry.kind === 'restart') {
-      this.start(['choosing', 'drawing', 'reveal'].includes(this.phase))
+    this.clearVote(entry.key)
+    if (entry.kind === 'skip' || entry.kind === 'restart' || entry.kind === 'reroll' || entry.kind === 'end') {
+      this.applyRoundAction(entry.kind, '投票')
+    } else if (entry.kind === 'kick' && entry.targetId) {
+      this.kick(entry.targetId, '你已被投票移出房间')
     } else if (entry.kind === 'mute' && entry.targetId) {
       const target = this.members.get(entry.targetId)
       if (target) this.applyMute(target, true, `${target.name} 已被投票禁言。`)
     } else if (entry.kind === 'unmute' && entry.targetId) {
       const target = this.members.get(entry.targetId)
       if (target) this.applyMute(target, false, `${target.name} 已被投票解除禁言。`)
-    } else if (entry.kind === 'reroll') {
-      this.reroll(Date.now())
-    } else if (entry.kind === 'end') {
-      this.endEarly()
+    } else if (entry.kind === 'wordbank' && entry.wordbank) {
+      try {
+        this.updateWordbank(entry.wordbank, '词库投票通过，房间词库已更新。')
+      } catch (error) {
+        this.say(error instanceof Error ? error.message : '词库未更新。')
+        this.broadcastStates()
+      }
     }
   }
 
-  private vote(member: Member, action: VoteKind, target?: string) {
-    if (action === 'skip' && this.phase !== 'drawing') throw new Error('当前没有进行中的回合')
-    if (action === 'restart' && (this.options.mode !== 'guess' || this.phase === 'lobby')) throw new Error('当前无法重开')
-    if (action === 'reroll' && (this.options.mode !== 'guess' || !['choosing', 'drawing'].includes(this.phase))) {
-      throw new Error('当前阶段无法投票换题')
+  private requireRoundAction(action: RoundAction) {
+    if (!this.isVoteValidInPhase(action)) throw new Error(unavailableRoundAction[action])
+  }
+
+  private vote(member: Member, action: VoteKind, target?: string, wordbank?: RoomWordbank) {
+    if (action === 'skip' || action === 'restart' || action === 'reroll' || action === 'end') {
+      this.requireRoundAction(action)
     }
-    if (action === 'end' && (this.options.mode !== 'guess' || !['choosing', 'drawing', 'reveal'].includes(this.phase))) {
-      throw new Error('当前阶段无法投票结束对局')
+    if (action === 'wordbank' && (!this.canEditWordbank() || (!wordbank && !this.votes.has('wordbank')))) {
+      throw new Error('当前没有可参与的词库投票')
     }
     if (action === 'kick' && (!target || target === this.host || target === member.id || !this.members.has(target))) {
       throw new Error('无法发起该投票')
@@ -843,6 +955,7 @@ export class Room {
     } else if (action === 'kick' && target) {
       targetMember = this.members.get(target)
     }
+    if (targetMember?.role === 'admin') throw new Error('不能对管理员发起该投票')
 
     const isTargeted = action === 'kick' || action === 'mute' || action === 'unmute'
     const key = isTargeted ? `${action}:${target}` : action
@@ -851,6 +964,7 @@ export class Room {
       kind: action,
       ...(isTargeted && target ? { targetId: target } : {}),
       ...(isTargeted && targetMember ? { targetName: targetMember.name } : {}),
+      ...(wordbank ? { wordbank } : {}),
       initiatorId: member.id,
       voters: new Set<string>(),
     }
@@ -873,6 +987,7 @@ export class Room {
       unmute: '解除禁言',
       reroll: '换题',
       end: '结束对局',
+      wordbank: '修改词库',
     }[action]
     const targetSuffix = targetMember ? `（${targetMember.name}）` : ''
     this.say(`${label}${targetSuffix}投票 ${count}/${threshold}`)
@@ -883,54 +998,101 @@ export class Room {
     this.executeVote(entry)
   }
 
-  private reroll(now: number) {
-    this.lastActivityAt = now
-    const currentExcluded = new Set<string>()
-    if (this.word) currentExcluded.add(this.word.word)
-    for (const c of this.choices) currentExcluded.add(c.word)
-
-    const neededCount = this.options.chooseWord ? 3 : 1
-    const freshUnused = this.gameWords.filter(w => !this.playedWords.has(w.word) && !currentExcluded.has(w.word))
-    const fallbackNotCurrent = this.gameWords.filter(w => !currentExcluded.has(w.word))
-
+  private offerChoices(now: number, previous: Question[] = []) {
+    const excluded = new Set(previous.map(question => question.word))
+    const pool = this.excludedChoiceWord && this.gameWords.length > 1
+      ? this.gameWords.filter(question => question.word !== this.excludedChoiceWord)
+      : this.gameWords
+    const alternatives = pool.filter(question => !excluded.has(question.word))
+    const unused = pool.filter(question => !this.playedWords.has(question.word))
     const picked: Question[] = []
     const pickedWords = new Set<string>()
-    const pickFrom = (candidates: Question[]) => {
-      const remaining = candidates.filter(w => !pickedWords.has(w.word))
-      while (remaining.length && picked.length < neededCount) {
+    const pickFrom = (pool: Question[]) => {
+      const remaining = pool.filter(question => !pickedWords.has(question.word))
+      while (remaining.length && picked.length < choiceCount) {
         const [item] = remaining.splice(randomInt(remaining.length), 1)
         picked.push(item)
         pickedWords.add(item.word)
       }
     }
-    pickFrom(freshUnused)
-    if (picked.length < neededCount) pickFrom(fallbackNotCurrent)
-    if (picked.length < neededCount) pickFrom(this.gameWords)
+    pickFrom(alternatives.filter(question => !this.playedWords.has(question.word)))
+    if (picked.length < choiceCount) pickFrom(alternatives)
+    if (picked.length < choiceCount) pickFrom(unused)
+    if (picked.length < choiceCount) pickFrom(pool)
+    if (picked.length > 1 && picked.every((question, index) => question === previous[index])) {
+      const first = picked[0]
+      picked[0] = picked[1]
+      picked[1] = first
+    }
+    this.choices = picked
+    this.choiceSetId++
+    this.deadline = now + choiceDuration
+    this.broadcastStates()
+  }
 
+  private prepareChoices(now: number, previous?: Question[], excludeWord?: string) {
+    this.word = null
+    this.phase = 'choosing'
+    this.excludedChoiceWord = excludeWord
     this.hintLevel = 0
     this.clearRoundVotes()
     this.flowers.clear()
     this.halfGuessed.clear()
+    this.correctPlayers.clear()
     for (const member of this.members.values()) member.guessed = false
     this.resetBoard()
-    this.choices = picked
-    if (this.choices.length < 2) {
-      this.say('投票换题通过，已更换题目并清空画板。')
-      this.beginDrawing(0, now)
-      return
-    }
-    this.word = null
-    this.phase = 'choosing'
-    this.deadline = now + 10_000
-    this.say('投票换题通过，请重新选词。')
-    this.broadcastStates()
+    this.offerChoices(now, previous)
   }
 
-  private endEarly() {
-    for (const member of this.members.values()) this.endMark(member)
-    if (this.phase === 'drawing') this.archive(this.word?.word)
-    this.say('投票通过，本局已提前结束。')
-    this.finishMatch()
+  private reroll(now: number) {
+    const previous = this.word ? [this.word] : this.choices
+    this.prepareChoices(now, previous, this.word?.word)
+  }
+
+  private applyRoundAction(action: RoundAction, source: '房主' | '管理员' | '投票') {
+    const label = { skip: '跳过本轮', reroll: '更换本轮题目', restart: '重开对局', end: '提前结束对局' }[action]
+    this.say(source === '投票' ? `${label}的投票已通过。` : `${source}已选择${label}。`)
+    if (action === 'skip') this.reveal()
+    else this.requestTransition(action === 'end' ? 'finish' : action)
+  }
+
+  private requestTransition(transition: Exclude<RevealTransition, 'advance'>) {
+    const now = Date.now()
+    if (this.phase === 'drawing') {
+      this.reveal(now, transition)
+      return
+    }
+    if (this.phase === 'reveal' && this.deadline !== null) {
+      if (this.afterReveal !== 'finish') this.afterReveal = transition
+      this.broadcastStates()
+      return
+    }
+    this.transition(transition, now)
+  }
+
+  private finishReveal(now: number) {
+    const transition = this.afterReveal
+    this.afterReveal = 'advance'
+    this.transition(transition, now)
+  }
+
+  private transition(transition: RevealTransition, now: number) {
+    if (transition === 'finish') return this.finishMatch()
+    if (transition === 'reroll' && this.artist && this.members.has(this.artist)) return this.reroll(now)
+    if (transition === 'restart') {
+      const reuseQuestions = this.phase !== 'finished'
+      const fixedArtist = reuseQuestions ? this.fixedArtist : this.options.artistOrder === 'host' ? this.host : null
+      if (this.onlineCount() >= 2 && (!fixedArtist || this.members.get(fixedArtist)?.online)) {
+        this.start(reuseQuestions)
+        return
+      }
+      this.say('当前在线玩家不足，无法重开。')
+      if (this.phase === 'finished' || this.phase === 'choosing') {
+        this.broadcastStates()
+        return
+      }
+    }
+    this.advance(now)
   }
 
   private finishMatch() {
@@ -944,7 +1106,7 @@ export class Room {
       }
     }
     try {
-      this.store.logMatch(this.options.title, this.roundPlayers.length, this.round, this.id, winner)
+      this.store.logMatch(this.options.title, this.roundPlayers.length, this.completedRounds, this.id, winner)
       this.store.incrementGamesPlayed(this.roundPlayers)
     } catch (error) {
       console.error('保存对局日志失败', error)
@@ -953,6 +1115,8 @@ export class Room {
     this.artist = null
     this.word = null
     this.choices = []
+    this.correctPlayers.clear()
+    this.afterReveal = 'advance'
     this.deadline = null
     this.clearRoundVotes()
     this.broadcastStates()
@@ -966,13 +1130,13 @@ export class Room {
     if (fixedArtist && !this.members.get(fixedArtist)?.online) throw new Error('固定画师需要在线作画')
     const gameWords = reuseQuestions ? this.gameWords : questions(this.options, this.store)
     if (!gameWords.length) throw new Error('题库为空')
-    if (this.phase === 'drawing') this.reveal()
     this.gameWords = gameWords
     this.fixedArtist = fixedArtist
     this.roundPlayers = online.map(member => member.id)
     this.nextArtistIndex = 0
     this.playedWords.clear()
     this.round = 0
+    this.completedRounds = 0
     for (const member of this.members.values()) member.score = 0
     this.advance(Date.now())
   }
@@ -987,6 +1151,8 @@ export class Room {
       if (this.round < this.options.rounds && this.canResumeAfterReconnect(artists, fixedArtist)) {
         if (!this.waitingForReconnect) this.say('正在等待玩家重连，返回后继续下一轮。')
         this.waitingForReconnect = true
+        this.deadline = null
+        this.broadcastStates()
         return
       }
       this.finishMatch()
@@ -995,25 +1161,7 @@ export class Room {
     this.waitingForReconnect = false
     this.artist = fixedArtist ?? this.nextArtist(artists)
     this.round++
-    const all = this.gameWords
-    const unused = all.filter(word => !this.playedWords.has(word.word))
-    const pool = unused.length ? unused : all
-    this.word = null
-    this.choices = []
-    const remaining = pool.slice()
-    while (remaining.length && this.choices.length < (this.options.chooseWord ? 3 : 1)) {
-      this.choices.push(remaining.splice(randomInt(remaining.length), 1)[0])
-    }
-    this.hintLevel = 0
-    this.clearRoundVotes()
-    this.flowers.clear()
-    this.halfGuessed.clear()
-    for (const member of this.members.values()) member.guessed = false
-    this.resetBoard()
-    if (this.choices.length < 2) { this.beginDrawing(0, now); return }
-    this.phase = 'choosing'
-    this.deadline = now + 10_000
-    this.broadcastStates()
+    this.prepareChoices(now)
   }
 
   private beginDrawing(index: number, now: number) {
@@ -1055,18 +1203,17 @@ export class Room {
       `线索：${letters.length} 个字${this.word.category ? '，分类为' + this.word.category : ''}。`)
   }
 
-  private reveal(now = Date.now(), authorName?: string) {
-    if (this.phase !== 'drawing') return
+  private reveal(now = Date.now(), transition: RevealTransition = 'advance', authorName?: string) {
+    if (this.phase !== 'drawing' || !this.word) return
     this.lastActivityAt = now
     this.phase = 'reveal'
-    this.deadline = now + 5000
-    for (const key of ['skip', 'reroll']) {
-      this.votes.delete(key)
-      if (this.activeVoteKey === key) this.activeVoteKey = null
-    }
+    this.afterReveal = transition
+    this.completedRounds = Math.max(this.completedRounds, this.round)
+    this.deadline = now + revealDuration
+    for (const key of ['skip', 'reroll']) this.clearVote(key)
     for (const member of this.members.values()) this.endMark(member)
-    this.archive(this.word?.word, authorName)
-    this.say(`答案是「${this.word?.word ?? ''}」。`)
+    this.archive(this.word.word, authorName)
+    this.say(`答案是「${this.word.word}」。`)
     if (!this.reconcileVotes()) this.broadcastStates()
   }
 

@@ -52,7 +52,7 @@ test('imports Flutter pen JSON and rejects malformed current exports', async () 
   await assert.rejects(importBoard(invalid), /有效/)
 })
 
-test('exports and re-imports current version 1 boards across all 12 brushes', async t => {
+test('exports and re-imports version 1 boards across all registered brushes', async t => {
   const createdBlobs: Blob[] = []
   let clickedDownload = ''
   const urlDesc = Object.getOwnPropertyDescriptor(URL, 'createObjectURL')
@@ -103,6 +103,7 @@ test('exports and re-imports current version 1 boards across all 12 brushes', as
       opacity: 0.75,
       pressure: brush !== 'pixel' && brush !== 'fill',
       smoothing: 0.85,
+      ...(brush === 'fountain' ? { strength: 0.35 } : {}),
     },
     points: brush === 'fill' ? [[0.5, 0.5, 1]] : [[0.1, 0.2, 0.4], [0.6, 0.7, 0.9]],
     complete: true,

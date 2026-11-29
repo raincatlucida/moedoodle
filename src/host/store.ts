@@ -4,12 +4,65 @@ import { dirname } from 'node:path'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { promisify } from 'node:util'
 import type {
-  AdminAuditEntry, LeaderboardEntry, Mark, MatchLogEntry, PublicProfile,
-  Review, ReviewDetail, ReviewMode, ReviewSummary, Role, RoomConfig, RoomPreset, User,
+  AccountBan, ActivityAward, AdminAuditEntry, DrawingActivity, FeaturedActivity, LeaderboardEntry, Mark, MatchLogEntry, PublicProfile,
+  Review, ReviewDetail, ReviewDownloadFormat, ReviewDownloads, ReviewMode, ReviewSummary, Role, RoomConfig, RoomPreset, User,
 } from '../shared/protocol.js'
 import { builtInWords } from './words.js'
 
 const escapeLike = (value: string) => value.replace(/[\\%_]/g, '\\$&')
+
+interface ReviewFilters {
+  tag?: string
+  q?: string
+  searchFields?: 'title-answer'
+  authorId?: string
+  mine?: boolean
+  mineStatus?: 'all' | 'saved' | 'pending' | 'featured'
+  activityId?: number
+  createdSince?: number
+}
+
+interface ReviewOptions extends ReviewFilters {
+  sort?: 'latest' | 'likes' | 'views'
+  viewerId?: string
+  limit?: number
+  offset?: number
+}
+
+type ActivityInput = Omit<DrawingActivity, 'id'>
+
+interface AdminUserFilters {
+  q?: string
+  role?: Role | 'all'
+  ban?: 'all' | 'active' | 'normal'
+  sort?: 'registered' | 'login'
+  limit?: number
+  offset?: number
+}
+
+const adminAccounts = 'FROM accounts LEFT JOIN account_emails ON accounts.id = account_emails.account'
+
+export class InactiveActivityError extends Error {
+  constructor() { super('该活动已结束或不存在') }
+}
+
+function mapActivity(row: Record<string, unknown>): DrawingActivity {
+  return { id: Number(row.id), title: String(row.title), description: String(row.description), active: Boolean(row.active) }
+}
+
+function mapReviewExtras(row: Record<string, unknown>) {
+  return {
+    pngDownloads: Number(row.pngDownloads ?? 0),
+    pdfDownloads: Number(row.pdfDownloads ?? 0),
+    activityId: row.activityId == null ? null : Number(row.activityId),
+    activityTitle: row.activityTitle == null ? null : String(row.activityTitle),
+    activityAward: row.activityAward == null ? null : String(row.activityAward),
+  }
+}
+
+const reviewAccess = `(featured = 1 OR ? = 1 OR authorId = ? OR EXISTS (
+  SELECT 1 FROM review_access WHERE review = web_reviews.id AND user = ?
+))`
 
 function parseTags(raw: unknown): string[] {
   if (typeof raw !== 'string' || !raw) return []
@@ -49,7 +102,14 @@ const maxDefaultWords = 3000
 const sessionLifetime = 30 * 24 * 60 * 60 * 1000
 const tokenHash = (token: string) => createHash('sha256').update(token).digest('hex')
 const dummyPasswordRecord = '0'.repeat(32) + ':' + '0'.repeat(128)
-interface Account { id: string; name: string; role: Role; username: string | null; password: string | null; banned: number }
+// banExpiresAt 为 NULL 时保留原先永久封禁的语义。
+const activeBan = 'accounts.banned <> 0 AND (accounts.banExpiresAt IS NULL OR accounts.banExpiresAt > ?)'
+const hasCredentials = "coalesce(accounts.username, '') <> '' AND coalesce(accounts.password, '') <> ''"
+
+export class AccountBannedError extends Error {
+  constructor(readonly ban: AccountBan) { super('账号已封禁') }
+}
+
 interface Word { word: string; category: string; aliases: string[] }
 
 async function derivePasswordRecord(password: string) {
@@ -88,16 +148,17 @@ const defaultSettings: ServiceSettings = {
 
 export class Store {
   private readonly db: DatabaseSync
+  private closed = false
 
   constructor(private readonly path: string) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true })
     this.db = new DatabaseSync(path)
     try {
       this.db.exec(`
+        PRAGMA busy_timeout = 5000;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA temp_store = MEMORY;
-        PRAGMA busy_timeout = 5000;
         PRAGMA cache_size = -16000;
         PRAGMA foreign_keys = ON;
         CREATE TABLE IF NOT EXISTS accounts (
@@ -111,6 +172,10 @@ export class Store {
         );
         CREATE INDEX IF NOT EXISTS web_sessions_expiry ON web_sessions(expires);
         CREATE INDEX IF NOT EXISTS web_sessions_user ON web_sessions(user);
+        CREATE TABLE IF NOT EXISTS drawing_activities (
+          id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+          active INTEGER NOT NULL DEFAULT 1
+        );
         CREATE TABLE IF NOT EXISTS web_reviews (
           id INTEGER PRIMARY KEY, title TEXT NOT NULL, answer TEXT, marks TEXT NOT NULL,
           createdAt INTEGER NOT NULL, featured INTEGER NOT NULL DEFAULT 0,
@@ -180,7 +245,7 @@ export class Store {
       this.migrateStorage()
       this.db.prepare('DELETE FROM web_sessions WHERE expires <= ?').run(Date.now())
       this.db.prepare('DELETE FROM email_verifications WHERE expires <= ?').run(Date.now())
-      this.db.prepare(`DELETE FROM accounts WHERE role = 'guest'
+      this.db.prepare(`DELETE FROM accounts WHERE role = 'guest' AND username IS NULL AND password IS NULL
         AND NOT EXISTS (SELECT 1 FROM web_sessions WHERE web_sessions.user = accounts.id)`).run()
     } catch (error) {
       this.db.close()
@@ -292,8 +357,9 @@ export class Store {
     const next = await derivePasswordRecord(replacement)
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      const updated = this.db.prepare('UPDATE accounts SET password = ? WHERE id = ? AND password = ? AND banned = 0')
-        .run(next, id, record)
+      const updated = this.db.prepare(`UPDATE accounts SET password = ?
+        WHERE id = ? AND password = ? AND role <> 'guest' AND NOT (${activeBan})`)
+        .run(next, id, record, Date.now())
       if (updated.changes) this.db.prepare('DELETE FROM web_sessions WHERE user = ?').run(id)
       this.db.exec('COMMIT')
       return updated.changes > 0
@@ -303,8 +369,21 @@ export class Store {
     }
   }
 
-  changeRole(id: string, role: 'member' | 'admin') {
-    return this.db.prepare("UPDATE accounts SET role = ? WHERE id = ? AND role <> 'guest' AND banned = 0").run(role, id).changes > 0
+  changeRole(id: string, role: Role) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const account = this.db.prepare(`SELECT role FROM accounts
+        WHERE id = ? AND ${hasCredentials} AND NOT (${activeBan})`).get(id, Date.now())
+      if (account && account.role !== role) {
+        this.db.prepare('UPDATE accounts SET role = ? WHERE id = ?').run(role, id)
+        this.db.prepare('DELETE FROM web_sessions WHERE user = ?').run(id)
+      }
+      this.db.exec('COMMIT')
+      return Boolean(account)
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
   }
 
   removeAccount(id: string) {
@@ -316,43 +395,61 @@ export class Store {
   }
 
   async login(username: string, password: string): Promise<User | null> {
-    const lookup = this.db.prepare('SELECT * FROM accounts WHERE username = ?')
-    const account = (lookup.get(username) ?? lookup.get(username.toLowerCase())) as unknown as Account | undefined
-    const record = account?.password ?? dummyPasswordRecord
+    const lookup = this.db.prepare('SELECT id, password FROM accounts WHERE username = ?')
+    const account = lookup.get(username) ?? lookup.get(username.toLowerCase())
+    const record = typeof account?.password === 'string' ? account.password : dummyPasswordRecord
     const match = await matchesPassword(password, record)
-    if (!account || !account.password || !match || account.banned) return null
-    let expected = record
-    if (record.startsWith('dart-sha256:')) {
-      expected = await derivePasswordRecord(password)
-      const upgraded = this.db.prepare('UPDATE accounts SET password = ? WHERE id = ? AND password = ? AND banned = 0')
-        .run(expected, account.id, record)
-      if (!upgraded.changes) return null
-    }
-    // A concurrent credential change can invalidate the password while scrypt runs.
-    const current = this.db.prepare(`
+    if (!match || typeof account?.id !== 'string' || typeof account.password !== 'string') return null
+    const id = account.id
+    const lookupCurrent = this.db.prepare(`
       SELECT accounts.id, accounts.name, accounts.role,
+        (${activeBan}) AS banned, accounts.banExpiresAt, accounts.banReason,
         coalesce(account_profiles.avatarEmoji, '🐱') AS avatarEmoji,
         coalesce(account_profiles.avatarColor, '#3b82f6') AS avatarColor,
         coalesce(account_profiles.favoriteBrush, 'round') AS favoriteBrush,
         coalesce(account_profiles.showOnline, 1) AS showOnline
       FROM accounts
       LEFT JOIN account_profiles ON accounts.id = account_profiles.account
-      WHERE accounts.id = ? AND accounts.password = ? AND accounts.banned = 0
-    `).get(account.id, expected) as Record<string, unknown> | undefined
-    if (current) {
-      this.db.prepare('UPDATE accounts SET lastLoginAt = ? WHERE id = ?').run(Date.now(), account.id)
+      WHERE accounts.id = ? AND accounts.password = ?
+    `)
+    // 密码校验期间凭据或封禁状态可能发生变化，使用当前记录判断能否登录。
+    const readCurrent = (expected: string) => {
+      const row = lookupCurrent.get(Date.now(), id, expected)
+      if (row?.banned) throw new AccountBannedError({
+        expiresAt: row.banExpiresAt === null ? null : Number(row.banExpiresAt),
+        reason: String(row.banReason ?? ''),
+      })
+      return row
     }
-    return current ? mapUser(current) : null
+    let current = readCurrent(record)
+    if (!current) return null
+    if (record.startsWith('dart-sha256:')) {
+      const expected = await derivePasswordRecord(password)
+      const upgraded = this.db.prepare(`UPDATE accounts SET password = ?
+        WHERE id = ? AND password = ? AND NOT (${activeBan})`).run(expected, id, record, Date.now())
+      if (!upgraded.changes) {
+        readCurrent(record)
+        return null
+      }
+      current = readCurrent(expected)
+      if (!current) return null
+    }
+    this.db.prepare('UPDATE accounts SET lastLoginAt = ? WHERE id = ?').run(Date.now(), id)
+    return mapUser(current)
   }
 
   session(user: string) {
     const token = randomBytes(32).toString('base64url')
-    this.db.prepare('INSERT INTO web_sessions VALUES (?, ?, ?)').run(tokenHash(token), user, Date.now() + sessionLifetime)
+    const now = Date.now()
+    const added = this.db.prepare(`INSERT INTO web_sessions(digest, user, expires)
+      SELECT ?, id, ? FROM accounts WHERE id = ? AND NOT (${activeBan})`).run(tokenHash(token), now + sessionLifetime, user, now)
+    if (!added.changes) return null
     return { token, maxAge: sessionLifetime }
   }
 
   authenticate(token?: string) {
     if (!token || !/^[a-zA-Z0-9_-]{43}$/.test(token)) return
+    const now = Date.now()
     const row = this.db.prepare(`
       SELECT accounts.id, accounts.name, accounts.role,
         coalesce(account_profiles.avatarEmoji, '🐱') AS avatarEmoji,
@@ -362,19 +459,20 @@ export class Store {
       FROM accounts
       JOIN web_sessions ON accounts.id = web_sessions.user
       LEFT JOIN account_profiles ON accounts.id = account_profiles.account
-      WHERE web_sessions.digest = ? AND web_sessions.expires > ? AND accounts.banned = 0
-    `).get(tokenHash(token), Date.now()) as Record<string, unknown> | undefined
+      WHERE web_sessions.digest = ? AND web_sessions.expires > ? AND NOT (${activeBan})
+    `).get(tokenHash(token), now, now) as Record<string, unknown> | undefined
     return row ? mapUser(row) : undefined
   }
 
   isSessionActive(token?: string) {
     if (!token || !/^[a-zA-Z0-9_-]{43}$/.test(token)) return false
+    const now = Date.now()
     return Boolean(this.db.prepare(`
       SELECT 1 FROM web_sessions
       JOIN accounts ON accounts.id = web_sessions.user
-      WHERE web_sessions.digest = ? AND web_sessions.expires > ? AND accounts.banned = 0
+      WHERE web_sessions.digest = ? AND web_sessions.expires > ? AND NOT (${activeBan})
       LIMIT 1
-    `).get(tokenHash(token), Date.now()))
+    `).get(tokenHash(token), now, now))
   }
 
   pruneExpired(now = Date.now(), batchSize = 500) {
@@ -392,7 +490,7 @@ export class Store {
     const guests = Number(this.db.prepare(`
       DELETE FROM accounts WHERE id IN (
         SELECT id FROM accounts
-        WHERE role = 'guest' AND coalesce(createdAt, 0) <= ?
+        WHERE role = 'guest' AND username IS NULL AND password IS NULL AND coalesce(createdAt, 0) <= ?
           AND NOT EXISTS (SELECT 1 FROM web_sessions WHERE web_sessions.user = accounts.id)
         LIMIT ?
       )
@@ -441,8 +539,22 @@ export class Store {
       if (!reviewColumns.some(column => column.name === 'authorId')) {
         this.db.exec('ALTER TABLE web_reviews ADD COLUMN authorId TEXT')
       }
+      if (!reviewColumns.some(column => column.name === 'activityId')) {
+        this.db.exec('ALTER TABLE web_reviews ADD COLUMN activityId INTEGER REFERENCES drawing_activities(id)')
+      }
+      if (!reviewColumns.some(column => column.name === 'activityAward')) {
+        this.db.exec('ALTER TABLE web_reviews ADD COLUMN activityAward TEXT')
+      }
+      if (!reviewColumns.some(column => column.name === 'pngDownloads')) {
+        this.db.exec('ALTER TABLE web_reviews ADD COLUMN pngDownloads INTEGER NOT NULL DEFAULT 0')
+      }
+      if (!reviewColumns.some(column => column.name === 'pdfDownloads')) {
+        this.db.exec('ALTER TABLE web_reviews ADD COLUMN pdfDownloads INTEGER NOT NULL DEFAULT 0')
+      }
       this.db.exec('CREATE INDEX IF NOT EXISTS web_reviews_author_id ON web_reviews(authorId)')
       this.db.exec('CREATE INDEX IF NOT EXISTS web_reviews_featured_id ON web_reviews(featured, id DESC)')
+      this.db.exec('CREATE INDEX IF NOT EXISTS web_reviews_featured_created_at ON web_reviews(featured, createdAt)')
+      this.db.exec('CREATE INDEX IF NOT EXISTS web_reviews_activity_featured ON web_reviews(activityId, featured, id DESC) WHERE activityId IS NOT NULL')
       this.db.exec('CREATE INDEX IF NOT EXISTS web_reviews_featured_likes ON web_reviews(featured, likes DESC, id DESC)')
       this.db.exec('CREATE INDEX IF NOT EXISTS web_reviews_featured_views ON web_reviews(featured, views DESC, id DESC)')
       this.db.exec('CREATE INDEX IF NOT EXISTS web_reviews_submitted_featured_id ON web_reviews(submitted, featured, id DESC)')
@@ -463,6 +575,12 @@ export class Store {
       }
       if (!accountColumns.some(column => column.name === 'gamesPlayed')) {
         this.db.exec('ALTER TABLE accounts ADD COLUMN gamesPlayed INTEGER NOT NULL DEFAULT 0')
+      }
+      if (!accountColumns.some(column => column.name === 'banExpiresAt')) {
+        this.db.exec('ALTER TABLE accounts ADD COLUMN banExpiresAt INTEGER')
+      }
+      if (!accountColumns.some(column => column.name === 'banReason')) {
+        this.db.exec('ALTER TABLE accounts ADD COLUMN banReason TEXT')
       }
       const marker = this.db.prepare("SELECT 1 FROM web_settings WHERE key = 'default_words_v1'").get()
       if (!marker) {
@@ -516,18 +634,71 @@ export class Store {
     return this.db.prepare('DELETE FROM room_presets WHERE id = ? AND owner = ?').run(id, owner).changes > 0
   }
 
+  activities(publicOnly = false): DrawingActivity[] {
+    const visibility = publicOnly ? `WHERE active = 1 OR EXISTS (
+      SELECT 1 FROM web_reviews WHERE activityId = drawing_activities.id AND featured = 1
+    )` : ''
+    return this.db.prepare(`
+      SELECT id, title, description, active FROM drawing_activities
+      ${visibility}
+      ORDER BY active DESC, id DESC
+    `).all().map(mapActivity)
+  }
+
+  homeActivities(): FeaturedActivity[] {
+    const awards = new Map<number, ActivityAward[]>()
+    const rows = this.db.prepare(`
+      SELECT activityId, id, title, author, authorId, activityAward FROM web_reviews
+      WHERE activityId IS NOT NULL AND featured = 1 AND activityAward IS NOT NULL ORDER BY id DESC
+    `).all()
+    for (const row of rows) {
+      const activityId = Number(row.activityId)
+      const entries = awards.get(activityId) ?? []
+      entries.push({
+        id: Number(row.id),
+        title: String(row.title),
+        author: row.author == null ? null : String(row.author),
+        authorId: row.authorId == null ? null : String(row.authorId),
+        award: String(row.activityAward),
+      })
+      awards.set(activityId, entries)
+    }
+    return this.activities(true)
+      .map(activity => ({ ...activity, awards: awards.get(activity.id) ?? [] }))
+      .filter(activity => activity.active || activity.awards.length > 0)
+  }
+
+  saveActivity(activity: ActivityInput, id?: number): DrawingActivity | undefined {
+    const { title, description, active } = activity
+    const row = id === undefined
+      ? this.db.prepare('INSERT INTO drawing_activities(title, description, active) VALUES (?, ?, ?) RETURNING id')
+        .get(title, description, Number(active))
+      : this.db.prepare('UPDATE drawing_activities SET title = ?, description = ?, active = ? WHERE id = ? RETURNING id')
+        .get(title, description, Number(active), id)
+    if (row) return { ...activity, id: Number(row.id) }
+  }
+
+  setActivityAward(id: number, award: string | null) {
+    return this.db.prepare(`
+      UPDATE web_reviews SET activityAward = ?
+      WHERE id = ? AND activityId IS NOT NULL AND featured = 1
+    `).run(award, id).changes > 0
+  }
+
   saveReview(title: string, answer: string | null, marks: Mark[], users: Iterable<string>,
-    { mode = 'multiplayer', author = null, authorId = null, roomCode = null, submissionReason = null, submitted = 0, tags = [] }:
-      { mode?: ReviewMode; author?: string | null; authorId?: string | null; roomCode?: string | null; submissionReason?: string | null; submitted?: number; tags?: string[] } = {},
+    { mode = 'multiplayer', author = null, authorId = null, roomCode = null, submissionReason = null, submitted = 0, tags = [], activityId = null }:
+      { mode?: ReviewMode; author?: string | null; authorId?: string | null; roomCode?: string | null; submissionReason?: string | null; submitted?: number; tags?: string[]; activityId?: number | null } = {},
   ) {
     if (!marks.length) return
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const createdAt = Date.now()
       const cleanTags = JSON.stringify(tags)
+      const activity = activityId === null ? undefined : this.db.prepare('SELECT title FROM drawing_activities WHERE id = ? AND active = 1').get(activityId)
+      if (activityId !== null && !activity) throw new InactiveActivityError()
       const result = this.db.prepare(
-        'INSERT INTO web_reviews(title, answer, marks, createdAt, mode, author, authorId, roomCode, submissionReason, submitted, tags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      ).run(title, answer, JSON.stringify(marks), createdAt, mode, author, authorId, roomCode, submissionReason, submitted, cleanTags)
+        'INSERT INTO web_reviews(title, answer, marks, createdAt, mode, author, authorId, roomCode, submissionReason, submitted, tags, activityId) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(title, answer, JSON.stringify(marks), createdAt, mode, author, authorId, roomCode, submissionReason, submitted, cleanTags, activityId)
       const addAccess = this.db.prepare('INSERT INTO review_access VALUES (?, ?)')
       for (const user of new Set(users)) addAccess.run(result.lastInsertRowid, user)
       const settings = this.serviceSettings()
@@ -546,6 +717,11 @@ export class Store {
         markCount: marks.length,
         likes: 0,
         views: 0,
+        pngDownloads: 0,
+        pdfDownloads: 0,
+        activityId,
+        activityTitle: activity ? String(activity.title) : null,
+        activityAward: null,
         tags,
         submitted,
       }
@@ -575,7 +751,7 @@ export class Store {
     user: string | undefined,
     before: number,
     featured: boolean,
-    options: { tag?: string; q?: string; authorId?: string; mine?: boolean },
+    options: ReviewFilters,
     includeBefore: boolean,
   ) {
     const conditions: string[] = []
@@ -601,7 +777,13 @@ export class Store {
         )`)
         params.push(user, user, user)
       }
-      if (featured) conditions.push('web_reviews.featured = 1')
+      if (featured || options.mineStatus === 'featured') {
+        conditions.push('web_reviews.featured = 1')
+      }
+      if (options.mineStatus === 'saved' || options.mineStatus === 'pending') {
+        conditions.push('web_reviews.featured = 0 AND web_reviews.submitted = ?')
+        params.push(Number(options.mineStatus === 'pending'))
+      }
     } else if (featured) {
       conditions.push('web_reviews.featured = 1')
     } else {
@@ -616,11 +798,21 @@ export class Store {
       conditions.push("json_valid(web_reviews.tags) = 1 AND EXISTS (SELECT 1 FROM json_each(web_reviews.tags) WHERE value = ?)")
       params.push(options.tag)
     }
+    if (options.createdSince !== undefined) {
+      conditions.push('web_reviews.createdAt >= ?')
+      params.push(options.createdSince)
+    }
+    if (options.activityId !== undefined) {
+      conditions.push('web_reviews.activityId = ?')
+      params.push(options.activityId)
+    }
     const keyword = options.q?.trim()
     if (keyword) {
       const pattern = `%${escapeLike(keyword)}%`
-      conditions.push("(web_reviews.title LIKE ? ESCAPE '\\' OR coalesce(web_reviews.answer, '') LIKE ? ESCAPE '\\' OR coalesce(web_reviews.author, '') LIKE ? ESCAPE '\\')")
-      params.push(pattern, pattern, pattern)
+      const matches = ["web_reviews.title LIKE ? ESCAPE '\\'", "coalesce(web_reviews.answer, '') LIKE ? ESCAPE '\\'"]
+      if (options.searchFields !== 'title-answer') matches.push("coalesce(web_reviews.author, '') LIKE ? ESCAPE '\\'")
+      conditions.push(`(${matches.join(' OR ')})`)
+      params.push(...matches.map(() => pattern))
     }
     return {
       whereClause: conditions.length ? `WHERE ${conditions.join(' AND ')}` : '',
@@ -632,15 +824,7 @@ export class Store {
     user: string | undefined,
     before: number,
     featured: boolean,
-    options: {
-      sort?: 'latest' | 'likes' | 'views'
-      tag?: string
-      q?: string
-      authorId?: string
-      mine?: boolean
-      viewerId?: string
-      offset?: number
-    },
+    options: ReviewOptions,
     limit: number,
   ): ReviewSummary[] {
     const orderBy = options.sort === 'likes'
@@ -656,6 +840,8 @@ export class Store {
         web_reviews.featured, web_reviews.mode, web_reviews.author, web_reviews.authorId,
         web_reviews.roomCode, web_reviews.likes, web_reviews.views, web_reviews.tags,
         web_reviews.submitted, web_reviews.submissionReason,
+        web_reviews.pngDownloads, web_reviews.pdfDownloads, web_reviews.activityId, web_reviews.activityAward,
+        (SELECT title FROM drawing_activities WHERE id = web_reviews.activityId) AS activityTitle,
         CASE WHEN json_valid(web_reviews.marks) = 1 THEN json_array_length(web_reviews.marks) ELSE 0 END AS markCount,
         EXISTS (SELECT 1 FROM review_likes WHERE review = web_reviews.id AND user = ?) AS liked,
         EXISTS (SELECT 1 FROM review_access WHERE review = web_reviews.id AND user = ?) AS hasAccess,
@@ -689,6 +875,7 @@ export class Store {
         views: Number(row.views ?? 0),
         tags: parseTags(row.tags),
         liked: Boolean(row.liked),
+        ...mapReviewExtras(row),
         ...(options.mine ? {
           submitted: Number(row.submitted ?? 0),
           ...(canSeeReason ? { submissionReason: row.submissionReason == null ? null : String(row.submissionReason) } : {}),
@@ -698,32 +885,14 @@ export class Store {
   }
 
   reviews(user: string | undefined, before: number, featured: boolean,
-    options: {
-      sort?: 'latest' | 'likes' | 'views'
-      tag?: string
-      q?: string
-      authorId?: string
-      mine?: boolean
-      viewerId?: string
-      limit?: number
-      offset?: number
-    } = {},
+    options: ReviewOptions = {},
   ): Review[] {
     const limit = Math.min(60, Math.max(1, Math.trunc(options.limit ?? 24)))
     return this.queryReviews(user, before, featured, options, limit)
   }
 
   reviewsPage(user: string | undefined, before: number, featured: boolean,
-    options: {
-      sort?: 'latest' | 'likes' | 'views'
-      tag?: string
-      q?: string
-      authorId?: string
-      mine?: boolean
-      viewerId?: string
-      limit?: number
-      offset?: number
-    } = {},
+    options: ReviewOptions = {},
   ) {
     const limit = Math.min(60, Math.max(1, Math.trunc(options.limit ?? 24)))
     const fetched = this.queryReviews(user, before, featured, options, limit + 1)
@@ -737,6 +906,17 @@ export class Store {
 
   incrementReviewViews(id: number) {
     this.db.prepare('UPDATE web_reviews SET views = views + 1 WHERE id = ?').run(id)
+  }
+
+  recordReviewDownload(id: number, format: ReviewDownloadFormat, user?: User): ReviewDownloads | undefined {
+    const column = format === 'png' ? 'pngDownloads' : 'pdfDownloads'
+    const viewer = user?.id ?? ''
+    const row = this.db.prepare(`
+      UPDATE web_reviews SET ${column} = ${column} + 1
+      WHERE id = ? AND ${reviewAccess}
+      RETURNING pngDownloads, pdfDownloads
+    `).get(id, Number(user?.role === 'admin'), viewer, viewer)
+    if (row) return { pngDownloads: Number(row.pngDownloads), pdfDownloads: Number(row.pdfDownloads) }
   }
 
   toggleReviewLike(reviewId: number, accountId: string) {
@@ -842,7 +1022,7 @@ export class Store {
   reviewCount(
     user: string | undefined,
     featured: boolean,
-    options: { tag?: string; q?: string; authorId?: string; mine?: boolean } = {},
+    options: ReviewFilters = {},
   ) {
     const { whereClause, params } = this.buildReviewWhere(user, Number.MAX_SAFE_INTEGER, featured, options, false)
     return Number(this.db.prepare(`SELECT count(*) AS count FROM web_reviews ${whereClause}`).get(...params)?.count ?? 0)
@@ -863,12 +1043,12 @@ export class Store {
     const row = this.db.prepare(`
       SELECT id, title, answer, createdAt, featured, mode, author, authorId, roomCode,
         submitted, submissionReason, likes, views, tags, marks,
+        pngDownloads, pdfDownloads, activityId, activityAward,
+        (SELECT title FROM drawing_activities WHERE id = web_reviews.activityId) AS activityTitle,
         EXISTS (SELECT 1 FROM review_likes WHERE review = web_reviews.id AND user = ?) AS liked,
         EXISTS (SELECT 1 FROM review_access WHERE review = web_reviews.id AND user = ?) AS hasAccess
       FROM web_reviews
-      WHERE id = ? AND (featured = 1 OR ? = 1 OR authorId = ? OR EXISTS (
-        SELECT 1 FROM review_access WHERE review = web_reviews.id AND user = ?
-      ))
+      WHERE id = ? AND ${reviewAccess}
     `).get(viewer, viewer, id, Number(user?.role === 'admin'), viewer, viewer) as Record<string, unknown> | undefined
     if (!row) return
     const isOwnerOrAdmin = user?.role === 'admin' || Boolean(
@@ -889,6 +1069,7 @@ export class Store {
       views: Number(row.views ?? 0),
       tags: parseTags(row.tags),
       liked: Boolean(row.liked),
+      ...mapReviewExtras(row),
       submitted: Number(row.submitted ?? 0),
       ...(isOwnerOrAdmin ? { submissionReason: row.submissionReason == null ? null : String(row.submissionReason) } : {}),
     }
@@ -923,12 +1104,13 @@ export class Store {
   recordRanking(account: string, score: number, flowers: number) {
     this.db.prepare(`
       INSERT INTO rankings(account, score, flowers)
-      SELECT id, ?, ? FROM accounts WHERE id = ? AND role <> 'guest' AND banned = 0
+      SELECT id, ?, ? FROM accounts WHERE id = ? AND role <> 'guest' AND NOT (${activeBan})
       ON CONFLICT(account) DO UPDATE SET score = score + excluded.score, flowers = flowers + excluded.flowers
-    `).run(score, flowers, account)
+    `).run(score, flowers, account, Date.now())
   }
 
   leaderboard(): { score: LeaderboardEntry[]; flowers: LeaderboardEntry[] } {
+    const now = Date.now()
     const entries = (column: 'score' | 'flowers'): LeaderboardEntry[] => this.db.prepare(`
       SELECT accounts.id AS id, accounts.name AS name, rankings.score AS score, rankings.flowers AS flowers,
         coalesce(account_profiles.avatarEmoji, '🐱') AS avatarEmoji,
@@ -936,10 +1118,10 @@ export class Store {
       FROM rankings
       JOIN accounts ON accounts.id = rankings.account
       LEFT JOIN account_profiles ON accounts.id = account_profiles.account
-      WHERE accounts.banned = 0 AND rankings.${column} > 0
+      WHERE NOT (${activeBan}) AND rankings.${column} > 0
       ORDER BY rankings.${column} DESC, rankings.account ASC
       LIMIT 20
-    `).all().map(row => ({
+    `).all(now).map(row => ({
       id: String(row.id),
       name: String(row.name),
       score: Number(row.score ?? 0),
@@ -975,7 +1157,7 @@ export class Store {
   }
 
   dataStats() {
-    const tables = ['accounts', 'web_sessions', 'web_reviews', 'custom_words', 'word_suggestions', 'match_logs', 'room_presets', 'admin_audit'] as const
+    const tables = ['accounts', 'web_sessions', 'web_reviews', 'drawing_activities', 'custom_words', 'word_suggestions', 'match_logs', 'room_presets', 'admin_audit'] as const
     const bytes = [this.path, this.path + '-wal'].reduce((total, file) => total + (statSync(file, { throwIfNoEntry: false })?.size ?? 0), 0)
     const counts: Record<string, number> = Object.fromEntries(tables.map(table => [table,
       Number(this.db.prepare('SELECT count(*) AS count FROM ' + table).get()?.count ?? 0),
@@ -1054,6 +1236,7 @@ export class Store {
     return {
       createdAt: Date.now(), announcement: this.announcement(), settings: this.serviceSettings(), leaderboard: this.leaderboard(),
       words: this.words('全部'), featured: this.reviews(undefined, Number.MAX_SAFE_INTEGER, true),
+      activities: this.activities(),
       matchLogs: this.db.prepare('SELECT id, title, players, completedRounds, createdAt, winner, roomCode FROM match_logs ORDER BY id DESC LIMIT 200').all(),
       reviews: this.db.prepare('SELECT id, title, mode, featured, createdAt, author, roomCode FROM web_reviews ORDER BY id DESC LIMIT 200').all(),
     }
@@ -1064,18 +1247,56 @@ export class Store {
     for (const id of ids) stmt.run(id)
   }
 
+  private selectAdminUsers(now: number, orderBy: string, limit: number, offset = 0, whereClause = '', params: SQLInputValue[] = []) {
+    return this.db.prepare(`
+      SELECT accounts.id, accounts.name, accounts.username, accounts.role, (${activeBan}) AS banned,
+        accounts.banExpiresAt, accounts.banReason,
+        (${hasCredentials}) AS hasCredentials,
+        accounts.createdAt, accounts.lastLoginAt, accounts.gamesPlayed,
+        account_emails.email, account_emails.verified,
+        coalesce(rankings.score, 0) AS score, coalesce(rankings.flowers, 0) AS flowers
+      ${adminAccounts}
+      LEFT JOIN rankings ON accounts.id = rankings.account
+      ${whereClause}
+      ORDER BY ${orderBy}
+      LIMIT ? OFFSET ?
+    `).all(now, ...params, limit, offset).map(row => ({
+      ...row,
+      banExpiresAt: row.banned ? row.banExpiresAt : null,
+      banReason: row.banned ? row.banReason : null,
+    }))
+  }
+
+  adminUsers(options: AdminUserFilters = {}) {
+    const limit = Math.min(100, Math.max(1, Math.trunc(options.limit ?? 25)))
+    const offset = Math.max(0, Math.trunc(options.offset ?? 0))
+    const now = Date.now()
+    const conditions: string[] = []
+    const params: SQLInputValue[] = []
+    const keyword = options.q?.trim()
+    if (keyword) {
+      const pattern = `%${escapeLike(keyword)}%`
+      conditions.push(`(accounts.name LIKE ? ESCAPE '\\' OR coalesce(accounts.username, '') LIKE ? ESCAPE '\\'
+        OR coalesce(account_emails.email, '') LIKE ? ESCAPE '\\' OR accounts.id LIKE ? ESCAPE '\\')`)
+      params.push(pattern, pattern, pattern, pattern)
+    }
+    if (options.role && options.role !== 'all') {
+      conditions.push('accounts.role = ?')
+      params.push(options.role)
+    }
+    if (options.ban === 'active' || options.ban === 'normal') {
+      conditions.push(options.ban === 'active' ? `(${activeBan})` : `NOT (${activeBan})`)
+      params.push(now)
+    }
+    const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+    const orderBy = options.sort === 'login' ? 'accounts.lastLoginAt DESC, accounts.rowid DESC' : 'accounts.createdAt DESC, accounts.rowid DESC'
+    const total = Number(this.db.prepare(`SELECT count(*) AS count ${adminAccounts} ${whereClause}`).get(...params)?.count ?? 0)
+    return { users: this.selectAdminUsers(now, orderBy, limit, offset, whereClause, params), total }
+  }
+
   adminOverview() {
     return {
-      users: this.db.prepare(`
-        SELECT accounts.id, accounts.name, accounts.username, accounts.role, accounts.banned,
-          accounts.createdAt, accounts.lastLoginAt, accounts.gamesPlayed,
-          account_emails.email, account_emails.verified,
-          coalesce(rankings.score, 0) AS score, coalesce(rankings.flowers, 0) AS flowers
-        FROM accounts
-        LEFT JOIN account_emails ON accounts.id = account_emails.account
-        LEFT JOIN rankings ON accounts.id = rankings.account
-        ORDER BY accounts.rowid DESC LIMIT 500
-      `).all(),
+      users: this.selectAdminUsers(Date.now(), 'accounts.rowid DESC', 500),
       reviews: this.db.prepare('SELECT id, title, answer, createdAt, featured, mode, author, roomCode, submissionReason, submitted FROM web_reviews WHERE submitted = 1 OR featured = 1 ORDER BY featured ASC, submitted DESC, id DESC LIMIT 200').all(),
       words: this.words('全部'),
     }
@@ -1087,8 +1308,27 @@ export class Store {
   }
 
   setBan(id: string, banned: boolean) {
-    this.db.prepare("UPDATE accounts SET banned = ? WHERE id = ? AND role <> 'admin'").run(Number(banned), id)
-    if (banned) this.db.prepare('DELETE FROM web_sessions WHERE user IN (SELECT id FROM accounts WHERE id = ? AND banned = 1)').run(id)
+    this.setBans([id], banned ? { expiresAt: null, reason: '' } : null)
+  }
+
+  setBans(ids: readonly string[], ban: AccountBan | null) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const update = this.db.prepare(`UPDATE accounts SET banned = ?, banExpiresAt = ?, banReason = ?
+        WHERE id = ? AND role <> 'admin'`)
+      const revoke = this.db.prepare('DELETE FROM web_sessions WHERE user = ?')
+      const changed = new Set<string>()
+      for (const id of ids) {
+        if (changed.has(id) || !update.run(Number(ban !== null), ban?.expiresAt ?? null, ban?.reason ?? null, id).changes) continue
+        changed.add(id)
+        if (ban) revoke.run(id)
+      }
+      this.db.exec('COMMIT')
+      return changed
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
   }
 
   featureReview(id: number, featured: boolean) {
@@ -1174,7 +1414,7 @@ export class Store {
   }
 
   rejectReviews(ids: number[]) {
-    const stmt = this.db.prepare('UPDATE web_reviews SET submitted = 0, featured = 0 WHERE id = ?')
+    const stmt = this.db.prepare('UPDATE web_reviews SET submitted = 0, featured = 0, activityAward = NULL WHERE id = ?')
     let updated = 0
     this.db.exec('BEGIN IMMEDIATE')
     try {
@@ -1187,7 +1427,7 @@ export class Store {
     return updated
   }
 
-  adminAudit(options: { limit?: number; offset?: number; q?: string } = {}): { entries: AdminAuditEntry[]; total: number } {
+  adminAudit(options: { limit?: number; offset?: number; q?: string; action?: string; createdSince?: number } = {}): { entries: AdminAuditEntry[]; total: number } {
     const limit = Math.min(100, Math.max(1, Math.trunc(options.limit ?? 50)))
     const offset = Math.max(0, Math.trunc(options.offset ?? 0))
     const keyword = options.q?.trim()
@@ -1197,6 +1437,14 @@ export class Store {
       const pattern = `%${escapeLike(keyword)}%`
       conditions.push("(admin_audit.action LIKE ? ESCAPE '\\' OR coalesce(admin_audit.target, '') LIKE ? ESCAPE '\\' OR admin_audit.actor LIKE ? ESCAPE '\\' OR coalesce(accounts.name, '') LIKE ? ESCAPE '\\')")
       params.push(pattern, pattern, pattern, pattern)
+    }
+    if (options.action) {
+      conditions.push('admin_audit.action = ?')
+      params.push(options.action)
+    }
+    if (options.createdSince !== undefined) {
+      conditions.push('admin_audit.createdAt >= ?')
+      params.push(options.createdSince)
     }
     const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
     const total = Number(this.db.prepare(`
@@ -1227,7 +1475,7 @@ export class Store {
     }
   }
 
-  matchLogs(options: { limit?: number; offset?: number; q?: string } = {}): { matches: MatchLogEntry[]; total: number } {
+  matchLogs(options: { limit?: number; offset?: number; q?: string; createdSince?: number } = {}): { matches: MatchLogEntry[]; total: number } {
     const limit = Math.min(100, Math.max(1, Math.trunc(options.limit ?? 50)))
     const offset = Math.max(0, Math.trunc(options.offset ?? 0))
     const keyword = options.q?.trim()
@@ -1237,6 +1485,10 @@ export class Store {
       const pattern = `%${escapeLike(keyword)}%`
       conditions.push("(title LIKE ? ESCAPE '\\' OR coalesce(winner, '') LIKE ? ESCAPE '\\' OR coalesce(roomCode, '') LIKE ? ESCAPE '\\')")
       params.push(pattern, pattern, pattern)
+    }
+    if (options.createdSince !== undefined) {
+      conditions.push('createdAt >= ?')
+      params.push(options.createdSince)
     }
     const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
     const total = Number(this.db.prepare(`SELECT count(*) AS count FROM match_logs ${whereClause}`).get(...params)?.count ?? 0)
@@ -1261,7 +1513,15 @@ export class Store {
     }
   }
 
-  adminReviews(options: { status?: 'all' | 'pending' | 'featured'; q?: string; limit?: number; offset?: number } = {}) {
+  adminReviews(options: {
+    status?: 'all' | 'pending' | 'featured'
+    q?: string
+    activityId?: number
+    mode?: ReviewMode
+    createdSince?: number
+    limit?: number
+    offset?: number
+  } = {}) {
     const limit = Math.min(200, Math.max(1, Math.trunc(options.limit ?? 100)))
     const offset = Math.max(0, Math.trunc(options.offset ?? 0))
     const status = options.status ?? 'all'
@@ -1273,6 +1533,18 @@ export class Store {
           : '(submitted = 1 OR featured = 1)',
     ]
     const params: SQLInputValue[] = []
+    if (options.activityId !== undefined) {
+      conditions.push('activityId = ?')
+      params.push(options.activityId)
+    }
+    if (options.mode) {
+      conditions.push('mode = ?')
+      params.push(options.mode)
+    }
+    if (options.createdSince !== undefined) {
+      conditions.push('createdAt >= ?')
+      params.push(options.createdSince)
+    }
     const keyword = options.q?.trim()
     if (keyword) {
       const pattern = `%${escapeLike(keyword)}%`
@@ -1286,6 +1558,8 @@ export class Store {
     const rows = this.db.prepare(`
       SELECT id, title, answer, createdAt, featured, mode, author, authorId, roomCode,
         submissionReason, submitted, likes, views, tags,
+        pngDownloads, pdfDownloads, activityId, activityAward,
+        (SELECT title FROM drawing_activities WHERE id = web_reviews.activityId) AS activityTitle,
         CASE WHEN json_valid(marks) = 1 THEN json_array_length(marks) ELSE 0 END AS markCount
       FROM web_reviews
       ${whereClause}
@@ -1308,12 +1582,24 @@ export class Store {
       tags: parseTags(row.tags),
       submitted: Number(row.submitted ?? 0),
       submissionReason: row.submissionReason == null ? null : String(row.submissionReason),
+      ...mapReviewExtras(row),
     }))
     return { reviews, pendingCount, featuredCount, total }
   }
 
+  isReady() {
+    if (this.closed) return false
+    try {
+      return Boolean(this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'web_settings'").get())
+    } catch {
+      return false
+    }
+  }
+
   close() {
-    try { this.db.exec('PRAGMA optimize') } catch {}
+    if (this.closed) return
+    try { this.db.exec('PRAGMA optimize') } catch { /* 优化可在下次关闭时重试。 */ }
     this.db.close()
+    this.closed = true
   }
 }

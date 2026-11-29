@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { after, before, describe, test } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
+import { paginateRooms } from '../../src/browser/main.js'
 import {
   createClient,
   fetchServedSite,
@@ -768,6 +769,7 @@ describe('Tier 1 — Feature 6: Profile social loop (website, rename sync, /api/
     ws2.send({ type: 'join', room: code, password: '' })
     await ws1.waitFor('state', e => (e.state?.players.length ?? 0) === 2)
     ws1.send({ type: 'start' })
+    await ws1.selectWord()
     const drawState = await ws1.waitFor<{ type: 'state'; state: RoomStateDto }>('state', e => e.state.phase === 'drawing')
     const artistWs = drawState.state!.artist === u1.id ? ws1 : ws2
     const guessWs = drawState.state!.artist === u1.id ? ws2 : ws1
@@ -870,6 +872,7 @@ describe('Tier 1 — Feature 7: Admin observability (audit, matches, reviews fil
     ws2.send({ type: 'join', room: code, password: '' })
     await ws1.waitFor('state', e => (e.state?.players.length ?? 0) === 2)
     ws1.send({ type: 'start' })
+    await ws1.selectWord()
     const draw = await ws1.waitFor<{ type: 'state'; state: RoomStateDto }>('state', e => e.state.phase === 'drawing')
     const guessWs = draw.state!.artist === u1.id ? ws2 : ws1
     guessWs.send({ type: 'chat', text: draw.state!.prompt! })
@@ -1367,9 +1370,11 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     assert.match(bundle.html, /data-admin="matches"/)
   })
 
-  test('F16.2 served JS fixes empty users table colSpan to 10 (no colSpan=9)', () => {
-    assert.equal(/colSpan\s*=\s*9\b/.test(bundle.allJs), false, 'colSpan=9 bug must be fixed')
-    assert(/colSpan\s*=\s*10\b/.test(bundle.allJs), 'colSpan=10 should be used for 10-column users table')
+  test('F16.2 served assets provide member cards and an accessible empty state', () => {
+    for (const token of ['admin-users-table', 'admin-list-status', '暂无匹配成员', '全选本页']) {
+      assert(bundle.allJs.includes(token), `missing ${token} in member list bundle`)
+    }
+    assert.match(bundle.css, /\.admin-card-table tbody tr\s*\{[^}]*display:\s*grid\b/)
   })
 
   test('F16.3 served JS fixes IME-breaking user search re-render (no whole-container wipe with setSelectionRange hack)', () => {
@@ -1556,7 +1561,7 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     })
   })
 
-  test('F18.2 runtime DrawingCanvas wheel zoom (ctrlKey) with guide active composites without per-frame mark or guide re-stroking', async () => {
+  test('F18.2 runtime DrawingCanvas leaves zoom, rendering and browser defaults unchanged on desktop wheel', async () => {
     await withCanvasDomShims(async envShim => {
       const mod = await import(CANVAS_MOD) as { DrawingCanvas: new (c: unknown, s: () => boolean) => Record<string, (...a: unknown[]) => unknown> }
       const canvas = envShim.createCanvasElement()
@@ -1567,30 +1572,25 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
       dc.loadBoard(makeMarks(80, { includeFill: true }))
       envShim.flushRaf()
 
-      let lastZoom = 1
-      canvas.addEventListener('zoomchange', e => {
-        const ev = e as { detail?: { zoom?: number } }
-        if (typeof ev.detail?.zoom === 'number') lastZoom = ev.detail.zoom
-      })
+      let zoomEvents = 0
+      canvas.addEventListener('zoomchange', () => { zoomEvents++ })
 
       envShim.resetMetrics()
-      for (let i = 0; i < 12; i++) {
-        canvas.dispatchEvent(envShim.createWheelEvent({ ctrlKey: true, deltaY: -45 }))
+      let prevented = false
+      for (const modifiers of [{}, { ctrlKey: true }, { metaKey: true }]) {
+        canvas.dispatchEvent({
+          ...envShim.createWheelEvent({ ...modifiers, deltaY: -80 }),
+          preventDefault() { prevented = true },
+        })
         envShim.flushRaf()
       }
-      assert(lastZoom > 1, `expected zoom > 1 after ctrl+wheel zoom in, got ${lastZoom}`)
-      assert(envShim.metrics.pathOps <= 12, `wheel zoom must NOT re-stroke marks/guides every frame (got pathOps=${envShim.metrics.pathOps})`)
+      assert.equal(prevented, false)
+      assert.equal(zoomEvents, 0)
+      assert.equal(dc.getZoom(), 1)
+      assert.equal(envShim.metrics.pathOps, 0)
       assert.equal(envShim.metrics.getImageDataCalls, 0)
       assert.equal(envShim.metrics.putImageDataCalls, 0)
-
-      // Synchronous wheel burst in one tick coalesces
-      envShim.resetMetrics()
-      for (let i = 0; i < 15; i++) {
-        canvas.dispatchEvent(envShim.createWheelEvent({ ctrlKey: true, deltaY: -20 }))
-      }
-      envShim.flushRaf()
-      assert(envShim.metrics.drawImages <= 2)
-      assert(envShim.metrics.clearRects <= 2)
+      assert.equal(envShim.metrics.drawImages, 0)
     })
   })
 
@@ -1700,7 +1700,7 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
       const panel = envShim.afterSiblings[0] as { querySelector: (s: string) => { disabled: boolean } }
       const removeBtn = panel.querySelector('[data-remove-color]')
       const quickPalette = elems.get('quick-palette') as { children: unknown[] }
-      assert.equal(quickPalette.children.length, 16)
+      assert.equal(quickPalette.children.slice(2).length, 16)
       assert.equal(removeBtn.disabled, true, 'remove-color button must be disabled when default color is active')
     })
   })
@@ -1719,7 +1719,7 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
       // Directly invoke click listeners even bypassing disabled attribute to test guard in handler too
       for (const cb of removeBtn.listeners?.get('click') ?? []) cb({ type: 'click' })
       const quickPalette = elems.get('quick-palette') as { children: Array<{ value: string }> }
-      assert.equal(quickPalette.children.length, 16, 'default palette color must NOT be removed')
+      assert.equal(quickPalette.children.slice(2).length, 16, 'default palette color must NOT be removed')
       assert(quickPalette.children.some(b => b.value.toLowerCase() === '#152633'))
     })
   })
@@ -1743,12 +1743,12 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
       colorInput.dispatchEvent({ type: 'input' })
       assert.equal(saveBtn.disabled, false)
       saveBtn.click()
-      assert.equal(quickPalette.children.length, 17)
+      assert.equal(quickPalette.children.slice(2).length, 17)
       assert.equal(removeBtn.disabled, false, 'custom saved color must be removable')
 
       removeBtn.click()
-      assert.equal(quickPalette.children.length, 16)
-      assert.equal(quickPalette.children.some(b => b.value.toLowerCase() === '#12abcd'), false)
+      assert.equal(quickPalette.children.slice(2).length, 16)
+      assert.equal(quickPalette.children.slice(2).some(b => b.value.toLowerCase() === '#12abcd'), false)
     })
   })
 
@@ -1785,7 +1785,7 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
       const panel = envShim.afterSiblings[0] as { querySelector: (s: string) => { disabled: boolean } }
       const removeBtn = panel.querySelector('[data-remove-color]')
 
-      const defaults = quickPalette.children.map(c => c.value)
+      const defaults = quickPalette.children.slice(2).map(c => c.value)
       assert.equal(defaults.length, 16)
       for (const hex of defaults) {
         colorInput.value = hex
@@ -1967,16 +1967,23 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     assert.match(bundle.html, /id="rooms"[\s\S]*id="rooms-pagination"/)
   })
 
-  test('F23.2 served JS wires #rooms-pagination and slices publicRooms by page', () => {
-    assert(bundle.allJs.includes('rooms-pagination'))
-    assert(bundle.allJs.includes('rooms-prev') && bundle.allJs.includes('rooms-next'))
-    assert(bundle.allJs.includes('rooms-page-info'))
-    assert(bundle.allJs.includes('.slice('), 'expected JS to slice room list alongside #rooms-pagination')
+  test('F23.2 served lobby and join dialog have paging controls and rooms are sliced by page', () => {
+    for (const prefix of ['rooms', 'join-rooms']) {
+      for (const control of ['pagination', 'prev', 'next', 'page-info']) {
+        assert(bundle.html.includes(`id="${prefix}-${control}"`))
+      }
+    }
+    const rooms = [1, 2, 3, 4, 5, 6, 7, 8]
+    assert.deepEqual(paginateRooms(rooms, 0).items, [1, 2, 3, 4, 5, 6])
+    assert.deepEqual(paginateRooms(rooms, 1).items, [7, 8])
   })
 
-  test('F23.3 served JS clamps rooms page index safely across room list refreshes', () => {
-    assert(bundle.allJs.includes('rooms-pagination'))
-    assert(/Math\.min\(/.test(bundle.allJs) && /Math\.max\(/.test(bundle.allJs))
+  test('F23.3 room pagination clamps the page when the list shrinks or receives an out-of-range index', () => {
+    const lastPage = paginateRooms([1, 2, 3, 4, 5, 6, 7], 100)
+    assert.equal(lastPage.page, 1)
+    assert.deepEqual(lastPage.items, [7])
+    assert.deepEqual(paginateRooms([2, 4], lastPage.page), { items: [2, 4], page: 0, totalPages: 1, total: 2 })
+    assert.equal(paginateRooms([2, 4], -1).page, 0)
   })
 
   test('F23.4 served CSS styles #rooms-pagination cleanly inside lobby panel', () => {
@@ -2076,9 +2083,14 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
   })
 
   // --- Feature 25: Proactive lobby/studio/gallery/profile social polish ---
-  test('F25.1 served index.html includes lobby room search/filter input alongside #rooms and #rooms-pagination', () => {
-    assert.match(bundle.html, /在线画室[\s\S]*<input[\s\S]*id="rooms"[\s\S]*id="rooms-pagination"/)
-    assert(bundle.allJs.includes('rooms-pagination'))
+  test('F25.1 served lobby and join dialog each expose keyword, mode, and direct-join filters', () => {
+    for (const prefix of ['rooms', 'join-rooms']) {
+      assert.match(bundle.html, new RegExp(`<input[^>]*id="${prefix}-search"[^>]*type="search"`))
+      assert.match(bundle.html, new RegExp(`<select[^>]*id="${prefix}-mode"`))
+      assert.match(bundle.html, new RegExp(`<input[^>]*id="${prefix}-direct"[^>]*type="checkbox"`))
+      assert(bundle.html.includes(`id="${prefix}-clear"`))
+      assert.match(bundle.html, new RegExp(`id="${prefix}"[\\s\\S]*id="${prefix}-pagination"`))
+    }
   })
 
   test('F25.2 served JS supports #author=<id> deep-link hash route opening #author-dialog', () => {
@@ -2134,13 +2146,13 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     )
   })
 
-  test('F26.2 served JS provides CSV/JSON export or copy helpers in Admin bundle alongside audit & matches', () => {
-    assert(bundle.allJs.includes('admin/audit'))
-    assert(bundle.allJs.includes('admin/matches'))
-    assert(bundle.allJs.includes('moewdoodle-audit.csv'), 'expected audit CSV export in Admin bundle')
-    assert(bundle.allJs.includes('moewdoodle-audit.json'), 'expected audit JSON export in Admin bundle')
-    assert(bundle.allJs.includes('moewdoodle-matches.csv'), 'expected matches CSV export in Admin bundle')
-    assert(bundle.allJs.includes('moewdoodle-matches.json'), 'expected matches JSON export in Admin bundle')
+  test('F26.2 served JS exposes CSV and JSON downloads for both Admin log tabs', () => {
+    for (const token of ['admin/audit', 'admin/matches', '导出 CSV', '导出 JSON', 'text/csv;charset=utf-8', 'application/json;charset=utf-8']) {
+      assert(bundle.allJs.includes(token), `missing ${token} in Admin log bundle`)
+    }
+    assert.match(bundle.allJs, /\btab:\s*[`"']audit[`"']/)
+    assert.match(bundle.allJs, /\btab:\s*[`"']matches[`"']/)
+    assert.match(bundle.allJs, /[`"']moewdoodle-[`"']\s*\+\s*\S+\.tab/)
   })
 
   test('F26.3 GET /api/admin/reviews provides accurate quick status summary counts', async t => {
@@ -2206,6 +2218,7 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     ws2.send({ type: 'join', room: room.data.room.id, password: '' })
     await ws1.waitFor('state', e => e.state.players.length === 2)
     ws1.send({ type: 'start' })
+    await ws1.selectWord()
     const draw = await ws1.waitFor('state', e => e.state.phase === 'drawing')
     const guessWs = draw.state.artist === u1.id ? ws2 : ws1
     guessWs.send({ type: 'chat', text: draw.state.prompt! })
@@ -2624,6 +2637,7 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     await ws1.waitFor('state', e => e.state.players.length === 3)
 
     ws1.send({ type: 'start' })
+    await ws1.selectWord()
     const s1 = await ws1.waitFor('state', e => e.state.phase === 'drawing')
     const s2 = await ws2.waitFor('state', e => e.state.phase === 'drawing')
     const s3 = await ws3.waitFor('state', e => e.state.phase === 'drawing')
@@ -2647,6 +2661,7 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     nonArtists[0].send({ type: 'vote', action: 'reroll' })
     nonArtists[1].send({ type: 'vote', action: 'reroll' })
 
+    await artistWs.selectWord(1, 7000)
     const clearedBoard = await nonArtists[0].waitFor('board', e => Array.isArray(e.marks) && e.marks.length === 0)
     assert.deepEqual(clearedBoard.marks, [])
     const rerolled = await artistWs.waitFor(
@@ -2688,7 +2703,7 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     assert.equal(rerolledChoose.state.round, 1)
   })
 
-  test('F30.5 majority vote end transitions active match immediately to finished and records match log', async t => {
+  test('F30.5 majority vote end reveals the answer then records the finished match', async t => {
     const hostEnv = await startE2EHost({}, t)
     const admin = createClient(hostEnv.origin)
     await admin.setupAdmin('f30_5_admin', 'AdminPass123!')
@@ -2709,11 +2724,13 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     await ws1.waitFor('state', e => e.state.players.length === 3)
 
     ws1.send({ type: 'start' })
+    await ws1.selectWord()
     await ws1.waitFor('state', e => e.state.phase === 'drawing')
 
     ws1.send({ type: 'vote', action: 'end' })
     ws2.send({ type: 'vote', action: 'end' })
-    const finished = await ws1.waitFor('state', e => e.state.phase === 'finished')
+    await ws1.waitFor('state', e => e.state.phase === 'reveal')
+    const finished = await ws1.waitFor('state', e => e.state.phase === 'finished', 7000)
     assert.equal(finished.state.phase, 'finished')
 
     const matches = await admin.get<{ matches: MatchLogEntryDto[] }>('/api/admin/matches?limit=10')
@@ -2762,32 +2779,35 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     )
   })
 
-  // --- Feature 32: Adjustable studio card positions, narrow/mobile sidebar drawer, and mobile polish ---
-  test('F32.1 served HTML provides drag handles, reset controls, layout menu, and narrow sidebar drawer controls', () => {
+  // --- Feature 32: Movable and resizable studio panels ---
+  test('F32.1 served HTML places layout tools and panel toggles in the original studio', () => {
     assert(bundle.html.includes('viewport-fit=cover'), 'expected viewport-fit=cover in viewport meta')
     for (const id of [
-      'studio-layout-btn', 'studio-layout-menu', 'layout-side-left', 'layout-side-right',
-      'layout-swap-cards', 'layout-reset-all', 'layout-announcer', 'studio-dock-hint',
-      'pen-drag-handle', 'scoreboard-drag-handle', 'chat-drag-handle', 'dock-drag-handle',
-      'sidebar-backdrop', 'studio-sidebar', 'sidebar-drawer-toggle', 'sidebar-drawer-tab',
-      'sidebar-drawer-close', 'drawer-side-toggle', 'mobile-undo', 'mobile-redo',
+      'studio-layout-btn', 'studio-layout-editor', 'layout-side-left', 'layout-side-right',
+      'layout-swap-cards', 'layout-reset-all', 'layout-announcer',
+      'layout-preview', 'layout-active-card', 'layout-reset-card', 'layout-shortcut-editor', 'layout-editor-toolbar', 'layout-editor-settings-toggle',
+      'layout-snap-x', 'layout-snap-y', 'studio-pen-panel-toggle', 'studio-pen-panel-close',
+      'studio-scoreboard-toggle', 'studio-scoreboard-close', 'mobile-undo', 'mobile-redo', 'mobile-pen-island',
+      'layout-cancel', 'studio-layout-done', 'leave-studio-dialog',
     ]) {
       assert(bundle.html.includes(`id="${id}"`), `missing #${id} in served HTML`)
     }
+    assert.match(bundle.html, /<section id="pen-panel"[\s\S]*id="board-secondary-tools"/)
+    assert.equal(bundle.html.includes('id="studio-sidebar"'), false)
+    assert.equal(bundle.html.includes('id="mobile-pen-toggle"'), false)
   })
 
-  test('F32.2 served CSS turns studio cards into a slide-out sidebar drawer on mobile/narrow viewports', () => {
+  test('F32.2 served CSS keeps a full-width artboard with movable panels and alignment guides', () => {
     assert.match(bundle.css, /@media\s*\((?:max-width:\s*900px|width\s*<=\s*900px)\)/)
-    assert(bundle.css.includes('.sidebar-drawer-tab'), 'missing .sidebar-drawer-tab CSS')
-    assert(bundle.css.includes('.is-drawer-open'), 'missing .is-drawer-open drawer transition CSS')
+    assert.match(bundle.css, /\.studio-grid\{[^}]*grid-template-columns:\s*minmax\(0,1fr\)/)
     assert(bundle.css.includes('.card-drag-handle'), 'missing .card-drag-handle CSS')
-    assert(bundle.css.includes('.studio-dock-hint'), 'missing .studio-dock-hint CSS')
+    assert(bundle.css.includes('.layout-snap-guide'), 'missing preview alignment guide CSS')
   })
 
-  test('F32.3 served JS wires studio card dragging, layout persistence, and responsive sidebar drawer', () => {
+  test('F32.3 served JS wires studio card dragging, layout persistence, and independent popovers', () => {
     for (const token of [
-      'moew-studio-layout-v1', 'studio-layout-btn', 'sidebar-drawer-toggle',
-      'sidebar-drawer-tab', 'drawer-side-toggle', 'chat-collapse', 'chat-pin',
+      'moew-studio-layout-v1', 'studio-layout-btn', 'card-resize-handle', 'layout-snap-x', 'layout-snap-y',
+      'chat-collapse', 'chat-pin', 'studio-pen-panel-toggle', 'studio-scoreboard-toggle',
     ]) {
       assert(bundle.allJs.includes(token), `missing ${token} in served JS bundle`)
     }

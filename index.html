@@ -7,6 +7,8 @@
   <meta name="description" content="喵朵朵多人画室，邀请好友一起画画。">
   <link rel="icon" href="/assets/favicon.png" type="image/png">
   <link rel="stylesheet" href="/src/browser/style.css">
+  <link rel="stylesheet" href="/src/browser/material-palettes.css">
+  <link rel="stylesheet" href="/src/browser/studio-rounds.css">
   <title>喵朵朵 · 多人画室</title>
 </head>
 <body>
@@ -16,9 +18,7 @@
     <nav aria-label="主导航">
       <div class="nav-pages">
         <button id="lobby-link" class="quiet">画室大厅</button>
-        <button id="gallery-link" class="quiet">画廊</button>
-        <button id="review-link" class="quiet">历史</button>
-        <button id="leaderboard-link" class="quiet">积分榜</button>
+        <button id="leaderboard-link" class="quiet">排行榜</button>
         <button id="admin-link" class="quiet" hidden>管理后台</button>
       </div>
       <div class="nav-settings">
@@ -44,11 +44,11 @@
               <strong>创建画室</strong>
               <span>邀请好友开房对局或共画</span>
             </button>
-            <button id="practice-link" class="entry-card">
+            <button id="practice-link" type="button" class="entry-card">
               <strong>自由试画</strong>
               <span>随时落笔创作与保存笔迹</span>
             </button>
-            <button id="solo-link" class="entry-card">
+            <button id="solo-link" type="button" class="entry-card">
               <strong>单人抽题</strong>
               <span>限时随机出题快速练习</span>
             </button>
@@ -65,9 +65,14 @@
               <span>回放本机与云端对局复盘</span>
             </button>
           </div>
+          <button id="first-run-admin" type="button" class="primary first-run-admin" hidden>设置管理员</button>
         </div>
         <div class="lobby-float-col">
           <div id="announcement" class="notice announcement" hidden></div>
+          <section id="activity-shelf" class="lobby-panel glass-panel" hidden>
+            <h2>主题绘画活动</h2>
+            <ul id="activity-cards" class="activity-grid"></ul>
+          </section>
           <section id="featured-shelf" class="lobby-panel glass-panel" hidden>
             <h2>精选画作</h2>
             <ul id="featured-cards" class="featured-cards"></ul>
@@ -77,7 +82,13 @@
               <h2>在线画室</h2>
               <button id="refresh-rooms" class="quiet">刷新</button>
             </div>
-            <input id="rooms-search" class="rooms-search" type="search" maxlength="40" placeholder="筛选画室名称或房号…" aria-label="筛选在线画室">
+            <div class="player-filters room-filters">
+              <input id="rooms-search" class="rooms-search" type="search" maxlength="40" autocomplete="off" placeholder="筛选画室名称或房号…" aria-label="筛选在线画室">
+              <select id="rooms-mode" aria-label="筛选画室玩法"><option value="">全部玩法</option></select>
+              <label class="checkbox-row"><input id="rooms-direct" type="checkbox">免密码且有空位</label>
+              <button id="rooms-clear" class="quiet compact-btn" type="button" hidden>清除筛选</button>
+            </div>
+            <p id="rooms-status" class="player-list-status" role="status"></p>
             <ul id="rooms" class="room-list"></ul>
             <div id="rooms-pagination" class="rooms-pagination" hidden>
               <button id="rooms-prev" class="quiet compact-btn" type="button" aria-label="上一页画室">上一页</button>
@@ -94,35 +105,69 @@
           <label>密码（可选）<input name="password" type="password" maxlength="64" autocomplete="off"></label>
           <button type="submit" class="primary">加入画室</button>
         </form>
+        <div class="player-filters room-filters">
+          <input id="join-rooms-search" class="rooms-search" type="search" maxlength="40" autocomplete="off" placeholder="筛选画室名称或房号…" aria-label="筛选公开画室">
+          <select id="join-rooms-mode" aria-label="筛选画室玩法"><option value="">全部玩法</option></select>
+          <label class="checkbox-row"><input id="join-rooms-direct" type="checkbox">免密码且有空位</label>
+          <button id="join-rooms-clear" class="quiet compact-btn" type="button" hidden>清除筛选</button>
+          <button id="join-rooms-retry" class="quiet compact-btn" type="button" hidden>重试</button>
+        </div>
+        <p id="join-rooms-status" class="player-list-status" role="status"></p>
         <ul id="join-rooms" aria-label="公开画室" class="room-list"></ul>
+        <div id="join-rooms-pagination" class="rooms-pagination" hidden>
+          <button id="join-rooms-prev" class="quiet compact-btn" type="button" aria-label="上一页公开画室">上一页</button>
+          <span id="join-rooms-page-info" class="rooms-page-info" aria-live="polite"></span>
+          <button id="join-rooms-next" class="quiet compact-btn" type="button" aria-label="下一页公开画室">下一页</button>
+        </div>
       </dialog>
     </section>
 
     <section id="studio" hidden>
-      <div id="layout-announcer" class="visually-hidden" aria-live="polite"></div>
-      <div id="studio-dock-hint" class="studio-dock-hint" aria-hidden="true" hidden><span>松开停靠侧栏</span></div>
       <div id="chat-island" class="chat-island" data-studio-card="chat" hidden>
         <div class="chat-island-shell">
           <div class="chat-island-bar">
             <button id="chat-toggle" type="button" class="chat-toggle" aria-controls="chat-panel" aria-expanded="false">
               <span class="island-dot" aria-hidden="true"></span>
-              <span id="chat-summary" aria-live="polite">画室已就绪</span>
+              <span id="chat-summary">
+                <span id="round-status" aria-live="polite">画室已就绪</span>
+                <span id="connection" role="status" hidden></span>
+                <span id="island-notice" role="status" hidden></span>
+              </span>
               <span id="chat-voice-pill" class="chat-voice-pill" hidden></span>
+              <span id="island-vote-count" class="island-vote-count" hidden></span>
+              <span id="clock" class="clock" role="timer"></span>
               <span id="chat-unread" hidden></span>
               <span class="chat-chevron" aria-hidden="true">▾</span>
             </button>
-            <button id="chat-drag-handle" type="button" class="card-drag-handle island-drag-handle" data-drag-handle="chat" aria-label="拖动聊天岛位置，聚焦后可用方向键移动，双击恢复居中" title="拖动位置（双击归位）" hidden>⋮⋮</button>
-            <button id="chat-dock-reset" type="button" class="card-reset-btn island-reset-btn" data-card-reset="chat" aria-label="聊天岛恢复居中" title="恢复居中" hidden>↺</button>
+            <progress id="round-progress" value="0" max="1" aria-label="作画剩余时间" hidden></progress>
           </div>
           <ol id="island-danmaku" class="island-danmaku" aria-live="polite"></ol>
           <div id="chat-panel" class="panel chat-island-panel" hidden>
             <div class="section-head chat-panel-head">
-              <h2 id="chat-panel-title">聊天与语音</h2>
+              <h2 id="chat-panel-title">画室动态</h2>
               <div class="chat-panel-actions">
                 <button id="chat-pin" type="button" class="quiet compact-btn" aria-pressed="false" title="固定展开聊天岛，作画时不自动收起">固定</button>
                 <button id="chat-collapse" type="button" class="quiet compact-btn" aria-label="收起聊天岛">收起</button>
               </div>
             </div>
+            <button id="room-reconnect" type="button" class="compact-btn" hidden>重新连接</button>
+            <div id="vote-banner" class="vote-banner" role="status" aria-live="polite" hidden>
+              <span id="vote-banner-text" class="vote-banner-text"></span>
+              <span id="vote-banner-progress" class="vote-banner-progress"></span>
+              <button id="vote-follow" type="button" class="primary compact-btn">跟投</button>
+            </div>
+            <section id="round-overlay" class="island-phase-actions" aria-label="对局操作" hidden>
+              <h3 id="phase-heading"></h3>
+              <p id="phase-description"></p>
+              <div id="round-choices" class="actions" hidden></div>
+              <div class="actions">
+                <button id="phase-start" class="primary" hidden>开始对局</button>
+                <button id="suggest-link" class="quiet" hidden>补充别名或提示</button>
+                <button id="phase-review" hidden>查看本次复盘</button>
+              </div>
+              <ul id="phase-players" class="phase-players"></ul>
+              <div id="round-results" hidden></div>
+            </section>
             <div id="voice-bar" class="voice-bar" hidden>
               <div class="voice-bar-head">
                 <span id="voice-status" class="voice-status" aria-live="polite">语音未加入</span>
@@ -142,102 +187,57 @@
           </div>
         </div>
       </div>
-      <div class="studio-heading">
+      <div class="studio-heading" data-studio-card="heading">
+        <button id="leave" type="button" class="quiet studio-icon-button" aria-label="回大厅" title="回大厅">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>
+        </button>
         <div class="studio-title-wrap"><p id="room-mode" class="eyebrow"></p><h1 id="room-title"></h1></div>
         <div class="actions">
-          <button id="studio-layout-btn" type="button" class="quiet has-tip" data-tip="调整卡片位置与侧边栏" aria-label="调整卡片布局" aria-expanded="false" aria-controls="studio-layout-menu">布局</button>
-          <button id="studio-preferences" class="quiet has-tip" data-tip="设置" aria-label="设置">⚙</button>
-          <button id="room-settings" class="quiet" hidden>画室设置</button>
-          <button id="invite" class="quiet">复制邀请</button>
-          <button id="leave" class="quiet">回大厅</button>
-        </div>
-        <div id="studio-layout-menu" class="studio-layout-menu panel" role="region" aria-label="画室卡片布局设置" hidden>
-          <div class="layout-menu-row">
-            <span>侧边栏位置</span>
-            <div class="layout-menu-group">
-              <button id="layout-side-left" type="button" class="quiet compact-btn" aria-pressed="false">左侧</button>
-              <button id="layout-side-right" type="button" class="quiet compact-btn" aria-pressed="true">右侧</button>
-            </div>
-          </div>
-          <div class="layout-menu-actions">
-            <button id="layout-swap-cards" type="button" class="quiet compact-btn">交换画笔与记分板</button>
-            <button id="layout-reset-all" type="button" class="quiet compact-btn" disabled>重置全部卡片位置</button>
-          </div>
-          <p class="layout-menu-tip">拖动卡片顶部 ⋮⋮ 可自由调位，聚焦后支持方向键微调，双击 ⋮⋮ 单卡归位。</p>
+          <button id="studio-layout-btn" type="button" class="quiet" title="编辑画室布局" aria-haspopup="dialog" aria-controls="studio-layout-editor">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="M3 9h18m-8 0v11"/></svg>
+            布局
+          </button>
+          <button id="studio-preferences" type="button" class="quiet studio-icon-button" title="设置" aria-label="设置">⚙</button>
+          <button id="studio-pen-panel-toggle" type="button" class="quiet studio-icon-button" title="画笔和画布操作" aria-label="画笔和画布操作" aria-controls="pen-panel" aria-expanded="false" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15l-1 6z"/></svg>
+          </button>
+          <button id="studio-scoreboard-toggle" type="button" class="quiet studio-icon-button" title="记分板" aria-label="记分板" aria-controls="room-sidebar" aria-expanded="false" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19v-6m7 6V5m7 14v-9"/></svg>
+          </button>
+          <button id="invite" type="button" class="quiet studio-icon-button" title="复制邀请" aria-label="复制邀请">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 6 .7l4-4a4 4 0 0 0-6-6l-2 2m2 3.3a4 4 0 0 0-6-.7l-4 4a4 4 0 0 0 6 6l2-2"/></svg>
+          </button>
         </div>
       </div>
-      <div id="connection" class="notice" role="status" hidden></div>
       <div id="studio-grid" class="studio-grid">
         <div class="workbench">
-          <div class="board-heading">
-            <strong id="round-status"></strong>
-            <progress id="round-progress" value="0" max="1" aria-label="作画剩余时间" hidden></progress>
-            <span id="clock" class="clock"></span>
-          </div>
-          <div id="vote-banner" class="vote-banner" role="status" aria-live="polite" hidden>
-            <span id="vote-banner-text" class="vote-banner-text"></span>
-            <span id="vote-banner-progress" class="vote-banner-progress"></span>
-            <button id="vote-follow" type="button" class="primary compact-btn">跟投</button>
-          </div>
           <div class="board-stage">
             <div class="drawing-box">
               <canvas id="drawing" tabindex="0" width="1600" height="1200" aria-label="画板"></canvas>
             </div>
             <button id="zoom-badge" class="zoom-badge" type="button" hidden title="点击复原 100%">100%</button>
-            <section id="round-overlay" class="phase-overlay" aria-label="对局状态" hidden>
-              <div class="phase-card">
-                <h2 id="phase-heading"></h2>
-                <p id="phase-description"></p>
-                <p id="phase-answer" class="phase-answer" hidden></p>
-                <ul id="phase-players" class="phase-players"></ul>
-                <div id="round-choices" class="actions" hidden></div>
-                <div id="round-results" hidden></div>
-                <div class="actions">
-                  <button id="phase-start" class="primary" hidden>开始对局</button>
-                  <button id="suggest-link" class="quiet" hidden>补充别名或提示</button>
-                  <button id="phase-review" hidden>查看本次复盘</button>
-                </div>
-              </div>
-            </section>
           </div>
-          <div id="board-dock" class="board-dock" data-studio-card="dock" aria-label="画布控制">
-            <div class="dock-group dock-handle-group">
-              <button id="dock-drag-handle" type="button" class="card-drag-handle dock-drag-handle" data-drag-handle="dock" aria-label="拖动画布控制栏，聚焦后可用方向键移动，双击归位" title="拖动控制栏（双击归位）" hidden>⋮⋮</button>
-              <button id="dock-reset-btn" type="button" class="card-reset-btn" data-card-reset="dock" aria-label="画布控制栏归位" title="归位到底部" hidden>↺</button>
-            </div>
-            <div class="dock-group mobile-quick-group">
-              <button id="sidebar-drawer-toggle" type="button" class="primary compact-btn sidebar-drawer-toggle" aria-controls="studio-sidebar" aria-expanded="false">
-                <span id="mobile-color-dot" class="mobile-color-dot" aria-hidden="true"></span>
-                <span>画笔/房间</span>
+          <div id="board-dock" class="board-dock" data-studio-card="dock" aria-label="画布缩放和对局操作">
+            <div class="dock-group dock-view-tools">
+              <button id="hand-tool" type="button" class="quiet studio-icon-button has-tip" data-tip="抓手平移 (H)" aria-label="抓手平移" aria-pressed="false">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 13V5a1.5 1.5 0 0 1 3 0v6-8a1.5 1.5 0 0 1 3 0v8-6a1.5 1.5 0 0 1 3 0v7-4a1.5 1.5 0 0 1 3 0v7a7 7 0 0 1-7 7h-1a6 6 0 0 1-5-3l-4-6a1.6 1.6 0 0 1 2.5-2z"/></svg>
               </button>
-              <button id="mobile-solo-next" type="button" class="primary compact-btn" hidden>下一题</button>
-              <button id="mobile-undo" type="button" class="quiet compact-btn" aria-label="撤销">撤销</button>
-              <button id="mobile-redo" type="button" class="quiet compact-btn" aria-label="重做">重做</button>
-            </div>
-            <div class="dock-group">
-              <button id="hand-tool" type="button" class="quiet has-tip" data-tip="抓手平移 (H)" aria-label="抓手平移" aria-pressed="false">抓手</button>
               <button id="zoom-out" type="button" class="quiet has-tip" data-tip="缩小画布" aria-label="缩小画布">−</button>
               <button id="zoom-reset" type="button" class="quiet zoom-reset-chip has-tip" data-tip="点击复原 100%" aria-label="缩放比例，点击复原">100%</button>
               <button id="zoom-in" type="button" class="quiet has-tip" data-tip="放大画布" aria-label="放大画布">＋</button>
-              <select id="guides" aria-label="辅助线" title="辅助线">
-                <option value="none">无辅助线</option>
-                <option value="thirds">三分构图</option>
-                <option value="symmetry">中心对称</option>
-                <option value="perspective">一点透视</option>
-              </select>
-              <button id="clear" class="quiet">清空</button>
-              <select id="export-background" aria-label="导出底色" title="导出底色">
-                <option value="white">白底</option>
-                <option value="dark">暗底</option>
-              </select>
+              <button id="room-settings" type="button" class="quiet studio-icon-button" title="画室设置" aria-label="画室设置" hidden>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16M8 5v4m8 1v4m-5 1v4"/></svg>
+              </button>
+              <button id="solo-next" type="button" class="primary compact-btn" hidden>下一题</button>
+              <button id="mobile-solo-next" type="button" class="primary compact-btn" hidden>下一题</button>
             </div>
-            <div class="dock-group">
-              <input id="import-board-file" type="file" accept=".json,application/json" hidden>
-              <button id="import-board" type="button" class="quiet" hidden>导入笔迹</button>
-              <button id="export-board" type="button" class="quiet" hidden>导出笔迹</button>
-              <button id="save-review" class="quiet" hidden>保存复盘</button>
-              <button id="submit-gallery" class="quiet" hidden>投稿</button>
-              <button id="export" class="quiet" hidden>导出 PNG</button>
+            <div class="dock-group mobile-quick-group">
+              <button id="mobile-undo" type="button" class="quiet studio-icon-button" aria-label="撤销" title="撤销">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5-5 5 5 5m-5-5h10a5 5 0 0 1 0 10"/></svg>
+              </button>
+              <button id="mobile-redo" type="button" class="quiet studio-icon-button" aria-label="重做" title="重做">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5 5 5-5 5m5-5H10a5 5 0 0 0 0 10"/></svg>
+              </button>
             </div>
           </div>
           <div id="replay-controls" class="tools" hidden>
@@ -256,86 +256,85 @@
           </div>
           <div id="replay-grid" class="replay-grid" hidden></div>
         </div>
-        <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
-        <div id="studio-sidebar" class="studio-sidebar">
-          <div class="sidebar-drawer-head">
-            <div class="drawer-tabs" role="tablist" aria-label="侧边栏内容">
-              <button type="button" class="quiet compact-btn is-active" role="tab" aria-selected="true" data-drawer-tab="all">全部</button>
-              <button type="button" class="quiet compact-btn" role="tab" aria-selected="false" data-drawer-tab="pen">画笔</button>
-              <button type="button" class="quiet compact-btn" role="tab" aria-selected="false" data-drawer-tab="scoreboard">房间</button>
-            </div>
-            <div class="drawer-head-actions">
-              <button id="drawer-side-toggle" type="button" class="quiet compact-btn" aria-label="切换侧边栏左右方向">移至左侧</button>
-              <button id="sidebar-drawer-close" type="button" class="quiet compact-btn" aria-label="收起侧边栏">✕</button>
-            </div>
-          </div>
-          <section id="pen-panel" class="pen-panel panel" data-studio-card="pen" aria-label="画笔设置">
-            <div class="section-head">
-              <div class="card-head-left">
-                <button id="pen-drag-handle" type="button" class="card-drag-handle" data-drag-handle="pen" aria-label="拖动画笔卡片，聚焦后可用方向键移动，双击归位" title="拖动位置（双击归位）" hidden>⋮⋮</button>
-                <h2>画笔</h2>
-                <div class="card-quick-controls">
-                  <button id="pen-swap-btn" type="button" class="quiet card-mini-btn has-tip" data-tip="交换画笔与记分板顺序" aria-label="交换画笔与记分板上下顺序">⇅</button>
-                  <button id="pen-reset-btn" type="button" class="quiet card-reset-btn" data-card-reset="pen" aria-label="画笔卡片停靠回侧栏" title="停靠回侧栏" hidden>↺</button>
-                </div>
-              </div>
-              <div class="pen-quick-actions">
-                <button id="pick" class="icon-btn quiet has-tip" data-tip="吸管 (I)" aria-label="吸管取色" aria-pressed="false"></button>
-                <button id="undo" class="icon-btn quiet has-tip" data-tip="撤销 (Ctrl/⌘+Z)" aria-label="撤销"></button>
-                <button id="redo" class="icon-btn quiet has-tip" data-tip="重做 (Shift+Ctrl/⌘+Z)" aria-label="重做"></button>
-                <button id="solo-next" class="primary compact-btn" hidden>下一题</button>
-              </div>
-            </div>
-            <div class="tools" aria-label="绘画工具">
-              <div id="brush-icons" class="brush-icons" role="group" aria-label="笔刷"></div>
-              <details id="more-brushes" class="more-brushes">
-                <summary>更多笔刷</summary>
-                <div id="more-brush-icons" class="brush-icons" role="group" aria-label="更多笔刷"></div>
-              </details>
-              <div class="palette-row">
-                <div id="quick-palette" class="quick-palette" role="group" aria-label="常用颜色"></div>
-                <label class="color-picker-wrap has-tip" data-tip="自定义颜色">
-                  <input id="pen-color" type="color" value="#152633" aria-label="自定义颜色">
-                </label>
-              </div>
-              <label class="width-label">
-                <span>粗细</span>
-                <input id="pen-width" type="range" min="1" max="80" value="7">
-                <output id="pen-width-value">7</output>
-              </label>
-            </div>
-          </section>
-          <aside id="room-sidebar" data-studio-card="scoreboard">
-            <div id="scoreboard-panel" class="panel scoreboard-panel">
-              <div class="section-head">
-                <div class="card-head-left">
-                  <button id="scoreboard-drag-handle" type="button" class="card-drag-handle" data-drag-handle="scoreboard" aria-label="拖动记分板卡片，聚焦后可用方向键移动，双击归位" title="拖动位置（双击归位）" hidden>⋮⋮</button>
-                  <h2 id="scoreboard-title">记分板</h2>
-                </div>
-                <div class="card-quick-controls">
-                  <button id="scoreboard-swap-btn" type="button" class="quiet card-mini-btn has-tip" data-tip="交换画笔与记分板顺序" aria-label="交换画笔与记分板上下顺序">⇅</button>
-                  <button id="scoreboard-reset-btn" type="button" class="quiet card-reset-btn" data-card-reset="scoreboard" aria-label="记分板卡片停靠回侧栏" title="停靠回侧栏" hidden>↺</button>
-                </div>
-              </div>
-              <ul id="players" class="players"></ul>
-              <div class="room-actions">
-                <button id="toggle-host-draw" class="quiet" hidden>仅房主画</button>
-                <button id="hint" class="quiet">线索</button>
-                <button id="flower" class="quiet">送小红花</button>
-                <button id="skip" class="quiet">投票跳过</button>
-                <button id="restart" class="quiet">投票重开</button>
-                <button id="vote-reroll" type="button" class="quiet" hidden>投票换题</button>
-                <button id="vote-end" type="button" class="quiet" hidden>投票结束</button>
-                <button id="copy-invite" type="button" class="quiet" hidden>复制邀请链接</button>
-              </div>
-            </div>
-          </aside>
-        </div>
       </div>
-      <button id="sidebar-drawer-tab" type="button" class="sidebar-drawer-tab" aria-controls="studio-sidebar" aria-expanded="false" aria-label="展开画笔与房间侧边栏" hidden>
-        <span class="drawer-tab-color" aria-hidden="true"></span>
-        <span class="drawer-tab-label">工具</span>
-      </button>
+      <section id="pen-panel" class="pen-panel panel" data-studio-card="pen" aria-label="画笔与画布工具" hidden>
+        <div class="section-head">
+          <h2>画笔</h2>
+          <div class="pen-quick-actions">
+            <button id="pick" class="icon-btn quiet has-tip" data-tip="吸管 (I)" aria-label="吸管取色" aria-pressed="false"></button>
+            <button id="undo" class="icon-btn quiet has-tip" data-tip="撤销 (Ctrl/⌘+Z)" aria-label="撤销"></button>
+            <button id="redo" class="icon-btn quiet has-tip" data-tip="重做 (Shift+Ctrl/⌘+Z)" aria-label="重做"></button>
+            <button id="studio-pen-panel-close" type="button" class="quiet studio-icon-button" aria-label="收起画笔">✕</button>
+          </div>
+        </div>
+        <div class="tools" aria-label="绘画工具">
+          <div id="brush-icons" class="brush-icons" role="group" aria-label="笔刷"></div>
+          <details id="more-brushes" class="more-brushes">
+            <summary>更多笔刷</summary>
+            <div id="more-brush-icons" class="brush-icons" role="group" aria-label="更多笔刷"></div>
+          </details>
+          <div class="palette-row">
+            <div id="quick-palette" class="quick-palette" role="group" aria-label="常用颜色"></div>
+            <label class="color-picker-wrap has-tip" data-tip="自定义颜色">
+              <input id="pen-color" type="color" value="#152633" aria-label="自定义颜色">
+            </label>
+          </div>
+          <label class="width-label">
+            <span>粗细</span>
+            <input id="pen-width" type="range" min="1" max="80" value="7">
+            <output id="pen-width-value">7</output>
+          </label>
+        </div>
+        <div id="board-secondary-tools" class="tools" aria-label="画布工具">
+          <select id="guides" aria-label="辅助线" title="辅助线">
+            <option value="none">无辅助线</option>
+            <option value="thirds">三分构图</option>
+            <option value="symmetry">中心对称</option>
+            <option value="perspective">一点透视</option>
+          </select>
+          <button id="clear" type="button" class="quiet">清空</button>
+          <select id="export-background" aria-label="导出底色" title="导出底色">
+            <option value="paper">当前画板底色</option>
+            <option value="white">白底</option>
+            <option value="dark">暗底</option>
+          </select>
+          <input id="import-board-file" type="file" accept=".json,application/json" hidden>
+          <button id="import-board" type="button" class="quiet" hidden>导入笔迹</button>
+          <button id="export-board" type="button" class="quiet" hidden>导出笔迹</button>
+          <button id="save-review" type="button" class="quiet" hidden>保存复盘</button>
+          <button id="submit-gallery" type="button" class="quiet" hidden>投稿</button>
+          <button id="export" type="button" class="quiet" hidden>导出 PNG</button>
+        </div>
+      </section>
+      <aside id="room-sidebar" data-studio-card="scoreboard" aria-labelledby="scoreboard-title" hidden>
+        <div id="scoreboard-panel" class="panel scoreboard-panel">
+          <div class="section-head">
+            <h2 id="scoreboard-title">记分板</h2>
+            <button id="studio-scoreboard-close" type="button" class="quiet studio-icon-button" aria-label="收起记分板">✕</button>
+          </div>
+          <ul id="players" class="players"></ul>
+          <div class="room-actions">
+            <button id="toggle-host-draw" class="quiet" hidden>仅房主画</button>
+            <button id="hint" class="quiet">线索</button>
+            <button id="flower" class="quiet">送小红花</button>
+            <button id="skip" class="quiet">投票跳过</button>
+            <button id="restart" class="quiet">投票重开</button>
+            <button id="vote-reroll" type="button" class="quiet" hidden>投票换题</button>
+            <button id="vote-end" type="button" class="quiet" hidden>投票结束</button>
+            <button id="copy-invite" type="button" class="quiet" hidden>复制邀请链接</button>
+          </div>
+        </div>
+      </aside>
+      <div id="mobile-pen-island" class="mobile-pen-island" data-studio-card="mobilePen" role="group" aria-label="绘画快捷栏" hidden>
+        <div id="mobile-pen-tools" class="mobile-pen-tools"></div>
+      </div>
+      <section id="studio-shortcut-panel" class="panel studio-shortcut-panel" aria-labelledby="studio-shortcut-title" hidden>
+        <div class="section-head">
+          <h2 id="studio-shortcut-title"></h2>
+          <button type="button" class="quiet studio-icon-button studio-shortcut-close" aria-label="收起快捷面板">✕</button>
+        </div>
+        <div id="studio-shortcut-content" class="studio-shortcut-content"></div>
+      </section>
     </section>
 
     <section id="gallery" class="page miuix-page" hidden>
@@ -352,13 +351,21 @@
         </label>
       </div>
       <div class="gallery-toolbar">
-        <input id="gallery-search" type="search" maxlength="60" placeholder="搜索标题、题目或画师…" aria-label="搜索精选画作">
+        <input id="gallery-search" type="search" maxlength="60" autocomplete="off" placeholder="搜索标题、题目或画师…" aria-label="搜索精选画作">
+        <select id="gallery-period" aria-label="按时间筛选" title="按北京时间筛选，本周从周一开始">
+          <option value="all">全部时间</option>
+          <option value="today">今日</option>
+          <option value="week">本周</option>
+          <option value="month">本月</option>
+        </select>
+        <select id="gallery-activity" aria-label="按活动筛选"><option value="">全部活动</option></select>
         <button id="gallery-clear-filters" type="button" class="quiet compact-btn" hidden>清除筛选</button>
       </div>
       <div id="gallery-tags" class="gallery-tags" role="group" aria-label="画廊标签筛选"></div>
       <div id="gallery-list" class="gallery-grid"></div>
       <div class="gallery-footer">
         <p id="gallery-count" class="muted" role="status"></p>
+        <button id="gallery-retry" type="button" class="quiet" hidden>重试</button>
         <button id="gallery-load-more" type="button" class="quiet" hidden>加载更多</button>
       </div>
     </section>
@@ -402,18 +409,35 @@
         <section class="miuix-card profile-works-section" aria-label="我的作品与投稿">
           <div class="section-head">
             <h3>我的作品与投稿</h3>
-            <span id="profile-works-count" class="muted"></span>
+            <span id="profile-works-count" class="muted" role="status"></span>
+          </div>
+          <div class="player-filters">
+            <input id="profile-works-search" type="search" maxlength="60" autocomplete="off" placeholder="搜索作品名称或题目…" aria-label="搜索我的作品">
+            <select id="profile-works-status" autocomplete="off" aria-label="按作品状态筛选">
+              <option value="all">全部状态</option><option value="saved">云端存档</option><option value="pending">待审核</option><option value="featured">已精选</option>
+            </select>
+            <button id="profile-works-clear" type="button" class="quiet compact-btn" hidden>清除筛选</button>
           </div>
           <ul id="profile-works" class="room-list"></ul>
+          <div class="actions player-list-actions">
+            <button id="profile-works-retry" type="button" class="quiet" hidden>重试</button>
+            <button id="profile-works-more" type="button" class="quiet" hidden>加载更多</button>
+          </div>
         </section>
       </div>
     </section>
 
     <section id="reviews" class="page" hidden>
-      <div class="section-head"><h1>历史记录</h1><label>来源<select id="review-source"><option value="all">全部记录</option><option value="local">本机记录</option><option value="featured">云端精选</option></select></label></div>
+      <div class="section-head"><h1>历史记录</h1></div>
+      <div class="player-filters">
+        <input id="review-search" type="search" maxlength="60" autocomplete="off" placeholder="搜索标题或题目…" aria-label="搜索历史记录">
+        <select id="review-source" autocomplete="off" aria-label="历史记录来源"><option value="all">全部记录</option><option value="local">本机记录</option><option value="featured">云端精选</option></select>
+        <button id="review-clear" type="button" class="quiet compact-btn" hidden>清除筛选</button>
+      </div>
       <ul id="review-list" class="room-list"></ul>
       <p id="review-count" role="status"></p>
-      <button id="review-more" class="quiet" hidden>加载更多</button>
+      <button id="review-retry" type="button" class="quiet" hidden>重试</button>
+      <button id="review-more" type="button" class="quiet" hidden>加载更多</button>
     </section>
 
     <section id="settings" class="page miuix-page" hidden>
@@ -430,8 +454,49 @@
               <input id="settings-dark" class="miuix-switch" type="checkbox">
             </label>
             <label class="miuix-row">
+              <span><strong>主题配色</strong></span>
+              <select id="theme-preset">
+                <option value="default">经典紫</option>
+                <option value="ocean">海蓝</option>
+                <option value="forest">苔绿</option>
+                <option value="orchid">暮紫</option>
+                <option value="rose">玫红</option>
+                <option value="apricot">杏橙</option>
+                <option value="citron">香柠黄</option>
+                <option value="teal">青碧</option>
+                <option value="indigo">鸢尾蓝</option>
+                <option value="custom">自定义</option>
+              </select>
+            </label>
+            <div id="theme-custom-colors" class="theme-colors" hidden>
+              <label>强调色<input id="theme-accent" type="color"></label>
+              <label>背景色<input id="theme-paper" type="color"></label>
+              <label>卡片色<input id="theme-panel" type="color"></label>
+              <label>文字色<input id="theme-ink" type="color"></label>
+            </div>
+            <label class="miuix-row">
+              <span><strong>全局界面透明度</strong><small>不透明度 <output id="button-opacity-value" for="button-opacity"></output></small></span>
+              <input id="button-opacity" type="range" min="55" max="100" step="5" value="100">
+            </label>
+            <label class="miuix-row">
+              <span><strong>毛玻璃效果</strong></span>
+              <input id="glass-enabled" class="miuix-switch" type="checkbox" checked>
+            </label>
+            <label class="miuix-row">
+              <span><strong>毛玻璃强度</strong><small><output id="glass-strength-value" for="glass-strength"></output> 倍</small></span>
+              <input id="glass-strength" type="range" min="0.25" max="1.75" step="0.25" value="1">
+            </label>
+            <label class="miuix-row">
               <span><strong>护眼暗色画纸</strong><small>仅改变本地画纸底色，不影响实际笔色</small></span>
               <input id="dark-paper" class="miuix-switch" type="checkbox">
+            </label>
+            <label class="miuix-row">
+              <span><strong>画板底色</strong></span>
+              <input id="board-paper-color" type="color" value="#ffffff">
+            </label>
+            <label class="miuix-row">
+              <span><strong>动画速度</strong><small><output id="animation-speed-value" for="animation-speed"></output> 倍</small></span>
+              <input id="animation-speed" type="range" min="0.5" max="2" step="0.25" value="1">
             </label>
             <label class="miuix-row">
               <span><strong>减少动画</strong><small>关闭背景轮播与界面过渡动效</small></span>
@@ -467,8 +532,8 @@
         <section class="miuix-group" aria-label="用户设置">
           <h2 class="miuix-group-title">用户设置</h2>
           <div class="miuix-card">
-            <div class="miuix-row miuix-static-row">
-              <span><strong>当前账号</strong><small id="settings-user-label">未登录（点击右侧登录或注册）</small></span>
+            <div class="miuix-row miuix-static-row account-setting-row">
+              <span><strong>当前账号</strong><small id="settings-user-label">未登录</small></span>
               <div class="miuix-inline-actions">
                 <button id="settings-login-btn" type="button" class="miuix-btn secondary">登录 / 切换</button>
                 <button id="settings-logout-btn" type="button" class="miuix-btn danger" hidden>退出登录</button>
@@ -516,6 +581,7 @@
         <button data-admin="users" aria-pressed="false">用户管理</button>
         <button data-admin="words" aria-pressed="false">云端词库</button>
         <button data-admin="reviews" aria-pressed="false">历史与精选</button>
+        <button data-admin="activities" aria-pressed="false">活动</button>
         <button data-admin="audit" aria-pressed="false">操作审计</button>
         <button data-admin="matches" aria-pressed="false">对局记录</button>
         <button data-admin="data" aria-pressed="false">数据管理</button>
@@ -558,6 +624,88 @@
     </section>
   </main>
   <output id="feedback" class="toast" aria-live="polite" hidden></output>
+  <dialog id="studio-layout-editor" class="studio-layout-editor" aria-labelledby="studio-layout-heading" aria-describedby="studio-layout-help">
+    <div id="layout-preview" class="layout-edit-layer" aria-label="浮岛位置与大小">
+      <span id="layout-snap-x" class="layout-snap-guide" aria-hidden="true" hidden></span>
+      <span id="layout-snap-y" class="layout-snap-guide" aria-hidden="true" hidden></span>
+    </div>
+    <div class="layout-editor-tools">
+      <p id="studio-layout-help" class="visually-hidden">拖动浮岛移动位置，拖动右下角调整大小。也可用方向键微调。</p>
+      <div id="layout-editor-toolbar" class="actions">
+        <h2 id="studio-layout-heading">布局编辑</h2>
+        <button id="layout-editor-settings-toggle" type="button" class="compact-btn" aria-expanded="false" aria-controls="layout-editor-settings">布局设置</button>
+        <button id="layout-reset-all" type="button" class="compact-btn">恢复默认</button>
+        <button id="layout-cancel" type="button" class="quiet compact-btn">取消</button>
+        <button id="studio-layout-done" type="button" class="primary compact-btn">完成</button>
+      </div>
+      <aside id="layout-editor-settings" class="layout-editor-settings" aria-label="浮岛与快捷栏设置" hidden>
+        <section class="layout-settings-group layout-target">
+          <label>选中浮岛<select id="layout-active-card"></select></label>
+          <button id="layout-reset-card" type="button" class="quiet compact-btn">单个归位</button>
+        </section>
+        <details class="layout-settings-group">
+          <summary>浮窗默认位置</summary>
+          <div class="layout-sidebar-settings">
+            <span>默认侧</span>
+            <div class="actions" aria-label="浮窗默认侧">
+              <button id="layout-side-left" type="button" class="quiet compact-btn" aria-pressed="false">左侧</button>
+              <button id="layout-side-right" type="button" class="quiet compact-btn" aria-pressed="true">右侧</button>
+            </div>
+            <span id="layout-sidebar-order"></span>
+            <button id="layout-swap-cards" type="button" class="quiet compact-btn">交换顺序</button>
+          </div>
+        </details>
+        <details class="layout-settings-group">
+          <summary>底部快捷栏</summary>
+          <div id="layout-shortcut-editor"></div>
+        </details>
+      </aside>
+    </div>
+    <p id="layout-announcer" class="visually-hidden" role="status"></p>
+  </dialog>
+  <dialog id="leave-studio-dialog" class="miuix-dialog" aria-labelledby="leave-studio-title">
+    <h2 id="leave-studio-title">离开画室？</h2>
+    <p id="leave-studio-description"></p>
+    <form method="dialog" class="actions">
+      <button type="submit" value="cancel" class="quiet" autofocus>继续作画</button>
+      <button id="leave-discard" type="submit" value="leave" class="primary">确认离开</button>
+      <button id="leave-save" type="button" class="primary" hidden>保存并离开</button>
+    </form>
+  </dialog>
+  <aside id="round-reveal" class="round-reveal" role="status" aria-live="polite" hidden>
+    <span id="round-reveal-label"></span>
+    <strong id="round-reveal-answer"></strong>
+    <p id="round-reveal-detail"></p>
+  </aside>
+  <dialog id="round-settings-dialog" class="miuix-dialog" aria-labelledby="round-settings-title">
+    <div class="section-head">
+      <h2 id="round-settings-title">对局设置</h2>
+      <button type="button" data-close="round-settings-dialog" class="quiet" aria-label="关闭">✕</button>
+    </div>
+    <div id="round-settings-actions" class="actions"></div>
+    <div id="round-settings-players"></div>
+    <form id="round-wordbank-form" class="dialog-form" hidden>
+      <label>题库分类<select id="round-category" name="category"></select></label>
+      <label id="round-word-source-label">题库来源
+        <select id="round-word-source" name="wordSource">
+          <option value="default">公共题库</option>
+          <option value="mixed">公共和私有题库</option>
+          <option value="private">仅私有题库</option>
+        </select>
+      </label>
+      <label id="round-private-words-label" hidden>私有词条（每行一条，可用 | 分隔别名）
+        <textarea id="round-private-words" name="privateWords" rows="3" maxlength="5000"></textarea>
+      </label>
+      <label id="round-seconds-label" hidden>下一题时长
+        <select id="round-seconds" name="seconds">
+          <option value="0">不限时</option><option value="30">30 秒</option><option value="60">60 秒</option><option value="90">90 秒</option><option value="120">120 秒</option><option value="180">180 秒</option>
+        </select>
+      </label>
+      <button id="round-wordbank-submit" type="submit" class="primary">更换题库</button>
+    </form>
+    <p id="round-settings-status" class="muted" role="status"></p>
+  </dialog>
+
   <dialog id="data-preview-dialog">
     <div class="section-head"><h2>服务端数据快照</h2><button data-close="data-preview-dialog" class="quiet" aria-label="关闭">✕</button></div>
     <pre id="data-preview-content" tabindex="0"></pre>
@@ -578,12 +726,43 @@
         <label class="miuix-row"><span><strong>作品标题</strong><small>将公开展示在画廊中</small></span><input name="title" maxlength="40" required placeholder="给作品起个名字"></label>
         <label class="miuix-row"><span><strong>投稿原因</strong><small>仅管理员审核可见，不会公开</small></span><input name="reason" maxlength="200" required placeholder="简要说明投稿理由"></label>
       </div>
+      <label id="submit-activity-field" class="checkbox-row" hidden><input id="submit-activity-enabled" name="activity" type="checkbox" checked><span id="submit-activity-title"></span></label>
       <button type="submit" class="primary miuix-submit">提交投稿</button>
+    </form>
+  </dialog>
+  <dialog id="activity-dialog" class="miuix-dialog" aria-labelledby="activity-dialog-heading">
+    <div class="section-head"><h2 id="activity-dialog-heading">新建主题活动</h2><button data-close="activity-dialog" type="button" class="quiet" aria-label="关闭">✕</button></div>
+    <form id="activity-form" class="dialog-form">
+      <label>绘画主题<input name="title" maxlength="30" required></label>
+      <label>活动介绍<textarea name="description" maxlength="300" rows="4"></textarea></label>
+      <label class="checkbox-row"><input name="active" type="checkbox" checked> 接受活动投稿</label>
+      <button type="submit" class="primary">保存活动</button>
+    </form>
+  </dialog>
+  <dialog id="activity-award-dialog" class="miuix-dialog" aria-labelledby="activity-award-heading">
+    <div class="section-head"><h2 id="activity-award-heading">作品奖项</h2><button data-close="activity-award-dialog" type="button" class="quiet" aria-label="关闭">✕</button></div>
+    <form id="activity-award-form" class="dialog-form">
+      <label>奖项名称<input name="award" maxlength="40" placeholder="留空可移除奖项"></label>
+      <button type="submit" class="primary">保存奖项</button>
     </form>
   </dialog>
   <dialog id="member-detail-dialog">
     <div class="section-head"><h2>成员详情</h2><button data-close="member-detail-dialog" class="quiet" aria-label="关闭">✕</button></div>
     <dl id="member-detail-body" class="member-detail-grid"></dl>
+  </dialog>
+  <dialog id="admin-ban-dialog" class="miuix-dialog" aria-labelledby="admin-ban-heading">
+    <div class="section-head"><h2 id="admin-ban-heading">账号封禁</h2><button type="button" data-close="admin-ban-dialog" class="quiet" aria-label="关闭">✕</button></div>
+    <form id="admin-ban-form" class="dialog-form">
+      <label>封禁时长
+        <select id="admin-ban-duration" name="duration">
+          <option value="60">1 小时</option><option value="1440" selected>1 天</option><option value="10080">7 天</option>
+          <option value="43200">30 天</option><option value="custom">自定义时长</option><option value="permanent">永久封禁</option>
+        </select>
+      </label>
+      <label id="admin-ban-minutes-field" hidden>封禁分钟数<input id="admin-ban-minutes" name="minutes" type="number" min="1" max="525600" step="1" value="60" disabled></label>
+      <label>封禁原因<textarea id="admin-ban-reason" name="reason" rows="3" maxlength="300"></textarea></label>
+      <button type="submit" class="primary">确认封禁</button>
+    </form>
   </dialog>
   <dialog id="solo-dialog" class="miuix-dialog">
     <div class="section-head"><h2>单人练习</h2><button data-close="solo-dialog" class="quiet" aria-label="关闭">✕</button></div>
@@ -597,14 +776,19 @@
       <button class="primary miuix-submit" type="submit">开始练习</button>
     </form>
   </dialog>
-  <dialog id="setup-dialog">
-    <div class="section-head"><h2>初始化管理员</h2><button data-close="setup-dialog" class="quiet" aria-label="关闭">✕</button></div>
+  <dialog id="setup-dialog" aria-labelledby="setup-title" aria-describedby="setup-description">
+    <div class="section-head">
+      <h2 id="setup-title">首次设置管理员</h2>
+      <button type="button" data-close="setup-dialog" class="quiet">稍后设置</button>
+    </div>
+    <p id="setup-description">创建一个账号，用来登录管理后台。</p>
     <form id="setup-form" class="dialog-form">
-      <label>昵称<input name="name" maxlength="24" required></label>
-      <label>用户名<input name="username" autocomplete="username" maxlength="30" required></label>
-      <label>密码<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
-      <label>部署时设置的初始化令牌<input name="token" type="password" autocomplete="off" maxlength="256" required></label>
-      <button type="submit" class="primary">初始化</button>
+      <label>用户名<input name="username" autocomplete="username" minlength="3" maxlength="30" pattern="[A-Za-z0-9_.\-]{3,30}" required autofocus></label>
+      <label>密码（至少 8 位）<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+      <label>昵称<input name="name" autocomplete="nickname" value="管理员" maxlength="24" required></label>
+      <label id="setup-token-field" hidden>部署时设置的初始令牌<input name="token" type="password" autocomplete="off" maxlength="256" disabled></label>
+      <p id="setup-error" class="notice" role="alert" hidden></p>
+      <button type="submit" class="primary">创建管理员</button>
     </form>
   </dialog>
   <dialog id="account-dialog">
@@ -619,6 +803,14 @@
       <button type="submit" class="primary">继续</button>
     </form>
     <button id="logout" class="quiet" hidden>退出当前账号</button>
+  </dialog>
+  <dialog id="account-ban-dialog" class="miuix-dialog" aria-labelledby="account-ban-heading">
+    <div class="section-head"><h2 id="account-ban-heading">账号已封禁</h2><button type="button" data-close="account-ban-dialog" class="quiet" aria-label="关闭">✕</button></div>
+    <dl class="member-detail-grid">
+      <dt>封禁原因</dt><dd id="account-ban-reason"></dd>
+      <dt>解封剩余时间</dt><dd id="account-ban-remaining"></dd>
+    </dl>
+    <button type="button" data-close="account-ban-dialog" class="primary">返回登录</button>
   </dialog>
   <dialog id="author-dialog" class="miuix-dialog">
     <div class="section-head"><h2 id="author-dialog-title">画师主页</h2><button type="button" data-close="author-dialog" class="quiet" aria-label="关闭">✕</button></div>
@@ -644,7 +836,7 @@
             <legend class="miuix-group-title">猜画规则</legend>
             <div class="miuix-card">
               <label class="miuix-row"><span><strong>作画顺序</strong></span><select name="artistOrder"><option value="rotate">轮流作画</option><option value="host">固定房主</option></select></label>
-              <label class="miuix-row"><span><strong>画师选词</strong><small>每轮由画师从 3 个候选题中挑选</small></span><input name="chooseWord" class="miuix-switch" type="checkbox" checked></label>
+              <p class="muted">每轮由画师挑选题目。每批最多 4 个候选题，每 5 秒自动更换。</p>
               <label class="miuix-row"><span><strong>提示机制</strong></span><select name="hints"><option value="automatic">自动和手动</option><option value="manual">仅手动</option><option value="off">关闭</option></select></label>
               <label class="miuix-row"><span><strong>回合数</strong><small>1 ~ 12 轮</small></span><input name="rounds" type="number" min="1" max="12" value="6" required></label>
               <label class="miuix-row"><span><strong>每轮秒数</strong><small>30 ~ 180 秒</small></span><input name="seconds" type="number" min="30" max="180" value="75" required></label>

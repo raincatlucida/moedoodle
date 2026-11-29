@@ -2,8 +2,9 @@ import type { Mark, Review, ReviewDetail, User } from '../shared/protocol.js'
 import { api, bind, button, el, feedback, input, makeButton, select, showError } from './api.js'
 import { downloadMarksPng, renderMarksToCanvas } from './board-render.js'
 import type { DrawingCanvas } from './canvas.js'
+import { watchListSearch } from './list-search.js'
 import type { LocalReview } from './local-boards.js'
-import { exportReviewPdf } from './pdf-export.js'
+import { downloadCloudReview, downloadReviewPdf, reportReviewDownload } from './review-downloads.js'
 
 export interface ExerciseRecord {
   answer: string | null
@@ -31,6 +32,17 @@ const allowedReturnTargets = new Set<ReplayReturnTarget>([
   'reviews', 'admin', 'lobby', 'gallery', 'profile', 'leaderboard',
 ])
 
+function matchesLocalReview(item: LocalReview, query: string) {
+  const q = query.toLocaleLowerCase()
+  const answers = Array.isArray(item.records) ? item.records.map(record => record?.answer) : []
+  return !q || [item.title, item.answer, ...answers]
+    .some(value => typeof value === 'string' && value.toLocaleLowerCase().includes(q))
+}
+
+function compareReviewTime(left: LocalReview | Review, right: LocalReview | Review) {
+  return right.createdAt - left.createdAt || String(right.id).localeCompare(String(left.id))
+}
+
 export interface ReplayHost {
   painter: DrawingCanvas
   getView: () => string
@@ -39,6 +51,7 @@ export interface ReplayHost {
   setupStudio: (mode: 'replay', title: string) => void
   setInvite: (room?: string) => void
   showProgress: (seconds: number, total?: number) => void
+  setRoundStatus: (text: string) => void
   restoreOnlineState: () => void
   openSubmitDialog: (payload: { answer: string | null; marks: Mark[]; title?: string }) => void
   getUser?: () => User | null
@@ -62,9 +75,11 @@ export function createReplayController(host: ReplayHost) {
 
   let reviewCursor: number | undefined
   let reviewRequest = 0
-  let reviewLoaded = 0
-  let localReviewCount = 0
   let reviewLoading = false
+  let reviewSnapshot: string | undefined
+  let reviewRetryReset = true
+  let localReviewRows: LocalReview[] = []
+  const cloudReviewRows = new Map<number, Review>()
   let likePending = false
 
   function setPlaying(playing: boolean) {
@@ -142,8 +157,8 @@ export function createReplayController(host: ReplayHost) {
     const record = replayRecords[index]
     if (!record) return
     const title = record.answer ? '答案：' + record.answer : '茶绘复盘'
-    el('round-status').textContent = (replayRecords.length > 1 ? '第 ' + (index + 1) + ' 题 · ' : '') +
-      title + (record.painter ? ' · ' + record.painter : '')
+    host.setRoundStatus((replayRecords.length > 1 ? '第 ' + (index + 1) + ' 题 · ' : '') +
+      title + (record.painter ? ' · ' + record.painter : ''))
     select('replay-round').value = String(index)
     for (const [idx, card] of [...el('replay-grid').children].entries()) {
       card.setAttribute('aria-current', String(idx === index))
@@ -209,11 +224,11 @@ export function createReplayController(host: ReplayHost) {
       host.painter.setEnabled(false)
       host.setStudioMode('replay')
       el('round-overlay').hidden = true
-      el('board-dock').hidden = true
       el('replay-controls').hidden = false
       el('room-sidebar').hidden = true
       el('studio-grid').classList.add('solo')
-      button('leave').textContent = '返回画室'
+      button('leave').setAttribute('aria-label', '返回画室')
+      button('leave').title = '返回画室'
       host.showProgress(0)
     } else {
       const current = host.getView() as ReplayReturnTarget
@@ -277,35 +292,17 @@ export function createReplayController(host: ReplayHost) {
     host.painter.accept({ type: 'board', marks: matchReplayBoard })
     matchReplayBoard = undefined
     el('replay-controls').hidden = true
-    el('board-dock').hidden = false
     el('room-sidebar').hidden = false
     el('studio-grid').classList.remove('solo')
     host.setStudioMode('online')
-    button('leave').textContent = '回大厅'
+    button('leave').setAttribute('aria-label', '回大厅')
+    button('leave').title = '回大厅'
     if (restoreState) host.restoreOnlineState()
   }
 
-  async function loadReviews(resetList: boolean) {
-    if (!resetList && reviewLoading) return
-    reviewLoading = true
-    const generation = ++reviewRequest
-    const url = new URLSearchParams()
-    if (!resetList && reviewCursor) url.set('before', String(reviewCursor))
-    const source = select('review-source').value
-    if (source === 'featured') url.set('featured', '1')
-    const [result, local] = await Promise.all([
-      source === 'local' ? Promise.resolve({ reviews: [] as Review[], total: 0 }) : api<{ reviews: Review[]; total: number }>('reviews?' + url),
-      resetList && source !== 'featured' ? import('./local-boards.js').then(module => module.localReviews()) : Promise.resolve([] as LocalReview[]),
-    ]).finally(() => { if (generation === reviewRequest) reviewLoading = false })
-    if (generation !== reviewRequest || host.getView() !== 'reviews') return
-
-    const list = el('review-list')
-    if (resetList) {
-      list.replaceChildren()
-      reviewLoaded = 0
-      localReviewCount = local.length
-    }
-    for (const item of [...local, ...result.reviews].sort((left, right) => right.createdAt - left.createdAt)) {
+  function renderReviewRows() {
+    const items = [...localReviewRows, ...cloudReviewRows.values()].sort(compareReviewTime)
+    el('review-list').replaceChildren(...items.map(item => {
       const row = document.createElement('li')
       const label = document.createElement('div')
       const title = document.createElement('strong')
@@ -323,11 +320,9 @@ export function createReplayController(host: ReplayHost) {
       }, `播放 ${item.title}`))
       actions.append(makeButton('PDF', () => {
         if (cloud) {
-          void api<{ review: Review & { marks: Mark[] } }>('reviews/' + item.id).then(({ review }) => {
-            exportReviewPdf({ title: review.title, answer: review.answer, marks: review.marks, createdAt: review.createdAt })
-          }).catch(showError)
+          void downloadCloudReview(item.id, 'pdf').catch(showError)
         } else {
-          exportReviewPdf(item)
+          void downloadReviewPdf(item, host.painter.getPaperColor()).catch(showError)
         }
       }, `导出 ${item.title} 为 PDF`))
       const localId = !cloud ? item.id : undefined
@@ -335,22 +330,93 @@ export function createReplayController(host: ReplayHost) {
         if (!window.confirm('删除这一条本机复盘？')) return
         void import('./local-boards.js').then(async module => {
           module.deleteLocalReview(localId)
-          await loadReviews(true)
+          await loadReviews()
         }).catch(showError)
       }, `删除 ${item.title}`))
       row.append(label, actions)
-      list.append(row)
+      return row
+    }))
+  }
+
+  function reviewListKey() {
+    return select('review-source').value + ':' + input('review-search').value.trim()
+  }
+
+  function invalidateReviews() {
+    reviewSnapshot = undefined
+    reviewRequest += 1
+    reviewCursor = undefined
+    reviewLoading = false
+  }
+
+  function ensureReviews() {
+    if (reviewSnapshot !== reviewListKey()) return loadReviews()
+  }
+
+  async function loadReviews(resetList = true) {
+    const key = reviewListKey()
+    if (!resetList && reviewSnapshot !== key) resetList = true
+    if (!resetList && (reviewLoading || !reviewCursor)) return
+    const source = select('review-source').value
+    const query = input('review-search').value.trim()
+    const list = el('review-list')
+    const count = el('review-count')
+    const more = button('review-more')
+    const retry = button('review-retry')
+    if (resetList) {
+      invalidateReviews()
+      localReviewRows = []
+      cloudReviewRows.clear()
+      list.replaceChildren()
+      more.hidden = true
     }
-    if (resetList && !result.reviews.length && !local.length) {
-      const empty = document.createElement('li')
-      empty.textContent = '暂无可用复盘'
-      list.append(empty)
+    button('review-clear').hidden = !query && source === 'all'
+    list.setAttribute('aria-busy', 'true')
+    count.textContent = resetList ? '正在加载历史记录…' : '正在加载更多历史记录…'
+    retry.hidden = true
+    more.disabled = true
+    reviewLoading = true
+    const generation = ++reviewRequest
+
+    try {
+      if (resetList && source !== 'featured') {
+        const { localReviews } = await import('./local-boards.js')
+        if (generation !== reviewRequest) return
+        localReviewRows = localReviews().filter(item => matchesLocalReview(item, query))
+        renderReviewRows()
+      }
+      const url = new URLSearchParams()
+      if (reviewCursor) url.set('before', String(reviewCursor))
+      if (source === 'featured') url.set('featured', '1')
+      if (query) {
+        url.set('q', query)
+        url.set('searchFields', 'title-answer')
+      }
+      const result = source === 'local' ? { reviews: [], total: 0, hasMore: false }
+        : await api<{ reviews: Review[]; total: number; hasMore: boolean }>('reviews?' + url)
+      if (generation !== reviewRequest) return
+      for (const item of result.reviews) cloudReviewRows.set(item.id, item)
+      reviewCursor = result.hasMore ? result.reviews.at(-1)?.id : undefined
+      reviewSnapshot = key
+      renderReviewRows()
+      const loaded = localReviewRows.length + cloudReviewRows.size
+      count.textContent = loaded
+        ? `已加载 ${loaded} / ${localReviewRows.length + result.total}`
+        : query ? '暂无符合当前筛选条件的历史记录' : '暂无可用复盘'
+      more.hidden = !reviewCursor
+    } catch {
+      if (generation !== reviewRequest) return
+      reviewRetryReset = resetList
+      count.textContent = '云端历史记录加载失败，请重试'
+      more.hidden = true
+      retry.hidden = false
+    } finally {
+      if (generation === reviewRequest) {
+        reviewLoading = false
+        more.disabled = false
+        list.setAttribute('aria-busy', 'false')
+      }
     }
-    reviewCursor = result.reviews.at(-1)?.id
-    reviewLoaded += result.reviews.length + local.length
-    const total = result.total + localReviewCount
-    el('review-count').textContent = '已加载 ' + reviewLoaded + ' / ' + total
-    button('review-more').hidden = !reviewCursor || reviewLoaded >= total
   }
 
   select('replay-round').addEventListener('change', () => showRecord(Number(select('replay-round').value)))
@@ -370,18 +436,27 @@ export function createReplayController(host: ReplayHost) {
       title: record.answer ? `${record.answer}` : currentReview?.title,
     })
   })
-  bind('replay-pdf', () => {
-    if (currentReview) exportReviewPdf(currentReview)
+  function replayPaper() {
+    const selected = document.getElementById('export-background') as HTMLSelectElement | null
+    if (selected?.value === 'white' || selected?.value === 'dark') return selected.value
+    if (selected?.value === 'paper') return host.painter.getPaperColor()
+    return currentReview?.background ?? host.painter.getPaperColor()
+  }
+
+  bind('replay-pdf', async () => {
+    const review = currentReview
+    if (!review) return
+    await downloadReviewPdf(review, replayPaper())
+    reportReviewDownload(review.reviewId, 'pdf')
   })
   document.getElementById('replay-png')?.addEventListener('click', () => {
     const idx = Number(select('replay-round').value) || 0
     const record = replayRecords[idx]
     if (!record) return
-    const bgSelect = document.getElementById('export-background') as HTMLSelectElement | null
-    const bg = bgSelect?.value === 'dark' ? 'dark' : (currentReview?.background ?? 'white')
     const base = currentReview?.title || record.answer || 'moewdoodle'
     const name = replayRecords.length > 1 ? `${base}-第${idx + 1}题` : base
-    downloadMarksPng(record.marks, name, bg)
+    const reviewId = currentReview?.reviewId
+    void downloadMarksPng(record.marks, name, replayPaper(), () => reportReviewDownload(reviewId, 'png')).catch(showError)
   })
   document.getElementById('replay-remix')?.addEventListener('click', () => {
     const idx = Number(select('replay-round').value) || 0
@@ -481,12 +556,28 @@ export function createReplayController(host: ReplayHost) {
       void loadReviews(false).catch(showError)
     }
   }, { rootMargin: '120px' }).observe(button('review-more'))
-  select('review-source').addEventListener('change', () => { void loadReviews(true).catch(showError) })
+  bind('review-retry', () => loadReviews(reviewRetryReset))
+  const cancelReviewSearch = watchListSearch(input('review-search'), () => {
+    if (host.getView() === 'reviews') void loadReviews()
+  })
+  select('review-source').addEventListener('change', () => {
+    cancelReviewSearch()
+    void loadReviews()
+  })
+  bind('review-clear', () => {
+    cancelReviewSearch()
+    input('review-search').value = ''
+    select('review-source').value = 'all'
+    input('review-search').focus({ preventScroll: true })
+    return loadReviews()
+  })
 
   return {
     play,
     openCloud,
     loadReviews,
+    ensureReviews,
+    invalidateReviews,
     stop() {
       matchReplayBoard = undefined
       canSubmit = false
