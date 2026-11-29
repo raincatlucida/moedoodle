@@ -1,0 +1,90 @@
+name: Windows portable package
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [release/windows/**, .github/workflows/windows-release.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/v1.0.0
+          path: windows-source
+          persist-credentials: false
+      - name: Build the portable ZIP
+        run: ./release/windows/build.ps1 -Source windows-source -OutputDir release-output
+      - name: Run from the extracted ZIP on Windows
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fixture = Join-Path $env:RUNNER_TEMP 'Moedoodle Windows Smoke'
+          Expand-Archive -Path release-output/moedoodle-v1.0.0-win.zip -DestinationPath $fixture
+          $app = Join-Path $fixture 'moedoodle-v1.0.0-win'
+          $start = Join-Path $app 'Start.cmd'
+          $env:MOEWDOODLE_PORT = '55410'
+          $env:MOEWDOODLE_NO_BROWSER = '1'
+          $origin = "http://127.0.0.1:${env:MOEWDOODLE_PORT}"
+
+          function Start-Fixture {
+              $command = '/d /s /c ""{0}""' -f $start
+              Start-Process $env:ComSpec -ArgumentList $command -WorkingDirectory $fixture -PassThru
+          }
+
+          function Wait-For-Setup($process) {
+              for ($attempt = 0; $attempt -lt 40; $attempt++) {
+                  if ($process.HasExited) { throw "Start.cmd exited with code $($process.ExitCode)" }
+                  try {
+                      return Invoke-RestMethod "$origin/api/auth/setup-status" -TimeoutSec 2
+                  } catch {
+                      Start-Sleep -Milliseconds 250
+                  }
+              }
+              throw 'The Windows package did not become ready'
+          }
+
+          function Stop-Fixture($process) {
+              if (!$process.HasExited) {
+                  taskkill.exe /pid $process.Id /t /f
+                  $process.WaitForExit()
+              }
+          }
+
+          $worker = Start-Fixture
+          try {
+              $setup = Wait-For-Setup $worker
+              if (!$setup.available -or $setup.initialized) { throw 'First-run admin setup is unavailable' }
+              if ((Invoke-RestMethod "$origin/healthz").status -ne 'ok') { throw 'Health check failed' }
+              if ((Invoke-WebRequest "$origin/").Content -notmatch 'practice-link') { throw 'Web UI did not load' }
+              $body = @{username='package-smoke'; password='fixture-only-password'; name='Package smoke'} | ConvertTo-Json
+              $account = Invoke-RestMethod "$origin/api/auth/setup-admin" -Method Post -ContentType 'application/json' -Headers @{Origin=$origin} -Body $body
+              if ($account.user.role -ne 'admin') { throw 'Admin creation failed' }
+          } finally {
+              Stop-Fixture $worker
+          }
+
+          $worker = Start-Fixture
+          try {
+              $setup = Wait-For-Setup $worker
+              if (!$setup.initialized -or !(Test-Path (Join-Path $app 'data/moewdoodle-web.sqlite'))) {
+                  throw 'Admin account did not survive the restart'
+              }
+              Write-Host 'Windows ZIP, Start.cmd, HTTP, and SQLite persistence passed'
+          } finally {
+              Stop-Fixture $worker
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: moedoodle-v1.0.0-win
+          path: release-output/moedoodle-v1.0.0-win.zip
+          compression-level: 0
+          if-no-files-found: error

@@ -9,6 +9,8 @@
 
 ## 本地运行
 
+Windows x64 可下载 [v1.0.0 Windows 便携包](https://github.com/raincatlucida/moedoodle/releases/download/v1.0.0/moedoodle-v1.0.0-win.zip)。完整解压后双击 `Start.cmd`，浏览器会打开画室。账号和云端作品保存在解压目录的 `data` 文件夹。
+
 使用 Node.js 24 LTS（24.14 或以上）或 Node.js 26。
 
 ```sh
