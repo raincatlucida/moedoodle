@@ -29,14 +29,13 @@ npm run build
 
 ## 单机部署
 
-从 [GitHub Releases](https://github.com/raincatlucida/moedoodle/releases/latest) 下载 `docker-compose.yml` 到一个空目录，进入该目录后执行下列命令。首次启动会联网获取该版本源码并构建镜像。已有源码目录时也可在仓库根目录执行同样的命令。
+从 [GitHub Releases](https://github.com/raincatlucida/moedoodle/releases/tag/v1.0.0) 下载 `moedoodle-v1.0.0.zip` 并解压，进入解压后的目录运行以下命令。请先安装并启动 Docker 和 Docker Compose v2。压缩包内含构建所需源码，首次构建镜像会联网下载基础镜像和 npm 依赖。已有源码目录时也可在仓库根目录运行脚本。
 
 ```sh
-docker compose up -d --build --wait
-curl --fail http://127.0.0.1:8080/healthz
+sh ./start.sh
 ```
 
-容器在 `8080` 端口提供服务，Compose 默认把端口发布在宿主机回环地址。可创建 `.env` 修改发布设置，源码包中提供了 `.env.example` 示例。健康检查通过 `/healthz` 检查 SQLite 是否已就绪。收到 SIGTERM 或 SIGINT 后，服务通知联机玩家、等待正在处理的请求并关闭 SQLite 连接。更新时在原目录替换文件并重新执行启动命令，继续使用原数据卷。
+默认打开 [本地画室](http://127.0.0.1:8080/)。可将 `.env.example` 复制为 `.env` 来修改发布设置。启动脚本会等健康检查通过后退出。运行 `docker compose stop` 可停止服务并保留数据卷。更新时在原目录替换文件并重新运行脚本，继续使用原数据卷。
 
 公网部署时，让 HTTPS 反向代理把网页、`/api/` 和 `/ws` 请求转发给该端口，保留 WebSocket 升级所需的请求头。同时在 Compose 的环境或本地 `.env` 中设置 `PUBLIC_ORIGIN=https://draw.example.com`，值与浏览器访问的协议、域名和端口一致，包含 HTTPS 时服务端会使用安全 Cookie。如果只有一个同机反向代理且后端端口仅能通过该代理访问，可设 `TRUST_PROXY_HOPS=1`，并让代理覆盖或正确追加 `X-Forwarded-For`，以便按真实客户端 IP 限流。
 
