@@ -215,10 +215,10 @@ export function shouldSnapToSidebar(
   return null
 }
 
-function clampCardSize(size: RectSize, viewport: RectSize, minimum: RectSize): RectSize {
+function clampCardSize(size: RectSize, viewport: RectSize, minimum: RectSize, insets: ViewportInsets = {}): RectSize {
   return {
-    width: Math.round(Math.min(Math.max(1, viewport.width - 16), Math.max(minimum.width, size.width))),
-    height: Math.round(Math.min(Math.max(1, viewport.height - 24), Math.max(minimum.height, size.height))),
+    width: Math.round(Math.min(Math.max(1, viewport.width - 16 - (insets.left ?? 0) - (insets.right ?? 0)), Math.max(minimum.width, size.width))),
+    height: Math.round(Math.min(Math.max(1, viewport.height - 24 - (insets.top ?? 0) - (insets.bottom ?? 0)), Math.max(minimum.height, size.height))),
   }
 }
 
@@ -227,9 +227,10 @@ export function resizeStudioCard(
   change: CardPosition,
   viewport: RectSize,
   minimum: RectSize,
+  insets: ViewportInsets = {},
 ): StudioCardRect {
-  const maxWidth = Math.max(1, viewport.width - rect.x - 8)
-  const maxHeight = Math.max(1, viewport.height - rect.y - 8)
+  const maxWidth = Math.max(1, viewport.width - rect.x - 8 - (insets.right ?? 0))
+  const maxHeight = Math.max(1, viewport.height - rect.y - 8 - (insets.bottom ?? 0))
   return {
     x: rect.x,
     y: rect.y,
@@ -243,10 +244,11 @@ export function shouldChatExpandUpward(
   viewportHeight: number,
   estimatedPanelHeight = 340,
   margin = 12,
+  insets: ViewportInsets = {},
 ): boolean {
   if (!Number.isFinite(viewportHeight) || viewportHeight <= 0) return false
-  const spaceBelow = viewportHeight - pillRect.bottom - margin
-  const spaceAbove = pillRect.top - margin
+  const spaceBelow = viewportHeight - pillRect.bottom - Math.max(margin, insets.bottom ?? 0)
+  const spaceAbove = pillRect.top - Math.max(margin, insets.top ?? 0)
   return spaceBelow < estimatedPanelHeight && spaceAbove > spaceBelow
 }
 
@@ -255,12 +257,14 @@ export function computeChatPanelShiftX(
   panelWidth: number,
   viewportWidth: number,
   margin = 8,
+  insets: ViewportInsets = {},
 ): number {
   if (!Number.isFinite(viewportWidth) || viewportWidth <= 0 || panelWidth <= 0) return 0
   const center = pillRect.left + pillRect.width / 2
   const idealLeft = center - panelWidth / 2
-  const maxLeft = Math.max(margin, viewportWidth - panelWidth - margin)
-  const clampedLeft = Math.min(maxLeft, Math.max(margin, idealLeft))
+  const minLeft = Math.max(margin, insets.left ?? 0)
+  const maxLeft = Math.max(minLeft, viewportWidth - panelWidth - Math.max(margin, insets.right ?? 0))
+  const clampedLeft = Math.min(maxLeft, Math.max(minLeft, idealLeft))
   return Math.round(clampedLeft - idealLeft)
 }
 
@@ -335,14 +339,70 @@ export interface StudioLayoutController {
   setChatPinned: (pinned: boolean) => void
   hasCustomChatPosition: () => boolean
   isEditingLayout: () => boolean
+  isImmersive: () => boolean
+  exitImmersion: () => boolean
   updateDrawerBadge: (opts: { hasVote?: boolean; penColor?: string }) => void
 }
 
 export interface StudioLayoutOptions {
+  animationSpeed?: () => number
   onBeforeOpenDrawer?: () => void
   onBeforeOpenLayout?: () => void
+  onImmersionChange?: (immersive: boolean) => void
   onChangeShortcuts?: (config: StudioShortcuts) => void
   onFeedback?: (message: string) => void
+}
+
+export function setupStudioFullscreen(
+  document: Document,
+  switchLayout: (next: boolean, restoreFocus?: boolean) => boolean,
+  isImmersive: () => boolean,
+) {
+  const root = document.documentElement
+  let ownsFullscreen = false
+  let fullscreenRequest: Promise<void> | undefined
+  let fullscreenExit: Promise<void> | undefined
+
+  function exitNative() {
+    if (!ownsFullscreen || document.fullscreenElement !== root || fullscreenExit) return
+    fullscreenExit = document.exitFullscreen()
+    void fullscreenExit.catch(() => {
+      // 浏览器可在请求处理时自行退出，最终状态以 fullscreenchange 为准。
+    }).finally(() => { fullscreenExit = undefined })
+  }
+
+  function enter() {
+    if (fullscreenExit || !switchLayout(true)) return
+    if (fullscreenRequest || document.fullscreenElement || !document.fullscreenEnabled || !root.requestFullscreen) return
+    ownsFullscreen = true
+    try {
+      fullscreenRequest = root.requestFullscreen()
+    } catch {
+      // 保留已进入的网页全屏布局。
+      ownsFullscreen = false
+      return
+    }
+    void fullscreenRequest.then(() => {
+      if (!isImmersive()) exitNative()
+    }).catch(() => { ownsFullscreen = false }).finally(() => { fullscreenRequest = undefined })
+  }
+
+  function exit(restoreFocus = true) {
+    if (!switchLayout(false, restoreFocus)) return false
+    exitNative()
+    return true
+  }
+
+  document.addEventListener('fullscreenchange', () => {
+    if (!ownsFullscreen) return
+    if (document.fullscreenElement === root) {
+      if (!isImmersive()) exitNative()
+      return
+    }
+    ownsFullscreen = false
+    switchLayout(false)
+  })
+  return { enter, exit }
 }
 
 function readStoredLayout(): StudioLayoutState {
@@ -365,7 +425,15 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
   const boardStage = studioGrid.querySelector<HTMLElement>('.board-stage')!
   const studioHeading = studio.querySelector<HTMLElement>('.studio-heading')!
   const chatIsland = document.getElementById('chat-island')!
-  const chatIslandBar = chatIsland.querySelector<HTMLElement>('.chat-island-bar')!
+  const chatIslandShell = chatIsland.querySelector<HTMLElement>('.chat-island-shell')!
+  const chatIslandBar = chatIslandShell.querySelector<HTMLElement>('.chat-island-bar')!
+  const safeAreaProbe = document.createElement('span')
+  safeAreaProbe.className = 'studio-safe-area'
+  safeAreaProbe.setAttribute('aria-hidden', 'true')
+  chatIsland.before(safeAreaProbe)
+  const clock = document.getElementById('clock')!
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
+  const minigameControls = document.getElementById('minigame-controls')!
   const chatPanel = document.getElementById('chat-panel')!
   const penPanel = document.getElementById('pen-panel')!
   const roomSidebar = document.getElementById('room-sidebar')!
@@ -395,6 +463,8 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
   const penClose = document.getElementById('studio-pen-panel-close') as HTMLButtonElement
   const scoreboardToggle = document.getElementById('studio-scoreboard-toggle') as HTMLButtonElement
   const scoreboardClose = document.getElementById('studio-scoreboard-close') as HTMLButtonElement
+  const enterImmersion = document.getElementById('studio-enter-immersion') as HTMLButtonElement
+  const exitImmersion = document.getElementById('studio-exit-immersion') as HTMLButtonElement
 
   const chatPinBtn = document.getElementById('chat-pin') as HTMLButtonElement
 
@@ -410,12 +480,21 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
   let draft: StudioLayoutState | undefined
   let studioActive = false
   let replayActive = false
+  let immersive = false
   let narrow = isNarrowStudioViewport(window.innerWidth, window.innerHeight)
   let drawerOpen = false
   let scoreboardOpen = false
   let scoreboardTimer = 0
   let lastDrawerTrigger: HTMLElement | null = null
   let announceTimer = 0
+  let geometryFrame: number | undefined
+  let needsLayout = false
+  let viewportChanged = false
+  let islandChanged = false
+  let islandTarget: DOMRect | undefined
+  let islandAnimation: Animation | undefined
+  let islandSafeArea: ViewportInsets = {}
+  let safeAreaMeasurement = ''
 
   function announce(text: string) {
     clearTimeout(announceTimer)
@@ -428,7 +507,7 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
   function getViewportSize(): RectSize {
     const vv = window.visualViewport
     return {
-      width: Math.round(vv?.width ?? window.innerWidth),
+      width: Math.floor(vv?.width ?? window.innerWidth),
       height: Math.round(vv?.height ?? window.innerHeight),
     }
   }
@@ -455,38 +534,148 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
     el.style.transform = ''
   }
 
-  function positionChatPanel() {
+  function stopIslandAnimation() {
+    islandAnimation?.cancel()
+    islandAnimation = undefined
+    chatIslandBar.classList.remove('is-resizing')
+    chatIsland.style.removeProperty('--studio-island-width')
+  }
+
+  function canAnimateIsland() {
+    return studioActive && !replayActive && !draft && !chatIsland.hidden && chatIsland.dataset.sized !== 'true'
+      && chatIsland.dataset.fit !== 'narrow'
+      && !reduceMotion.matches && !document.documentElement.classList.contains('reduced-motion')
+      && typeof chatIslandBar.animate === 'function'
+  }
+
+  function queueIslandResize() {
+    if (!studioActive || gesture) return
+    // 同一帧内保持上次宽度，等新文字和徽标更新完再测量目标。
+    if (islandTarget && !islandAnimation && canAnimateIsland()) {
+      chatIsland.style.setProperty('--studio-island-width', `${islandTarget.width}px`)
+    }
+    requestGeometry('island')
+  }
+
+  function refreshIslandSize() {
+    const previousTarget = islandTarget
+    const from = islandAnimation ? chatIslandBar.getBoundingClientRect() : previousTarget
+    // 测量自然宽度时盖过正在插值的宽度，保留动画时间轴以便忽略同宽更新。
+    if (islandAnimation) chatIslandBar.style.setProperty('width', '100%', 'important')
+    chatIsland.style.removeProperty('--studio-island-width')
+    let target = chatIslandShell.getBoundingClientRect()
+    const floating = chatIsland.dataset.floating === 'true'
+    const saved = floating ? positions(draft ?? layout).chat : undefined
+    if (saved && target.width) {
+      const origin = getViewportOrigin()
+      placeFloatingCard(chatIsland, { x: saved.x - origin.x, y: saved.y - origin.y }, target, getViewportSize(), origin)
+      target = chatIslandShell.getBoundingClientRect()
+    }
+    if (islandAnimation) chatIslandBar.style.removeProperty('width')
+    islandTarget = target.width ? target : undefined
+
+    if (!from || !islandTarget || !canAnimateIsland()) {
+      stopIslandAnimation()
+      return
+    }
+    if (target.width === previousTarget?.width && target.left === previousTarget.left) {
+      if (islandAnimation) chatIsland.style.setProperty('--studio-island-width', `${target.width}px`)
+      return
+    }
+    stopIslandAnimation()
+    if (Math.abs(target.width - from.width) < 1 && Math.abs(target.left - from.left) < 1) return
+
+    // 只动岛身，外壳和它下方的控件使用最终布局，画布无需逐帧重排。
+    chatIsland.style.setProperty('--studio-island-width', `${target.width}px`)
+    const startLeft = floating || immersive ? target.left : target.left + (target.width - from.width) / 2
+    chatIslandBar.classList.add('is-resizing')
+    const animation = chatIslandBar.animate([
+      { width: `${from.width}px`, transform: `translateX(${from.left - startLeft}px)` },
+      { width: `${target.width}px`, transform: 'translateX(0)' },
+    ], { duration: 180 / (options.animationSpeed?.() ?? 1), easing: 'cubic-bezier(.22, .61, .36, 1)', fill: 'backwards' })
+    islandAnimation = animation
+    animation.onfinish = () => {
+      if (islandAnimation !== animation) return
+      islandAnimation = undefined
+      chatIslandBar.classList.remove('is-resizing')
+      if (!islandChanged) chatIsland.style.removeProperty('--studio-island-width')
+    }
+  }
+
+  function measureChatPanel() {
     if (chatIsland.hidden) {
       studio.style.removeProperty('--studio-island-clearance')
       return
     }
     const vp = getViewportSize()
     const origin = getViewportOrigin()
-    const measured = chatIslandBar.getBoundingClientRect()
+    const measured = chatIslandShell.getBoundingClientRect()
     const pillRect = { left: measured.left - origin.x, width: measured.width, top: measured.top - origin.y, bottom: measured.bottom - origin.y, height: measured.height }
     if (pillRect.width === 0 && pillRect.height === 0) return
 
-    const centeredNarrow = narrow && chatIsland.dataset.floating !== 'true'
-    const upward = shouldChatExpandUpward(pillRect, vp.height, 320)
+    const floating = chatIsland.dataset.floating === 'true'
+    const fitsIsland = chatIsland.dataset.fit === 'narrow'
+    const upward = shouldChatExpandUpward(pillRect, vp.height, 320, 12, islandSafeArea)
     chatIsland.classList.toggle('expand-upward', upward)
-    if (chatIsland.dataset.floating === 'true') studio.style.removeProperty('--studio-island-clearance')
-    else studio.style.setProperty('--studio-island-clearance', `${Math.ceil(measured.bottom) + 8}px`)
+    const gap = window.innerHeight <= 460 ? 5 : 8
+    const edgeInset = upward ? islandSafeArea.top ?? 0 : islandSafeArea.bottom ?? 0
+    const available = computeChatPanelMaxHeight(pillRect, vp.height, upward, vp.height, gap * 2 + edgeInset)
+    // 控制区在胶囊外浮动；始终给聊天面板预留一部分可用空间。
+    const controlsCap = Math.min(160, available - Math.min(72, Math.floor(available / 3)))
+    const controlsRect = minigameControls.hidden ? null : minigameControls.getBoundingClientRect()
+    const controlsHeight = controlsRect ? Math.min(Math.ceil(controlsRect.height), controlsCap) : 0
+    const actionClearance = controlsHeight ? controlsHeight + gap : 0
+    const controlsShiftX = floating && controlsRect && !fitsIsland
+      ? computeChatPanelShiftX(pillRect, controlsRect.width, vp.width, 8, islandSafeArea)
+      : 0
+    chatIsland.style.setProperty('--minigame-controls-shift-x', `${controlsShiftX}px`)
+    chatIsland.style.setProperty('--minigame-controls-max-h', `${controlsCap}px`)
+    chatIsland.style.setProperty('--chat-action-clearance', `${actionClearance}px`)
+    const panelAnchor = upward ? { ...pillRect, top: pillRect.top - actionClearance }
+      : { ...pillRect, bottom: pillRect.bottom + actionClearance }
+    if (immersive || floating) studio.style.removeProperty('--studio-island-clearance')
+    else studio.style.setProperty('--studio-island-clearance', `${Math.ceil(measured.bottom) + (upward ? 0 : actionClearance) + 8}px`)
 
-    const panelWidth = Math.min(narrow ? 440 : 430, vp.width - 16)
-    const shiftX = centeredNarrow ? 0 : computeChatPanelShiftX(pillRect, panelWidth, vp.width, 8)
+    const safeWidth = Math.max(1, vp.width - Math.max(8, islandSafeArea.left ?? 0) - Math.max(8, islandSafeArea.right ?? 0))
+    const panelWidth = Math.min(narrow ? 440 : 430, safeWidth)
+    const shiftX = fitsIsland ? 0 : computeChatPanelShiftX(pillRect, panelWidth, vp.width, 8, islandSafeArea)
     const cap = narrow ? computeNarrowChatCap(vp.height) : 460
-    const maxH = computeChatPanelMaxHeight(pillRect, vp.height, upward, cap, narrow ? 8 : 14)
+    const maxH = computeChatPanelMaxHeight(panelAnchor, vp.height, upward, cap, (narrow ? 8 : 14) + edgeInset)
 
     chatPanel.style.setProperty('--chat-panel-shift-x', `${shiftX}px`)
     chatPanel.style.setProperty('--chat-panel-max-h', `${maxH}px`)
     chatPanel.classList.toggle('is-compact', maxH <= 250)
 
-    const danmakuWidth = Math.min(360, vp.width - 16)
-    const danmakuShiftX = centeredNarrow ? 0 : computeChatPanelShiftX(pillRect, danmakuWidth, vp.width, 8)
+    const danmakuWidth = Math.min(360, safeWidth)
+    const danmakuShiftX = fitsIsland ? 0 : computeChatPanelShiftX(pillRect, danmakuWidth, vp.width, 8, islandSafeArea)
     chatIsland.style.setProperty('--chat-danmaku-shift-x', `${danmakuShiftX}px`)
-    const belowDefaultTitle = !upward && chatIsland.dataset.floating !== 'true' && studioHeading.dataset.floating !== 'true'
-    const railGap = belowDefaultTitle ? Math.max(6, Math.ceil(studioHeading.getBoundingClientRect().bottom - measured.bottom + 4)) : 6
+    const belowDefaultTitle = !immersive && !upward && !floating && studioHeading.dataset.floating !== 'true'
+    const railGap = belowDefaultTitle ? Math.max(6, Math.ceil(studioHeading.getBoundingClientRect().bottom - measured.bottom - actionClearance + 4)) : 6
     chatIsland.style.setProperty('--chat-danmaku-gap', `${railGap}px`)
+  }
+
+  function requestGeometry(scope: 'chat' | 'island' | 'layout' | 'viewport') {
+    needsLayout ||= scope === 'layout' || scope === 'viewport'
+    viewportChanged ||= scope === 'viewport'
+    islandChanged ||= scope === 'island'
+    if (geometryFrame !== undefined) return
+    geometryFrame = requestAnimationFrame(() => {
+      geometryFrame = undefined
+      const refreshLayout = needsLayout
+      const refreshViewport = viewportChanged
+      const refreshIsland = islandChanged
+      needsLayout = viewportChanged = islandChanged = false
+      if (refreshViewport && window.visualViewport) {
+        document.documentElement.style.setProperty('--studio-vvh', `${Math.round(window.visualViewport.height)}px`)
+      }
+      if (!studioActive) return
+      if (refreshViewport) finishPreviewGesture(false)
+      if (refreshLayout) applyLayout()
+      else {
+        if (refreshIsland) refreshIslandSize()
+        measureChatPanel()
+      }
+    })
   }
 
   function positions(state: StudioLayoutState) {
@@ -514,27 +703,60 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
     el.style.height = size ? `${size.height}px` : ''
   }
 
+  function cardInsets(id: StudioCardId): ViewportInsets {
+    if (id !== 'chat') return { top: 6 }
+    return {
+      left: Math.max(0, (islandSafeArea.left ?? 0) - 8),
+      right: Math.max(0, (islandSafeArea.right ?? 0) - 8),
+      top: Math.max(6, (islandSafeArea.top ?? 0) - 8),
+      bottom: Math.max(0, (islandSafeArea.bottom ?? 0) - 8),
+    }
+  }
+
+  function placeFloatingCard(el: HTMLElement, position: CardPosition, size: RectSize, viewport: RectSize, origin: CardPosition) {
+    const fitted = clampCardPosition(position, size, viewport, el === chatIsland ? cardInsets('chat') : { top: 6 })
+    el.style.left = `${fitted.x + origin.x}px`
+    el.style.top = `${fitted.y + origin.y}px`
+  }
+
   function applyLayout() {
+    stopIslandAnimation()
     const state = draft ?? layout
     const viewport = getViewportSize()
     const origin = getViewportOrigin()
+    const measurement = `${viewport.width}:${viewport.height}:${immersive}`
+    if (studioActive && safeAreaMeasurement !== measurement) {
+      safeAreaMeasurement = measurement
+      const safe = getComputedStyle(safeAreaProbe)
+      islandSafeArea = {
+        top: Number.parseFloat(safe.paddingTop) || 0,
+        right: Number.parseFloat(safe.paddingRight) || 0,
+        bottom: Number.parseFloat(safe.paddingBottom) || 0,
+        left: Number.parseFloat(safe.paddingLeft) || 0,
+      }
+    }
     narrow = isNarrowStudioViewport(window.innerWidth, window.innerHeight)
     const interactive = studioActive && !replayActive
-    if (!interactive) {
+    const fullTools = interactive && !immersive
+    if (!fullTools) {
       closeDrawer(false)
       closeScoreboard(false)
     }
 
     studio.classList.toggle('is-narrow-studio', narrow)
+    studio.classList.toggle('is-immersive', immersive)
+    chatIsland.dataset.fit = viewport.width <= 600 ? 'narrow' : 'content'
     studio.style.setProperty('--studio-visible-width', `${viewport.width}px`)
     studio.style.setProperty('--studio-visible-height', `${viewport.height}px`)
     studio.style.setProperty('--studio-visible-left', `${origin.x}px`)
     studio.style.setProperty('--studio-visible-top', `${origin.y}px`)
     studio.style.setProperty('--studio-visible-bottom', `${Math.max(0, window.innerHeight - viewport.height - origin.y)}px`)
-    penToggle.hidden = !interactive
-    scoreboardToggle.hidden = !interactive
-    penPanel.hidden = !interactive || !cardAvailable('pen')
-    roomSidebar.hidden = !interactive || !cardAvailable('scoreboard')
+    penToggle.hidden = !fullTools
+    scoreboardToggle.hidden = !fullTools
+    penPanel.hidden = !fullTools || !cardAvailable('pen')
+    roomSidebar.hidden = !fullTools || !cardAvailable('scoreboard')
+    enterImmersion.hidden = !fullTools
+    exitImmersion.hidden = !interactive || !immersive
     mobilePen.hidden = !interactive
     boardStage.inert = Boolean(draft)
 
@@ -544,31 +766,31 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
       const el = cardElements[id]
       const popup = id === 'pen' || id === 'scoreboard'
       const saved = savedPositions[id]
-      if (!interactive || !cardAvailable(id) || (!saved && !popup)) {
+      if (!fullTools || !cardAvailable(id) || (!saved && !popup)) {
         clearFloatingStyles(el)
         continue
       }
       el.dataset.floating = 'true'
       const savedSize = savedSizes[id]
-      applyCardSize(id, savedSize ? clampCardSize(savedSize, viewport, CARD_MIN_SIZES[id]) : undefined)
+      applyCardSize(id, savedSize ? clampCardSize(savedSize, viewport, CARD_MIN_SIZES[id], id === 'chat' ? cardInsets(id) : undefined) : undefined)
       const size = { width: el.offsetWidth, height: el.offsetHeight }
       const preferred = saved ?? {
         x: state.sidebarSide === 'left' ? 0 : viewport.width,
         y: state.sidebarOrder[0] === id ? studioHeading.getBoundingClientRect().bottom - origin.y + 8 : viewport.height,
       }
       const current = { x: preferred.x - (saved ? origin.x : 0), y: preferred.y - (saved ? origin.y : 0) }
-      const fitted = clampCardPosition(current, size, viewport, { top: 6 })
-      el.style.left = `${fitted.x + origin.x}px`
-      el.style.top = `${fitted.y + origin.y}px`
+      placeFloatingCard(el, current, size, viewport, origin)
     }
 
     syncRuntimeControls()
-    positionChatPanel()
+    const island = studioActive ? chatIslandShell.getBoundingClientRect() : undefined
+    islandTarget = island?.width ? island : undefined
+    measureChatPanel()
     if (draft) renderPreview()
   }
 
   function openDrawer(_tab?: DrawerTab, trigger?: HTMLElement | null) {
-    if (!studioActive || replayActive || draft) return
+    if (!studioActive || replayActive || immersive || draft) return
     options.onBeforeOpenDrawer?.()
     closeScoreboard(false)
     lastDrawerTrigger = trigger ?? penToggle
@@ -603,6 +825,17 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
     if (!scoreboardOpen || roomSidebar.matches(':hover') || roomSidebar.contains(document.activeElement)) return
     scoreboardTimer = window.setTimeout(() => closeScoreboard(false), 4000)
   }
+
+  function setImmersive(next: boolean, restoreFocus = true) {
+    if (next === immersive || (next && (!studioActive || replayActive || draft))) return false
+    immersive = next
+    options.onImmersionChange?.(next)
+    applyLayout()
+    if (restoreFocus) (next ? exitImmersion : enterImmersion).focus({ preventScroll: true })
+    return true
+  }
+
+  const fullscreen = setupStudioFullscreen(document, setImmersive, () => immersive)
 
   interface PreviewGesture {
     id: StudioCardId
@@ -711,13 +944,13 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
   function updatedPreviewRect(id: StudioCardId, initial: StudioCardRect, dx: number, dy: number, resize: boolean, snap = false): StudioCardRect {
     const viewport = getViewportSize()
     const origin = getViewportOrigin()
-    const size = clampCardSize(initial, viewport, { width: 1, height: 1 })
+    const insets = cardInsets(id)
+    const size = clampCardSize(initial, viewport, { width: 1, height: 1 }, id === 'chat' ? insets : undefined)
     const start = { x: initial.x - origin.x, y: initial.y - origin.y }
-    const insets = { top: 6 }
     let next: StudioCardRect
     if (resize) {
       const position = clampCardPosition(start, size, viewport, insets)
-      next = resizeStudioCard({ ...size, ...position }, { x: dx, y: dy }, viewport, CARD_MIN_SIZES[id])
+      next = resizeStudioCard({ ...size, ...position }, { x: dx, y: dy }, viewport, CARD_MIN_SIZES[id], id === 'chat' ? insets : undefined)
     } else {
       const candidate = { ...size, x: start.x + dx, y: start.y + dy }
       if (snap) {
@@ -858,7 +1091,7 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
   }
 
   layoutBtn.addEventListener('click', () => {
-    if (!studioActive || replayActive || draft) return
+    if (!studioActive || replayActive || immersive || draft) return
     options.onBeforeOpenLayout?.()
     closeDrawer(false)
     closeScoreboard(false)
@@ -869,6 +1102,8 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
     applyLayout()
     doneBtn.focus({ preventScroll: true })
   })
+  enterImmersion.addEventListener('click', fullscreen.enter)
+  exitImmersion.addEventListener('click', () => { fullscreen.exit() })
   doneBtn.addEventListener('click', () => closeEditor(true))
   cancelBtn.addEventListener('click', () => closeEditor(false))
   editorSettingsToggle.addEventListener('click', () => setEditorSettings(Boolean(editorSettings.hidden)))
@@ -926,27 +1161,51 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
     if (target && drawerOpen && !penPanel.contains(target) && !penToggle.contains(target)) closeDrawer(false)
     if (target && scoreboardOpen && !roomSidebar.contains(target) && !scoreboardToggle.contains(target)) closeScoreboard(false)
   })
-  // Re-clamp floating cards & update visualViewport height on resize / details toggle
-  const onViewportChange = () => {
-    const vv = window.visualViewport
-    if (vv) {
-      document.documentElement.style.setProperty('--studio-vvh', `${Math.round(vv.height)}px`)
-    }
-    if (studioActive) {
-      finishPreviewGesture(false)
-      applyLayout()
-    }
-  }
+  const onViewportChange = () => { requestGeometry('viewport') }
   window.addEventListener('resize', onViewportChange)
   window.addEventListener('orientationchange', onViewportChange)
   window.visualViewport?.addEventListener('resize', onViewportChange)
   window.visualViewport?.addEventListener('scroll', onViewportChange)
 
-  if (typeof ResizeObserver !== 'undefined') {
-    const cardObserver = new ResizeObserver(() => {
-      if (studioActive && !gesture) applyLayout()
+  const onReducedMotionChange = () => {
+    if (islandAnimation && !canAnimateIsland()) queueIslandResize()
+  }
+  reduceMotion.addEventListener('change', onReducedMotionChange)
+  if (typeof MutationObserver !== 'undefined') {
+    const islandObserver = new MutationObserver(records => {
+      if (records.some(record => record.target === document.documentElement)) onReducedMotionChange()
+      if (records.some(record => {
+        if (record.target === document.documentElement) return false
+        if (record.type === 'attributes') {
+          return record.oldValue !== (record.target as Element).getAttribute(record.attributeName!)
+        }
+        // 数字使用固定宽度，仅计时器的显隐需要重新测量。
+        return !clock.contains(record.target)
+      })) queueIslandResize()
     })
-    for (const card of [...Object.values(cardElements), chatIslandBar]) cardObserver.observe(card)
+    islandObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+    islandObserver.observe(chatIslandBar, {
+      subtree: true, childList: true, characterData: true, attributes: true, attributeOldValue: true,
+      attributeFilter: ['hidden', 'aria-expanded', 'disabled'],
+    })
+  }
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const cardObserver = new ResizeObserver(entries => {
+      if (!studioActive || gesture) return
+      if (draft || entries.some(({ target }) => target !== chatIslandShell && target !== minigameControls)) {
+        requestGeometry('layout')
+      } else if (entries.some(({ target, contentRect }) => target === chatIslandShell
+        && (contentRect.width !== (islandTarget?.width ?? 0) || contentRect.height !== (islandTarget?.height ?? 0)))) {
+        queueIslandResize()
+      } else if (entries.some(({ target }) => target === minigameControls)) {
+        requestGeometry('chat')
+      }
+    })
+    for (const card of Object.values(cardElements)) {
+      cardObserver.observe(card === chatIsland ? chatIslandShell : card)
+    }
+    cardObserver.observe(minigameControls)
   }
 
   applyLayout()
@@ -954,7 +1213,7 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
 
   return {
     syncLayout: applyLayout,
-    positionChatPanel,
+    positionChatPanel: () => { requestGeometry('chat') },
     openDrawer,
     closeDrawer,
     isDrawerOpen: () => drawerOpen,
@@ -965,6 +1224,7 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
       if (!active || isReplay) {
         closeDrawer(false)
         closeEditor(false, false)
+        if (fullscreen.exit(false)) return
       }
       applyLayout()
     },
@@ -974,8 +1234,10 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
       writeStoredLayout(layout)
       syncRuntimeControls()
     },
-    hasCustomChatPosition: () => Boolean(positions(layout).chat),
+    hasCustomChatPosition: () => !immersive && Boolean(positions(layout).chat),
     isEditingLayout: () => Boolean(draft),
+    isImmersive: () => immersive,
+    exitImmersion: fullscreen.exit,
     updateDrawerBadge(opts: { hasVote?: boolean; penColor?: string }) {
       if (typeof opts.hasVote === 'boolean') {
         scoreboardToggle.classList.toggle('has-alert', opts.hasVote)

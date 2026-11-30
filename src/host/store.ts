@@ -1,12 +1,24 @@
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
 import { mkdirSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
+import { backup, DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { promisify } from 'node:util'
+import type { CleanupCounts, CleanupPreview, CleanupScope, ReviewBatchOperation, ReviewBatchPreview, ReviewBatchRequest } from '../shared/admin-data.js'
 import type {
   AccountBan, ActivityAward, AdminAuditEntry, DrawingActivity, FeaturedActivity, LeaderboardEntry, Mark, MatchLogEntry, PublicProfile,
   Review, ReviewDetail, ReviewDownloadFormat, ReviewDownloads, ReviewMode, ReviewSummary, Role, RoomConfig, RoomPreset, User,
 } from '../shared/protocol.js'
+import { AudioStore } from './plugins/audio/store.js'
+import { DraftStore, type CategoryFilter } from './draft-store.js'
+import { GamePluginLibrary } from './plugins/games/installed/library.js'
+import { SqliteGamePluginRunStore } from './plugins/games/installed/run-store.js'
+import { MinigameReplayStore } from './minigame-replays.js'
+import { AppearancePluginStore } from './plugins/appearance/store.js'
+import { AiPluginStore } from './plugins/ai/store.js'
+import { BundledGameAvailability } from './plugins/games/bundled/availability.js'
+import { readPluginActivity } from './plugins/plugin-activity.js'
+import { StatsStore } from './stats.js'
+import { ToolPluginStore } from './plugins/tool/store.js'
 import { builtInWords } from './words.js'
 
 const escapeLike = (value: string) => value.replace(/[\\%_]/g, '\\$&')
@@ -18,6 +30,7 @@ interface ReviewFilters {
   authorId?: string
   mine?: boolean
   mineStatus?: 'all' | 'saved' | 'pending' | 'featured'
+  categoryId?: CategoryFilter
   activityId?: number
   createdSince?: number
 }
@@ -148,6 +161,16 @@ const defaultSettings: ServiceSettings = {
 
 export class Store {
   private readonly db: DatabaseSync
+  readonly audio: AudioStore
+  readonly appearancePlugins: AppearancePluginStore
+  readonly aiPlugins: AiPluginStore
+  readonly bundledGames: BundledGameAvailability
+  readonly drafts: DraftStore
+  readonly gamePlugins: GamePluginLibrary
+  readonly gamePluginRuns: SqliteGamePluginRunStore
+  readonly minigameReplays: MinigameReplayStore
+  readonly stats: StatsStore
+  readonly toolPlugins: ToolPluginStore
   private closed = false
 
   constructor(private readonly path: string) {
@@ -240,9 +263,21 @@ export class Store {
           id INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT, createdAt INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS admin_audit_created_at ON admin_audit(createdAt DESC);
+        CREATE INDEX IF NOT EXISTS admin_audit_action_id ON admin_audit(action, id DESC);
         CREATE TABLE IF NOT EXISTS web_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       `)
       this.migrateStorage()
+      this.audio = new AudioStore(this.db, (actor, action, target) => this.audit(actor, action, target))
+      this.appearancePlugins = new AppearancePluginStore(this.db, (actor, action, target) => this.audit(actor, action, target))
+      this.aiPlugins = new AiPluginStore(this.db, (actor, action, target) => this.audit(actor, action, target))
+      this.bundledGames = new BundledGameAvailability(this.db, (actor, action, target) => this.audit(actor, action, target))
+      this.drafts = new DraftStore(this.db)
+      this.gamePlugins = new GamePluginLibrary(this.db, (actor, action, target) => this.audit(actor, action, target))
+      this.gamePluginRuns = new SqliteGamePluginRunStore(this.db)
+      this.gamePluginRuns.purgeExpired(Date.now())
+      this.minigameReplays = new MinigameReplayStore(this.db)
+      this.stats = new StatsStore(this.db)
+      this.toolPlugins = new ToolPluginStore(this.db, (actor, action, target) => this.audit(actor, action, target))
       this.db.prepare('DELETE FROM web_sessions WHERE expires <= ?').run(Date.now())
       this.db.prepare('DELETE FROM email_verifications WHERE expires <= ?').run(Date.now())
       this.db.prepare(`DELETE FROM accounts WHERE role = 'guest' AND username IS NULL AND password IS NULL
@@ -387,6 +422,7 @@ export class Store {
   }
 
   removeAccount(id: string) {
+    this.stats.flushOnline()
     return this.db.prepare("DELETE FROM accounts WHERE id = ? AND role <> 'admin'").run(id).changes > 0
   }
 
@@ -610,6 +646,33 @@ export class Store {
     }))
   }
 
+  moveWordCategory(actor: string, source: string, target: string, mode: 'rename' | 'merge') {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const categoryExists = this.db.prepare('SELECT 1 FROM custom_words WHERE category = ? LIMIT 1')
+      if (!categoryExists.get(source)) {
+        this.db.exec('ROLLBACK')
+        return { status: 404 as const, error: '源分类不存在' }
+      }
+      const targetExists = Boolean(categoryExists.get(target))
+      if (targetExists !== (mode === 'merge')) {
+        this.db.exec('ROLLBACK')
+        return { status: 409 as const, error: targetExists ? '目标分类已存在，请选择合并' : '目标分类不存在' }
+      }
+      const words = Number(this.db.prepare('UPDATE custom_words SET category = ? WHERE category = ?').run(target, source).changes)
+      const presets = Number(this.db.prepare(`
+        UPDATE room_presets SET config = json_set(config, '$.category', ?)
+        WHERE CASE WHEN json_valid(config) THEN json_extract(config, '$.category') END = ?
+      `).run(target, source).changes)
+      this.audit(actor, 'word-category-' + mode, source + ' → ' + target)
+      this.db.exec('COMMIT')
+      return { status: 200 as const, words, presets }
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
   presets(owner: string): RoomPreset[] {
     return this.db.prepare('SELECT id, name, config FROM room_presets WHERE owner = ? ORDER BY name, id')
       .all(owner).map(row => ({ id: String(row.id), name: String(row.name), config: JSON.parse(String(row.config)) as RoomConfig }))
@@ -784,6 +847,16 @@ export class Store {
         conditions.push('web_reviews.featured = 0 AND web_reviews.submitted = ?')
         params.push(Number(options.mineStatus === 'pending'))
       }
+      if (user && options.categoryId) {
+        const ownCategory = 'owner = ? AND review = web_reviews.id'
+        if (options.categoryId === 'uncategorized') {
+          conditions.push(`NOT EXISTS (SELECT 1 FROM personal_review_categories WHERE ${ownCategory})`)
+          params.push(user)
+        } else {
+          conditions.push(`EXISTS (SELECT 1 FROM personal_review_categories WHERE ${ownCategory} AND category = ?)`)
+          params.push(user, options.categoryId)
+        }
+      }
     } else if (featured) {
       conditions.push('web_reviews.featured = 1')
     } else {
@@ -846,11 +919,12 @@ export class Store {
         EXISTS (SELECT 1 FROM review_likes WHERE review = web_reviews.id AND user = ?) AS liked,
         EXISTS (SELECT 1 FROM review_access WHERE review = web_reviews.id AND user = ?) AS hasAccess,
         EXISTS (SELECT 1 FROM accounts WHERE id = ? AND role = 'admin') AS isAdmin
+        ${options.mine ? ', (SELECT category FROM personal_review_categories WHERE owner = ? AND review = web_reviews.id) AS categoryId' : ''}
       FROM web_reviews
       ${whereClause}
       ORDER BY ${orderBy}
       LIMIT ? OFFSET ?
-    `).all(viewer, viewer, viewer, ...params, limit, offset) as Record<string, unknown>[]
+    `).all(viewer, viewer, viewer, ...(options.mine ? [user ?? ''] : []), ...params, limit, offset) as Record<string, unknown>[]
     return rows.map(row => {
       const canSeeReason = Boolean(options.mine) && (
         Boolean(row.isAdmin) ||
@@ -877,11 +951,18 @@ export class Store {
         liked: Boolean(row.liked),
         ...mapReviewExtras(row),
         ...(options.mine ? {
+          categoryId: row.categoryId == null ? null : String(row.categoryId),
           submitted: Number(row.submitted ?? 0),
           ...(canSeeReason ? { submissionReason: row.submissionReason == null ? null : String(row.submissionReason) } : {}),
         } : {}),
       }
     })
+  }
+
+  categorizeReviews(owner: string, ids: number[], categoryId: string | null) {
+    const { whereClause, params } = this.buildReviewWhere(owner, Number.MAX_SAFE_INTEGER, false, { mine: true }, false)
+    const accessible = this.db.prepare(`SELECT 1 FROM web_reviews ${whereClause} AND web_reviews.id = ?`)
+    this.drafts.setReviewCategories(owner, ids, categoryId, id => Boolean(accessible.get(...params, id)))
   }
 
   reviews(user: string | undefined, before: number, featured: boolean,
@@ -1034,10 +1115,6 @@ export class Store {
     this.db.exec('DELETE FROM match_logs WHERE id IN (SELECT id FROM match_logs ORDER BY id DESC LIMIT -1 OFFSET 2000)')
   }
 
-  cleanupMatchLogs() {
-    return this.db.prepare('DELETE FROM match_logs').run().changes
-  }
-
   review(id: number, user?: User): ReviewDetail | undefined {
     const viewer = user?.id ?? ''
     const row = this.db.prepare(`
@@ -1086,6 +1163,7 @@ export class Store {
       this.db.prepare("INSERT INTO web_settings VALUES ('service', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(settings))
       this.trimReviews('solo', settings.maxSoloCloudReviews)
       this.trimReviews('multiplayer', settings.maxCloudReviews)
+      this.minigameReplays.trim(settings.maxCloudReviews)
       this.db.exec('COMMIT')
     } catch (error) {
       this.db.exec('ROLLBACK')
@@ -1156,8 +1234,16 @@ export class Store {
     return { solo: Number(row.solo), multiplayer: Number(row.multiplayer), featured: Number(row.featured) }
   }
 
+  pluginActivity() {
+    return readPluginActivity(this.db)
+  }
+
   dataStats() {
-    const tables = ['accounts', 'web_sessions', 'web_reviews', 'drawing_activities', 'custom_words', 'word_suggestions', 'match_logs', 'room_presets', 'admin_audit'] as const
+    const tables = [
+      'accounts', 'web_sessions', 'web_reviews', 'cloud_drafts', 'minigame_replays', 'drawing_activities', 'custom_words',
+      'word_suggestions', 'match_logs', 'room_presets', 'admin_audit', 'game_plugins', 'game_plugin_stats', 'game_plugin_runs',
+      'bundled_game_plugin_settings',
+    ] as const
     const bytes = [this.path, this.path + '-wal'].reduce((total, file) => total + (statSync(file, { throwIfNoEntry: false })?.size ?? 0), 0)
     const counts: Record<string, number> = Object.fromEntries(tables.map(table => [table,
       Number(this.db.prepare('SELECT count(*) AS count FROM ' + table).get()?.count ?? 0),
@@ -1169,20 +1255,89 @@ export class Store {
     return { bytes, counts }
   }
 
-  cleanupReviews(includeFeatured: boolean) {
+  backupDatabase(destination: string) {
+    this.stats.flushForBackup()
+    return backup(this.db, destination)
+  }
+
+  private describeCleanup(scope: CleanupScope): CleanupPreview {
+    const counts: CleanupCounts = {
+      reviews: 0, soloReviews: 0, multiplayerReviews: 0, featuredReviews: 0,
+      pendingReviews: 0, reviewLikes: 0, reviewAccess: 0, reviewCategories: 0, logs: 0,
+    }
+    const digest = createHash('sha256').update(scope + '\n')
+    const record = (row: Record<string, unknown>) => { digest.update(JSON.stringify(row) + '\n') }
+    if (scope === 'logs') {
+      for (const log of this.db.prepare('SELECT * FROM match_logs ORDER BY id').iterate()) {
+        record(log)
+        counts.logs++
+      }
+    } else {
+      const condition = scope === 'unfeatured' ? 'WHERE featured = 0' : ''
+      const reviewRows = this.db.prepare(`
+        SELECT id, mode, submitted, featured, createdAt, activityAward, likes, views, pngDownloads, pdfDownloads
+        FROM web_reviews ${condition} ORDER BY id
+      `).iterate()
+      for (const review of reviewRows) {
+        record(review)
+        counts.reviews++
+        if (review.mode === 'solo') counts.soloReviews++
+        else counts.multiplayerReviews++
+        if (review.featured) counts.featuredReviews++
+        else if (review.submitted) counts.pendingReviews++
+      }
+      // 将关联记录计入预览，识别数量相同但记录已替换的情况。
+      const linked = condition ? `WHERE review IN (SELECT id FROM web_reviews ${condition})` : ''
+      for (const [table, columns, count] of [
+        ['review_likes', 'review, user', 'reviewLikes'],
+        ['review_access', 'review, user', 'reviewAccess'],
+        ['personal_review_categories', 'review, owner, category', 'reviewCategories'],
+      ] as const) {
+        digest.update(table + '\n')
+        for (const row of this.db.prepare(`SELECT ${columns} FROM ${table} ${linked} ORDER BY ${columns}`).iterate()) {
+          record(row)
+          counts[count]++
+        }
+      }
+    }
+    return { scope, counts, revision: digest.digest('hex') }
+  }
+
+  cleanupPreview(scope: CleanupScope): CleanupPreview {
+    this.db.exec('BEGIN')
+    try {
+      const preview = this.describeCleanup(scope)
+      this.db.exec('COMMIT')
+      return preview
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  runCleanup(scope: CleanupScope, revision: string, actor: string): number | null {
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      if (includeFeatured) {
-        this.db.exec('DELETE FROM review_likes; DELETE FROM review_access;')
+      if (this.describeCleanup(scope).revision !== revision) {
+        this.db.exec('ROLLBACK')
+        return null
+      }
+      let changes
+      if (scope === 'logs') {
+        changes = this.db.prepare('DELETE FROM match_logs').run().changes
+      } else if (scope === 'all') {
+        this.db.exec('DELETE FROM review_likes; DELETE FROM review_access')
+        changes = this.db.prepare('DELETE FROM web_reviews').run().changes
       } else {
         this.db.exec(`
           DELETE FROM review_likes WHERE review IN (SELECT id FROM web_reviews WHERE featured = 0);
           DELETE FROM review_access WHERE review IN (SELECT id FROM web_reviews WHERE featured = 0);
         `)
+        changes = this.db.prepare('DELETE FROM web_reviews WHERE featured = 0').run().changes
       }
-      const deleted = this.db.prepare('DELETE FROM web_reviews WHERE featured = 0 OR ? = 1').run(Number(includeFeatured)).changes
+      this.audit(actor, 'cleanup-reviews', scope)
       this.db.exec('COMMIT')
-      return deleted
+      return Number(changes)
     } catch (error) {
       this.db.exec('ROLLBACK')
       throw error
@@ -1379,55 +1534,110 @@ export class Store {
     return added
   }
 
-  batchRemoveReviews(ids: number[]) {
-    const deleteLikes = this.db.prepare('DELETE FROM review_likes WHERE review = ?')
-    const deleteAccess = this.db.prepare('DELETE FROM review_access WHERE review = ?')
-    const stmt = this.db.prepare('DELETE FROM web_reviews WHERE id = ?')
-    let removed = 0
-    this.db.exec('BEGIN IMMEDIATE')
+  private withReviewBatchTransaction<T>(write: boolean, operation: () => T): T {
+    this.db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN')
     try {
-      for (const id of ids) {
-        deleteLikes.run(id)
-        deleteAccess.run(id)
-        removed += Number(stmt.run(id).changes)
-      }
+      const result = operation()
       this.db.exec('COMMIT')
+      return result
     } catch (error) {
       this.db.exec('ROLLBACK')
       throw error
     }
-    return removed
+  }
+
+  private writeReviewBatch(operation: ReviewBatchOperation, ids: number[]) {
+    const statements: Record<ReviewBatchOperation, string> = {
+      feature: 'UPDATE web_reviews SET featured = 1 WHERE id = ?',
+      unfeature: 'UPDATE web_reviews SET featured = 0 WHERE id = ?',
+      reject: 'UPDATE web_reviews SET submitted = 0, featured = 0, activityAward = NULL WHERE id = ?',
+      delete: 'DELETE FROM web_reviews WHERE id = ?',
+    }
+    const statement = this.db.prepare(statements[operation])
+    const deleteLikes = operation === 'delete' ? this.db.prepare('DELETE FROM review_likes WHERE review = ?') : undefined
+    const deleteAccess = operation === 'delete' ? this.db.prepare('DELETE FROM review_access WHERE review = ?') : undefined
+    let affected = 0
+    for (const id of ids) {
+      deleteLikes?.run(id)
+      deleteAccess?.run(id)
+      affected += Number(statement.run(id).changes)
+    }
+    return affected
+  }
+
+  batchRemoveReviews(ids: number[]) {
+    return this.withReviewBatchTransaction(true, () => this.writeReviewBatch('delete', ids))
   }
 
   batchFeatureReviews(ids: number[], featured: boolean) {
-    const stmt = this.db.prepare('UPDATE web_reviews SET featured = ? WHERE id = ?')
-    let updated = 0
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
-      for (const id of ids) updated += Number(stmt.run(Number(featured), id).changes)
-      this.db.exec('COMMIT')
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
-    return updated
+    return this.withReviewBatchTransaction(true, () => this.writeReviewBatch(featured ? 'feature' : 'unfeature', ids))
   }
 
   rejectReviews(ids: number[]) {
-    const stmt = this.db.prepare('UPDATE web_reviews SET submitted = 0, featured = 0, activityAward = NULL WHERE id = ?')
-    let updated = 0
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
-      for (const id of ids) updated += Number(stmt.run(id).changes)
-      this.db.exec('COMMIT')
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
-    return updated
+    return this.withReviewBatchTransaction(true, () => this.writeReviewBatch('reject', ids))
   }
 
-  adminAudit(options: { limit?: number; offset?: number; q?: string; action?: string; createdSince?: number } = {}): { entries: AdminAuditEntry[]; total: number } {
+  private describeReviewBatch(actor: string, { operation, ids }: ReviewBatchRequest): ReviewBatchPreview {
+    const orderedIds = [...ids].sort((a, b) => a - b)
+    const digest = createHash('sha256').update(JSON.stringify([actor, operation, orderedIds]))
+    const record = (row: unknown) => { digest.update('\n' + JSON.stringify(row)) }
+    const counts = { affected: 0, reviewLikes: 0, reviewAccess: 0, reviewCategories: 0 }
+    const review = this.db.prepare(`
+      SELECT title, createdAt, authorId, submitted, featured, activityId, activityAward FROM web_reviews WHERE id = ?
+    `)
+    const eligibleStatuses = {
+      feature: ['pending'], unfeature: ['featured'], reject: ['pending', 'featured'], delete: ['pending', 'featured'],
+    }
+    const items = orderedIds.map((id): ReviewBatchPreview['items'][number] => {
+      const row = review.get(id)
+      record(row ?? null)
+      if (!row) return { id, title: null, status: 'missing', affected: false }
+      const status = row.featured ? 'featured' : row.submitted ? 'pending' : 'saved'
+      const affected = eligibleStatuses[operation].includes(status)
+      if (affected) counts.affected++
+      return { id, title: String(row.title), status, affected }
+    })
+    if (operation === 'delete' && counts.affected) {
+      const targets = items.filter(item => item.affected).map(item => item.id)
+      const condition = `WHERE review IN (${targets.map(() => '?').join(',')})`
+      // 关联对象替换后数量可能相同，删除前仍须重新确认。
+      for (const [table, columns, count] of [
+        ['review_likes', 'review, user, createdAt', 'reviewLikes'],
+        ['review_access', 'review, user', 'reviewAccess'],
+        ['personal_review_categories', 'review, owner, category', 'reviewCategories'],
+      ] as const) {
+        record(table)
+        for (const row of this.db.prepare(`SELECT ${columns} FROM ${table} ${condition} ORDER BY ${columns}`).iterate(...targets)) {
+          record(row)
+          counts[count]++
+        }
+      }
+    }
+    return { revision: digest.digest('hex'), items, counts }
+  }
+
+  reviewBatchPreview(actor: string, request: ReviewBatchRequest) {
+    return this.withReviewBatchTransaction(false, () => this.describeReviewBatch(actor, request))
+  }
+
+  confirmReviewBatch(actor: string, request: ReviewBatchRequest, revision: string) {
+    return this.withReviewBatchTransaction(true, () => {
+      const preview = this.describeReviewBatch(actor, request)
+      if (preview.revision !== revision) return null
+      const ids = preview.items.filter(item => item.affected).map(item => item.id)
+      if (!ids.length) return 0
+      const auditActions: Record<ReviewBatchOperation, string> = {
+        feature: 'review-batch-feature', unfeature: 'review-batch-unfeature', reject: 'review-reject', delete: 'review-batch-remove',
+      }
+      const affected = this.writeReviewBatch(request.operation, ids)
+      this.audit(actor, auditActions[request.operation], ids.join(','))
+      return affected
+    })
+  }
+
+  adminAudit(options: {
+    limit?: number; offset?: number; q?: string; action?: string; createdSince?: number; memberId?: string
+  } = {}): { entries: AdminAuditEntry[]; total: number } {
     const limit = Math.min(100, Math.max(1, Math.trunc(options.limit ?? 50)))
     const offset = Math.max(0, Math.trunc(options.offset ?? 0))
     const keyword = options.q?.trim()
@@ -1441,6 +1651,10 @@ export class Store {
     if (options.action) {
       conditions.push('admin_audit.action = ?')
       params.push(options.action)
+    }
+    if (options.memberId) {
+      conditions.push("(admin_audit.actor = ? OR instr(',' || coalesce(admin_audit.target, '') || ',', ',' || ? || ',') > 0)")
+      params.push(options.memberId, options.memberId)
     }
     if (options.createdSince !== undefined) {
       conditions.push('admin_audit.createdAt >= ?')
@@ -1598,6 +1812,7 @@ export class Store {
 
   close() {
     if (this.closed) return
+    this.stats.flushOnline(false)
     try { this.db.exec('PRAGMA optimize') } catch { /* 优化可在下次关闭时重试。 */ }
     this.db.close()
     this.closed = true

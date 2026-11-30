@@ -53,6 +53,7 @@ import {
   parseStudioLayout,
   resizeStudioCard,
   serializeStudioLayout,
+  setupStudioFullscreen,
   shouldChatExpandUpward,
   shouldSnapToSidebar,
   snapStudioCard,
@@ -64,6 +65,87 @@ import type { RoomPlayer, RoomState, RoomSummary } from '../src/shared/protocol.
 import { defaultStudioShortcuts, parseStudioShortcuts } from '../src/browser/studio-shortcuts.js'
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+
+test('studio fullscreen falls back on browser rejection and follows a native Escape', async () => {
+  const doc = Object.assign(new EventTarget(), { fullscreenEnabled: true, fullscreenElement: null as object | null })
+  let layout = false
+  let requests = 0
+  const root = {
+    async requestFullscreen() {
+      if (++requests === 1) throw new Error('Fullscreen disabled by the embedding browser')
+      doc.fullscreenElement = root
+      doc.dispatchEvent(new Event('fullscreenchange'))
+    },
+  }
+  const fullscreen = setupStudioFullscreen(Object.assign(doc, {
+    documentElement: root,
+    async exitFullscreen() { throw new Error('This test uses the native Escape action') },
+  }) as unknown as Document, next => {
+    if (layout === next) return false
+    layout = next
+    return true
+  }, () => layout)
+
+  fullscreen.enter()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(requests, 1)
+  assert.equal(layout, true)
+  assert.equal(doc.fullscreenElement, null)
+  assert.equal(fullscreen.exit(), true)
+  assert.equal(layout, false)
+
+  fullscreen.enter()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(layout, true)
+  assert.equal(doc.fullscreenElement, root)
+  doc.fullscreenElement = null
+  doc.dispatchEvent(new Event('fullscreenchange'))
+  assert.equal(layout, false)
+})
+
+test('a pending fullscreen request is released when the player leaves the studio', async () => {
+  const doc = Object.assign(new EventTarget(), { fullscreenEnabled: true, fullscreenElement: null as object | null })
+  let layout = false
+  let restoreFocus = true
+  let enterNative!: () => void
+  let requestsToExit = 0
+  const root = {
+    requestFullscreen() {
+      return new Promise<void>(resolve => {
+        enterNative = () => {
+          doc.fullscreenElement = root
+          doc.dispatchEvent(new Event('fullscreenchange'))
+          resolve()
+        }
+      })
+    },
+  }
+  const fullscreen = setupStudioFullscreen(Object.assign(doc, {
+    documentElement: root,
+    async exitFullscreen() {
+      requestsToExit++
+      doc.fullscreenElement = null
+      doc.dispatchEvent(new Event('fullscreenchange'))
+    },
+  }) as unknown as Document, (next, focus = true) => {
+    if (layout === next) return false
+    layout = next
+    restoreFocus = focus
+    return true
+  }, () => layout)
+
+  fullscreen.enter()
+  assert.equal(layout, true)
+  assert.equal(fullscreen.exit(false), true)
+  assert.equal(layout, false)
+  assert.equal(restoreFocus, false)
+  enterNative()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(requestsToExit, 1)
+  assert.equal(doc.fullscreenElement, null)
+  assert.equal(layout, false)
+  assert.equal(restoreFocus, false)
+})
 
 test('studio shortcuts preserve order, validate pins, and retain the three live controls', () => {
   assert.deepEqual(parseStudioShortcuts(undefined), defaultStudioShortcuts())
@@ -332,6 +414,7 @@ test('index.html, main.ts, admin.ts, studio-layout.ts, and style.css satisfy all
     'voice-bar', 'voice-join', 'voice-mute', 'voice-leave', 'voice-members', 'voice-status',
     'messages', 'chat-form', 'chat-input', 'chat-send', 'copy-invite', 'chat-toggle', 'island-danmaku',
     'studio-layout-btn', 'studio-layout-editor', 'layout-side-left', 'layout-side-right', 'layout-swap-cards', 'layout-reset-all',
+    'studio-enter-immersion', 'studio-exit-immersion',
     'layout-announcer', 'layout-snap-x', 'layout-snap-y',
     'studio-pen-panel-toggle', 'studio-pen-panel-close', 'studio-scoreboard-toggle', 'studio-scoreboard-close',
     'mobile-undo', 'mobile-redo', 'mobile-solo-next',

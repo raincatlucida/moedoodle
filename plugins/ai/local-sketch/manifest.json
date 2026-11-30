@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "apiVersion": 1,
+  "kind": "ai",
+  "id": "local-sketch",
+  "name": "本机草图",
+  "version": "1.0.0",
+  "description": "基于本机模板生成可编辑笔迹。",
+  "entry": "assistant.json"
+}

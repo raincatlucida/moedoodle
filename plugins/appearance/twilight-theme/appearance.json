@@ -1,0 +1,14 @@
+{
+  "light": {
+    "accent": "#a44059",
+    "surface": "#fff4eb",
+    "panel": "#f7e6db",
+    "ink": "#31232b"
+  },
+  "dark": {
+    "accent": "#f4a9bb",
+    "surface": "#211920",
+    "panel": "#30252d",
+    "ink": "#f9eded"
+  }
+}

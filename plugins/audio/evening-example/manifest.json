@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "evening-example",
+  "name": "晚风示例",
+  "version": "1.0.0",
+  "tracks": [{ "id": "evening", "title": "晚风练习", "file": "audio/evening.wav" }],
+  "effects": { "correct": "audio/correct.wav" }
+}

@@ -1,10 +1,17 @@
 import type { z } from 'zod'
+import type { BoardEvent } from './board.js'
 import type { commandSchema, penSchema, pointSchema, roomConfig, roomOptions, roundActionSchema, voiceSignalSchema, voteKindSchema } from './validation.js'
+import { bundledGamePlugins, type MinigameView } from './minigames.js'
+import type { RoomGamePluginView } from './game-plugins.js'
 
 export const modeLabels = {
   guess: '你画我猜',
   together: '茶绘共画',
   host: '仅房主可画',
+  relay: bundledGamePlugins.relay.name,
+  lightning: bundledGamePlugins.lightning.name,
+  duet: bundledGamePlugins.duet.name,
+  telephone: bundledGamePlugins.telephone.name,
 } as const
 
 export const brushes = {
@@ -60,6 +67,8 @@ export interface Player {
 export type RoomPlayer = Player
 export interface RoomSummary {
   id: string; title: string; mode: RoomOptions['mode']; count: number; capacity: number; locked: boolean; visibility: RoomConfig['visibility']
+  inProgress?: boolean
+  minigameEnabled?: boolean
 }
 export interface VoiceMember {
   id: string; name: string; muted: boolean; speaking: boolean;
@@ -78,19 +87,18 @@ export interface RoomState {
   deadline: number | null; prompt: string | null; canDraw: boolean;
   voice: VoiceMember[];
   vote?: RoomVoteState | null;
+  minigame?: MinigameView;
 }
-export interface ChatLine { id: number; from: string | null; name: string; text: string }
+export interface ChatLine { id: number; from: string | null; name: string; text: string; cue?: 'correct' | 'hint' }
 export type RoomEvent =
+  | BoardEvent
   | { type: 'state'; state: RoomState }
+  | { type: 'room-game-plugin'; game: RoomGamePluginView | null }
   | { type: 'message'; line: ChatLine }
   | { type: 'guess-feedback'; feedback: 'close' | 'wrong'; matchedChars?: number; sameLength?: boolean }
-  | { type: 'mark'; mark: Mark }
-  | { type: 'points'; id: string; points: Point[] }
-  | { type: 'end' | 'remove'; id: string }
-  | { type: 'board'; marks: Mark[] }
   | { type: 'voice-state'; members: VoiceMember[] }
   | { type: 'voice-signal'; from: string; signal: VoiceSignal }
-  | { type: 'error'; message: string }
+  | { type: 'error'; message: string; scope?: 'room-game-plugin' }
   | { type: 'closed'; message: string }
 export type ClientMessage = Command
 export type ServerMessage = RoomEvent
@@ -116,13 +124,14 @@ export interface ActivityAward {
   authorId: string | null
   award: string
 }
-export type ReviewMode = 'solo' | 'multiplayer' | 'guess' | 'together' | 'host'
+export type ReviewMode = 'solo' | 'multiplayer' | RoomOptions['mode']
 export interface Review extends Partial<ReviewDownloads> {
   id: number; title: string; answer: string | null; createdAt: number; featured: number;
   mode?: ReviewMode; author?: string | null; authorId?: string | null; roomCode?: string | null;
   markCount?: number; previewMarks?: Mark[];
   likes?: number; views?: number; tags?: string[]; liked?: boolean;
   submitted?: number; submissionReason?: string | null;
+  categoryId?: string | null;
   activityId?: number | null; activityTitle?: string | null; activityAward?: string | null;
 }
 export type ReviewSummary = Review

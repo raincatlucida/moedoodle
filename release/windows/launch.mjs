@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { once } from 'node:events'
+import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHost } from './app/dist/host/app.js'
 
@@ -8,8 +9,9 @@ if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('MOEWD
 
 const hostname = '127.0.0.1'
 const url = `http://${hostname}:${port}/`
+const configuredDatabase = process.env.MOEWDOODLE_DB_PATH
 const host = createHost({
-  database: fileURLToPath(new URL('./data/moewdoodle-web.sqlite', import.meta.url)),
+  database: configuredDatabase ? resolve(configuredDatabase) : fileURLToPath(new URL('./data/moewdoodle-web.sqlite', import.meta.url)),
   site: fileURLToPath(new URL('./app/dist/site', import.meta.url)),
   localAdminSetup: 'loopback',
 })

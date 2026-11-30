@@ -1,0 +1,31 @@
+.voice-transmission {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-inline-size: 0;
+  font-size: .74rem;
+}
+
+.voice-transmission select {
+  inline-size: auto;
+  max-inline-size: 100%;
+  min-block-size: 30px;
+  padding: 2px 4px;
+  font-size: inherit;
+}
+
+#voice-hold {
+  min-block-size: 30px;
+  touch-action: none;
+  user-select: none;
+}
+
+#voice-hold[aria-pressed="true"] {
+  color: var(--on-accent);
+  background: var(--accent-fill);
+}
+
+@media (pointer: coarse) {
+  .voice-transmission select, #voice-hold { min-block-size: 44px; }
+}

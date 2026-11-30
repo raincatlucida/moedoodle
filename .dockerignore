@@ -9,3 +9,6 @@
 !src/**
 !assets
 !assets/**
+!scripts
+!scripts/restore-backup.mjs
+!scripts/update-db.mjs

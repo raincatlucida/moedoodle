@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "apiVersion": 1,
+  "kind": "tool",
+  "id": "palette-example",
+  "name": "画室示例色板",
+  "version": "1.0.0",
+  "description": "在可绘画的画室中一键应用配色和笔刷，记住上次选择。",
+  "entry": "plugin.js",
+  "capabilities": ["studio.pen", "storage"]
+}

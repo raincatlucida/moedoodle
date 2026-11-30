@@ -1,4 +1,4 @@
-# 喵朵朵 Windows 便携版 v1.0.0
+# 喵朵朵 Windows 便携版
 
 1. 在 Windows x64 上完整解压 ZIP 到可写目录。
 2. 双击 `Start.cmd`，等待浏览器打开 [本地画室](http://127.0.0.1:8080/)。
@@ -7,5 +7,9 @@
 运行所需的 Node.js 和应用依赖已放在压缩包中。账号和云端作品保存在解压目录下的 `data` 文件夹。备份前先停止画室。
 
 如果默认端口 8080 被占用，可在命令提示符设置 `MOEWDOODLE_PORT` 后运行 `Start.cmd`。启动窗口会打印实际访问地址。
+
+从后台下载完整 SQLite 备份后，可拖到 `Restore.cmd` 上生成新的 `data/restored.sqlite`。工具会校验完整性并撤销旧登录会话。恢复后可在命令提示符设置 `MOEWDOODLE_DB_PATH` 指向恢复文件，再运行 `Start.cmd`。
+
+更新时先下载完整备份，再停止旧服务。将新版完整解压到另一个目录，在新版目录执行 `Restore.cmd "备份文件路径" "新版目录\data\moewdoodle-web.sqlite"`，随后运行新版 `Start.cmd`。旧目录完整保留，便于切回。
 
 应用许可证见 `LICENSE`。随包分发的 Node.js 许可证见 `runtime/LICENSE`，其余依赖的许可证在各依赖目录内。

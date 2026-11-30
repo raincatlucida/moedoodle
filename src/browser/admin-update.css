@@ -1,0 +1,67 @@
+.admin-update-header,
+.admin-update-bar {
+  flex-wrap: wrap;
+}
+
+.admin-update-bar {
+  display: flex;
+  align-items: center;
+  gap: .4rem .6rem;
+  margin-inline-start: auto;
+  min-width: 0;
+}
+
+#admin-update-status {
+  color: var(--muted);
+  font-size: .875rem;
+}
+
+#admin-update-status:empty,
+#admin-update-copy-status:empty {
+  display: none;
+}
+
+#admin-update-dialog {
+  max-width: min(32rem, calc(100vw - 1.5rem));
+  border-radius: var(--radius-small);
+}
+
+.admin-update-dialog p {
+  margin-block: 0 .75rem;
+  line-height: 1.5;
+}
+
+.admin-update-command {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .6rem;
+  margin-block-end: .65rem;
+}
+
+.admin-update-command code {
+  flex: 1 1 15rem;
+  min-width: 0;
+  padding: .65rem .75rem;
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+#admin-update-release {
+  display: inline-block;
+  margin-block-start: .15rem;
+}
+
+@media (max-width: 540px) {
+  .admin-update-bar {
+    flex-basis: 100%;
+    margin-inline-start: 0;
+  }
+
+  .admin-update-bar button,
+  .admin-update-dialog button {
+    min-height: 44px;
+  }
+}

@@ -1,0 +1,193 @@
+.minigame-shelf {
+  display: grid;
+  gap: 8px;
+  min-inline-size: 0;
+}
+
+.minigame-shelf h2 {
+  font-size: 1.15rem;
+  text-shadow: 0 2px 12px #050a18;
+}
+
+.minigame-lobby-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+button.minigame-entry {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 4px 6px;
+  min-inline-size: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-large);
+}
+
+.minigame-entry strong {
+  font-size: .92rem;
+  overflow-wrap: anywhere;
+}
+
+.minigame-entry .minigame-seats {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.minigame-entry .minigame-rule {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.minigame-mode-note {
+  padding: 0 14px 10px;
+  color: var(--muted);
+  font-size: .82rem;
+}
+
+.minigame-controls {
+  position: absolute;
+  top: calc(100% + var(--chat-gap));
+  left: 50%;
+  transform: translateX(calc(-50% + var(--minigame-controls-shift-x, 0px)));
+  width: min(var(--island-max-width), var(--island-width-limit));
+  max-height: var(--minigame-controls-max-h, 160px);
+  min-inline-size: 0;
+  padding: 4px;
+  border-radius: var(--radius-medium);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: var(--panel-shadow);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  pointer-events: auto;
+}
+.chat-island.expand-upward .minigame-controls { top: auto; bottom: calc(100% + var(--chat-gap)); }
+#studio.is-immersive .minigame-controls { left: 0; transform: none; }
+
+.minigame-actions, .minigame-choices, .minigame-guess-form {
+  display: flex;
+  gap: 4px;
+  min-inline-size: 0;
+}
+
+.minigame-actions, .minigame-choices {
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.minigame-choices button {
+  max-inline-size: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.minigame-guess-form input {
+  flex: 1 1 10ch;
+  min-inline-size: 0;
+  padding-inline: 8px;
+}
+
+.minigame-guess-form button { flex-shrink: 0; }
+.chat-island-panel.is-minigame-private > .chat { display: none; }
+
+.minigame-chat-paused {
+  color: var(--muted);
+  font-size: .8rem;
+}
+
+#minigame-history {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+}
+
+#minigame-history-list { inline-size: 100%; }
+
+dialog.minigame-replay-dialog {
+  inline-size: min(46rem, calc(100vw - 24px));
+  max-block-size: calc(100dvh - 24px);
+}
+
+.minigame-replay-meta {
+  margin-block: 4px 10px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.minigame-replay-controls {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: end;
+  margin-block: 12px;
+}
+
+.minigame-replay-controls label {
+  display: grid;
+  gap: 4px;
+  font-size: .8rem;
+  color: var(--muted);
+}
+
+.minigame-replay-controls select { min-inline-size: 0; }
+.minigame-replay-controls button { padding-inline: 8px; }
+
+.minigame-step-card {
+  display: grid;
+  gap: 6px;
+  min-inline-size: 0;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-large);
+  overflow-wrap: anywhere;
+}
+
+.minigame-step-card h3 { font-size: .91rem; }
+
+.minigame-step-card canvas {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+  margin-inline: auto;
+  border-radius: 8px;
+}
+
+.minigame-empty-board {
+  display: grid;
+  place-items: center;
+  min-block-size: 78px;
+  background: var(--surface-low);
+  color: var(--muted);
+}
+
+.minigame-comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 10px;
+}
+
+.minigame-scores {
+  display: grid;
+  gap: 4px;
+  margin-block: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-large);
+  background: var(--surface-low);
+  font-size: .8rem;
+}
+
+@media (max-width: 560px) {
+  .minigame-comparison { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 380px) {
+  button.minigame-entry {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 8px 9px;
+  }
+  .minigame-entry .minigame-rule { grid-column: auto; }
+}

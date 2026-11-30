@@ -1,0 +1,75 @@
+#game-plugins-dialog {
+  inline-size: min(560px, calc(100vw - 24px));
+  max-block-size: min(720px, calc(100dvh - 24px));
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+
+#game-plugins-dialog h3 { margin: 0; }
+#game-plugins-dialog button { min-block-size: 40px; }
+#game-plugins-title:focus, #game-plugin-question:focus { outline: none; }
+#game-plugins-status:not(:empty) { margin-block: 10px; }
+#game-plugins-retry { margin-block: 0 6px; }
+
+.game-plugins-list, .game-plugin-options {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.game-plugins-list > li {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-medium);
+  background: var(--surface-low);
+}
+.game-plugins-list .muted { font-size: .86rem; }
+
+.game-plugin-play {
+  display: grid;
+  gap: 10px;
+  margin-block-start: 12px;
+}
+.game-plugin-play .actions { margin-block-start: 0; }
+.game-plugin-round {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px 12px;
+  color: var(--muted);
+  font-size: .9rem;
+}
+#game-plugin-timer { font-variant-numeric: tabular-nums; }
+#game-plugin-feedback {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-medium);
+  background: var(--surface-low);
+  white-space: pre-line;
+}
+#game-plugin-swatch {
+  inline-size: min(100%, 160px);
+  block-size: 62px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-medium);
+  background: var(--game-swatch);
+}
+.game-plugin-options {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  margin: 0;
+}
+.game-plugin-options button {
+  inline-size: 100%;
+  block-size: 100%;
+  border-radius: var(--radius-medium);
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+#admin-game-plugins-upload .checkbox-row { flex: 0 1 auto; align-self: center; }
+#admin-game-plugins-status:not(:empty) { margin-block: 10px; }

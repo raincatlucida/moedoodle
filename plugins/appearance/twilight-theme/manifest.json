@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "apiVersion": 1,
+  "kind": "appearance",
+  "id": "twilight-theme",
+  "name": "暮光配色",
+  "version": "1.0.0",
+  "description": "杏色日光与石榴夜色。",
+  "entry": "appearance.json"
+}

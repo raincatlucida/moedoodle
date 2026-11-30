@@ -36,8 +36,8 @@ export function toleranceFloodFill(
   color: string,
   opacity: number,
   tolerance = 36,
-): boolean {
-  if (startX < 0 || startX >= width || startY < 0 || startY >= height) return false
+): { x: number; y: number; width: number; height: number } | undefined {
+  if (startX < 0 || startX >= width || startY < 0 || startY >= height) return
   const startOffset = (startY * width + startX) * 4
   const sr = data[startOffset]
   const sg = data[startOffset + 1]
@@ -46,7 +46,7 @@ export function toleranceFloodFill(
 
   const baseAlpha = sa / 255
   const alpha = opacity + baseAlpha * (1 - opacity)
-  if (alpha <= 0) return false
+  if (alpha <= 0) return
   const blend = (channel: number, previous: number) =>
     Math.round((channel * opacity + previous * baseAlpha * (1 - opacity)) / alpha)
   const [cr, cg, cb] = parseHexColor(color)
@@ -56,7 +56,7 @@ export function toleranceFloodFill(
   const ra = Math.round(alpha * 255)
 
   if (Math.abs(rr - sr) <= 2 && Math.abs(rg - sg) <= 2 && Math.abs(rb - sb) <= 2 && Math.abs(ra - sa) <= 2) {
-    return false
+    return
   }
 
   const maxDistSq = tolerance * tolerance * 4
@@ -72,16 +72,25 @@ export function toleranceFloodFill(
   }
 
   const stack = [startY * width + startX]
+  let minX = startX
+  let maxX = startX
+  let minY = startY
+  let maxY = startY
   while (stack.length) {
     const seed = stack.pop()!
     if (visited[seed] || !matches(seed)) continue
 
-    const rowStart = Math.floor(seed / width) * width
+    const row = Math.floor(seed / width)
+    const rowStart = row * width
     const rowEnd = rowStart + width - 1
     let left = seed
     while (left > rowStart && !visited[left - 1] && matches(left - 1)) left--
     let right = seed
     while (right < rowEnd && !visited[right + 1] && matches(right + 1)) right++
+    minX = Math.min(minX, left - rowStart)
+    maxX = Math.max(maxX, right - rowStart)
+    minY = Math.min(minY, row)
+    maxY = Math.max(maxY, row)
 
     let above = false
     let below = false
@@ -102,5 +111,5 @@ export function toleranceFloodFill(
       below = matchBelow
     }
   }
-  return true
+  return { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1 }
 }

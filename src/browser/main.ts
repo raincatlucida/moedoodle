@@ -5,16 +5,31 @@ import { renderAnnouncement } from './announcement.js'
 import { setupAppearance } from './appearance.js'
 import { createDanmakuTrack } from './island-danmaku.js'
 import { watchListSearch } from './list-search.js'
-import { AccountBannedLoginError, api, bind, button, dialog, el, feedback, form, initAudio, input, makeButton, readPreference, select, setSoundEnabled, showError, soundEnabled, submit, tone, writePreference } from './api.js'
+import { AccountBannedLoginError, ApiResponseError, api, bind, button, dialog, el, feedback, form, input, makeButton, readPreference, select, showError, submit, writePreference } from './api.js'
+import { roomTransitionCue, setupAudio } from './audio.js'
 import { renderMarksToCanvas } from './board-render.js'
-import { DrawingCanvas } from './canvas.js'
+import { DrawingCanvas, makeId } from './canvas.js'
+import { createLocalDrawingStats } from './drawing-stats.js'
 import { setupDrawingTools } from './drawing-tools.js'
+import { setupDraftLibrary } from './draft-library.js'
+import { createDraftRecoveryStore, setupDraftRecoveryPanel } from './draft-recovery.js'
+import { createDraftSync, type DraftRecovery, type DraftSyncState } from './draft-sync.js'
 import type { LocalReview } from './local-boards.js'
+import { minigameRoomStatus, privateMinigameStage, setupMinigameUi } from './minigames.js'
 import { downloadCloudReview } from './review-downloads.js'
 import { createReplayController, type ExerciseRecord, type ReplayReturnTarget } from './replay.js'
+import { setupPublicStats, setupStatsReport } from './stats.js'
 import { setupStudioLayout } from './studio-layout.js'
 import { setupStudioShortcuts } from './studio-shortcuts.js'
+import { setupToolPlugins } from './tool-plugins.js'
+import { setupGamePlugins } from './game-plugins.js'
+import { setupAiSketch } from './ai-sketch.js'
+import { setupRoomGamePlugins } from './room-game-plugins.js'
 import { RoomVoiceClient, type VoiceClientState } from './voice.js'
+import { bindVoiceHold } from './voice-hold.js'
+import { isBoardEvent } from '../shared/board.js'
+import { draftOwnerHeader, type DraftDetail, type DraftSummary } from '../shared/drafts.js'
+import { bundledGamePlugins, hasMinigameRuntime, isGuessRoomMode, isMinigame, type MinigameMode } from '../shared/minigames.js'
 import {
   brushes, galleryTags, modeLabels,
   type BrushKind, type ChatLine, type Command, type DrawingActivity, type FeaturedActivity, type GalleryPeriod, type LeaderboardEntry, type Mark,
@@ -23,7 +38,7 @@ import {
   type ReviewDownloads, type RoomVoteState, type User, type UserProfile, type VoteKind,
 } from '../shared/protocol.js'
 
-export const hashRoutes = ['lobby', 'gallery', 'profile', 'reviews', 'leaderboard', 'settings', 'admin'] as const
+export const hashRoutes = ['lobby', 'gallery', 'profile', 'drafts', 'reviews', 'leaderboard', 'settings', 'admin'] as const
 export type HashRoute = (typeof hashRoutes)[number]
 
 interface AdminSetupStatus {
@@ -379,11 +394,13 @@ export function getSelfMuteUiState(opts: {
 function initApp() {
   const canvas = el<HTMLCanvasElement>('drawing')
   const appearance = setupAppearance()
-  const mainViews = ['lobby', 'studio', 'gallery', 'profile', 'reviews', 'leaderboard', 'admin', 'settings'] as const
+  const audio = setupAudio()
+  const mainViews = ['lobby', 'studio', 'gallery', 'profile', 'drafts', 'reviews', 'leaderboard', 'admin', 'settings'] as const
   const lastRoomKey = 'moew-active-room'
   const roomsPageSize = 6
 
   let user: User | null = null
+  const accountChanges = typeof BroadcastChannel === 'function' ? new BroadcastChannel('moewdoodle-account') : undefined
   let adminSetup: AdminSetupStatus | undefined
   let pendingLogin: (() => void) | undefined
   let state: RoomState | null = null
@@ -393,6 +410,11 @@ function initApp() {
   let studioMode: 'online' | 'practice' | 'solo' | 'replay' = 'online'
   let studioOriginHash = '#lobby'
   let studioActivity: DrawingActivity | undefined
+  let draftPracticeTitle: string | undefined
+  let draftCloudLocked = false
+  let originalPracticePaper: string | undefined
+  let draftPaper: string | undefined
+  let draftsReturn: 'profile' | 'lobby' = 'lobby'
   let studioCanDraw = false
   let handMode = false
   let canvasPointerActive = false
@@ -417,10 +439,12 @@ function initApp() {
 
   interface RoomConnection {
     room: string
+    playerId?: string
     password: string
     socket?: WebSocket
     joined: boolean
     retries: number
+    lastAudioMessage: number
     timer?: number
   }
 
@@ -497,11 +521,109 @@ function initApp() {
     return true
   }
 
-  const painter = new DrawingCanvas(canvas, send)
+  const formalAccount = () => user && user.role !== 'guest' ? user.id : undefined
+  const drawingStats = createLocalDrawingStats({
+    accountId: formalAccount,
+    online: () => navigator.onLine,
+    identityChanged: () => { void refreshAccountIdentity().catch(() => undefined) },
+    uploaded: () => window.dispatchEvent(new Event('drawing-stats-uploaded')),
+  })
+  window.addEventListener('online', drawingStats.accountChanged)
+  window.addEventListener('offline', drawingStats.accountChanged)
+  const painter = new DrawingCanvas(canvas, send, () =>
+    studioMode === 'practice' || studioMode === 'solo' ? drawingStats.capture(studioMode) : undefined)
   painter.setActive(false)
+  const minigames = setupMinigameUi({
+    accountId: () => user?.id,
+    viewingHistory: () => view === 'reviews',
+    viewingStudio: () => view === 'studio' && studioMode === 'online' && !studioLayout.isEditingLayout(),
+    openRoom: mode => requireUser(() => { void openRoomForm(undefined, mode).catch(showError) }),
+    send,
+    finishStroke: () => painter.finishActiveStroke(),
+    notice: showIslandNotice,
+  })
+  async function refreshAccountIdentity() {
+    const before = user
+    const result = await api<{ user: User | null }>('me')
+    if (user === before && (result.user?.id !== user?.id || result.user?.role !== user?.role)) updateUser(result.user)
+  }
+  async function verifyRecoveryAccount(owner: string) {
+    if (navigator.onLine) await refreshAccountIdentity().catch(() => undefined)
+    return formalAccount() === owner
+  }
+  function draftApi<T>(path: string, method: string, body: unknown, signal: AbortSignal) {
+    const owner = formalAccount()
+    if (!owner) return Promise.reject(new Error('请先登录正式账号'))
+    return api<T>(path, method, body, signal, { [draftOwnerHeader]: owner }).catch(error => {
+      if (error instanceof ApiResponseError && (error.code === 'draft_identity_changed' || error.status === 401 || error.status === 403)) {
+        void refreshAccountIdentity().catch(() => undefined)
+      }
+      throw error
+    })
+  }
+  accountChanges?.addEventListener('message', () => { void refreshAccountIdentity().catch(() => undefined) })
+  const recoveryStore = createDraftRecoveryStore()
+  const recoveryPanel = setupDraftRecoveryPanel({
+    store: recoveryStore,
+    accountId: formalAccount,
+    verifyAccount: verifyRecoveryAccount,
+    viewing: () => view === 'drafts',
+    openDrawing: recovered => startDraftPractice(recovered.title, { recovered }),
+    newKey: makeId,
+  })
+  const draftSync = createDraftSync({
+    accountId: () => draftCloudLocked ? undefined : formalAccount(),
+    online: () => navigator.onLine !== false,
+    content: () => ({ marks: painter.snapshot(), paperColor: painter.getPaperColor() }),
+    apply: applyDraftBoard,
+    changed: renderDraftSync,
+    create: (data, signal) => draftApi<{ draft: DraftSummary }>('drafts', 'POST', data, signal).then(result => result.draft),
+    update: (draft, data, signal) => draftApi<{ draft: DraftSummary }>(`drafts/${draft.id}`, 'PATCH', { ...data, revision: draft.revision }, signal).then(result => result.draft),
+    append: (draft, marks, signal) => draftApi<{ draft: DraftSummary }>(`drafts/${draft.id}`, 'PATCH', { appendMarks: marks, revision: draft.revision }, signal).then(result => result.draft),
+    get: (id, signal) => draftApi<{ draft: DraftDetail }>(`drafts/${id}`, 'GET', undefined, signal).then(result => result.draft),
+    recovery: recoveryStore,
+    newId: makeId,
+  })
+  const draftLibrary = setupDraftLibrary({
+    accountId: formalAccount,
+    request: draftApi,
+    viewingDrafts: () => view === 'drafts',
+    viewingProfile: () => view === 'profile',
+    openDraft: draft => startDraftPractice(draft.title, { draft }),
+    categoriesChanged: updateProfileCategories,
+    reviewChanged: () => { profileWorksSnapshot = undefined; if (view === 'profile') void loadProfileWorks() },
+  })
   const drawingTools = setupDrawingTools(painter, canvas)
+  const toolPlugins = setupToolPlugins({
+    context: () => view === 'lobby' ? { scene: 'lobby', canUsePen: false }
+      : view === 'studio' && studioMode !== 'replay' ? {
+        scene: 'studio',
+        canUsePen: studioCanDraw && !canvasPointerActive && (studioMode !== 'online' || roomConnection?.joined === true),
+      } : undefined,
+    accountId: () => user?.id,
+    setPen: ({ color, brush }) => {
+      if (color !== undefined) drawingTools.selectColor(color)
+      if (brush !== undefined) drawingTools.selectBrush(brush)
+    },
+  })
+  const gamePlugins = setupGamePlugins({
+    inLobby: () => view === 'lobby',
+    accountId: () => user?.id,
+    requireUser,
+    refreshIdentity: refreshAccountIdentity,
+  })
+  const aiSketch = setupAiSketch({
+    accountId: () => user?.id,
+    requireUser,
+    openDrawing: (title, marks) => {
+      startDraftPractice(title, { marks })
+      draftSync.noteEdit()
+    },
+  })
+  const roomGamePlugins = setupRoomGamePlugins({ send, copyInvite: copyInviteLink })
   const studioShortcuts = setupStudioShortcuts(drawingTools, canvas)
   const studioLayout = setupStudioLayout({
+    animationSpeed: appearance.animationSpeed,
     onBeforeOpenDrawer: () => {
       studioShortcuts.close()
       setChatOpen(false)
@@ -511,14 +633,32 @@ function initApp() {
       painter.finishActiveStroke()
       setChatOpen(false)
     },
+    onImmersionChange: immersive => {
+      painter.finishActiveStroke()
+      if (immersive) {
+        setHandTool(false)
+        studioShortcuts.close()
+        if (el('round-overlay').hidden && button('room-reconnect').hidden) setChatOpen(false)
+      }
+      syncIslandSummary()
+    },
     onChangeShortcuts: studioShortcuts.setConfig,
     onFeedback: showIslandNotice,
   })
   studioLayout.updateDrawerBadge({ penColor: drawingTools.getPen().color })
   canvas.addEventListener('penchange', () => studioLayout.updateDrawerBadge({ penColor: drawingTools.getPen().color }))
 
-  canvas.addEventListener('pointerdown', () => { canvasPointerActive = true })
-  const clearPointerActive = () => { canvasPointerActive = false }
+  const drawingPointers = new Set<number>()
+  canvas.addEventListener('pointerdown', event => {
+    drawingPointers.add(event.pointerId)
+    canvasPointerActive = true
+    if (draftPracticeTitle) draftSync.pause(true)
+  })
+  const clearPointerActive = (event: PointerEvent) => {
+    drawingPointers.delete(event.pointerId)
+    canvasPointerActive = drawingPointers.size > 0
+    if (draftPracticeTitle && !canvasPointerActive && !dialog('leave-studio-dialog').open && !pendingStudioExit) draftSync.pause(false)
+  }
   canvas.addEventListener('pointerup', clearPointerActive)
   canvas.addEventListener('pointercancel', clearPointerActive)
   canvas.addEventListener('lostpointercapture', clearPointerActive)
@@ -548,6 +688,7 @@ function initApp() {
   canvas.addEventListener('boardchange', () => {
     if (localStrokeCount.isConnected) syncLocalStrokeCount()
     syncUndoRedo()
+    if (draftPracticeTitle && isPracticeOpen()) draftSync.noteEdit()
   })
 
   function applyFavoriteBrush(brush?: string) {
@@ -573,14 +714,19 @@ function initApp() {
     return isOnlineRoomJoined() && isPlayerMuted(getSelfPlayer(state, user?.id))
   }
 
+  const voiceModePreference = 'moew-voice-mode'
+  let voiceRosterStamp: string | undefined
+
   function renderVoiceBar(vstate: VoiceClientState) {
     const bar = el('voice-bar')
-    bar.hidden = studioMode !== 'online'
+    const stagePrivate = studioMode === 'online' && privateMinigameStage(state)
+    bar.hidden = studioMode !== 'online' || stagePrivate
     bar.classList.toggle('is-joined', vstate.joined)
 
     const joinBtn = button('voice-join')
     const muteBtn = button('voice-mute')
     const leaveBtn = button('voice-leave')
+    const holdBtn = button('voice-hold')
     const statusEl = el('voice-status')
     const membersEl = el('voice-members')
 
@@ -607,30 +753,44 @@ function initApp() {
     muteBtn.classList.toggle('is-muted', ui.voiceMutedClass)
 
     leaveBtn.hidden = !vstate.joined && !vstate.joining
+    const holdMode = vstate.mode === 'push-to-talk'
+    select('voice-mode').value = vstate.mode
+    holdBtn.hidden = !holdMode || !vstate.joined
+    holdBtn.disabled = !onlineReady || selfMuted || vstate.muted
+    holdBtn.setAttribute('aria-pressed', String(holdMode && vstate.transmitting && !selfMuted))
 
-    statusEl.textContent = vstate.joining
+    const status = vstate.joining
       ? '正在连接麦克风…'
       : vstate.joined
-        ? (selfMuted ? '已被禁言（麦克风已静音）' : vstate.muted ? '已静音' : vstate.speaking ? '正在说话' : `语音通话中 · ${vstate.members.length} 人`)
+        ? selfMuted ? '已被禁言（麦克风已静音）'
+          : vstate.muted ? '已静音'
+            : holdMode ? vstate.transmitting ? '麦克风已打开' : '按住按钮或 V 发言'
+              : vstate.speaking ? '正在说话' : `语音通话中 · ${vstate.members.length} 人`
         : selfMuted
           ? '你已被禁言 · 语音已锁定'
           : vstate.members.length
             ? `语音频道 · ${vstate.members.length} 人`
             : '语音未加入'
+    if (statusEl.textContent !== status) statusEl.textContent = status
 
     const voicePill = el('chat-voice-pill')
-    const voiceVisible = studioMode === 'online' && (vstate.joined || vstate.joining || vstate.members.length > 0)
+    const voiceVisible = studioMode === 'online' && !stagePrivate && (vstate.joined || vstate.joining || vstate.members.length > 0)
     voicePill.hidden = !voiceVisible
     if (voiceVisible) {
-      const icon = vstate.joining ? '…' : vstate.joined ? ((vstate.muted || selfMuted) ? '🔇' : '🎙') : '🔊'
+      const icon = vstate.joining ? '…' : vstate.joined ? (!vstate.transmitting || selfMuted ? '🔇' : '🎙') : '🔊'
       const count = vstate.members.length || (vstate.joined ? 1 : 0)
-      voicePill.textContent = count > 0 ? `${icon} ${count}` : `${icon} 语音`
+      const text = count > 0 ? `${icon} ${count}` : `${icon} 语音`
+      if (voicePill.textContent !== text) voicePill.textContent = text
       voicePill.classList.toggle('is-joined', vstate.joined)
-      voicePill.classList.toggle('is-speaking', vstate.joined && vstate.speaking && !vstate.muted && !selfMuted)
+      voicePill.classList.toggle('is-speaking', vstate.transmitting && vstate.speaking && !selfMuted)
     }
     const islandDot = button('chat-toggle').querySelector<HTMLElement>('.island-dot')
     islandDot?.classList.toggle('is-voice-active', studioMode === 'online' && vstate.joined)
-    islandDot?.classList.toggle('is-voice-speaking', studioMode === 'online' && vstate.joined && vstate.speaking && !vstate.muted && !selfMuted)
+    islandDot?.classList.toggle('is-voice-speaking', studioMode === 'online' && vstate.transmitting && vstate.speaking && !selfMuted)
+
+    const rosterStamp = JSON.stringify([user?.id, vstate.members])
+    if (voiceRosterStamp === rosterStamp) return
+    voiceRosterStamp = rosterStamp
 
     if (!vstate.members.length) {
       const empty = document.createElement('li')
@@ -652,9 +812,25 @@ function initApp() {
   }
 
   const voiceClient = new RoomVoiceClient({
+    mode: readPreference(voiceModePreference) === 'push-to-talk' ? 'push-to-talk' : 'continuous',
     send: cmd => send(cmd),
     onStateChange: renderVoiceBar,
     onError: error => showIslandNotice(error.message),
+  })
+  const voiceHold = bindVoiceHold({
+    button: button('voice-hold'),
+    available: () => {
+      const voice = voiceClient.getState()
+      return view === 'studio' && isOnlineRoomJoined() && !privateMinigameStage(state) && !isSelfRoomMuted()
+        && voice.joined && !voice.muted && voice.mode === 'push-to-talk' && !document.querySelector('dialog[open]')
+    },
+    setHeld: held => voiceClient.setTalkHeld(held),
+  })
+  select('voice-mode').addEventListener('change', () => {
+    const mode = select('voice-mode').value === 'push-to-talk' ? 'push-to-talk' : 'continuous'
+    voiceHold.release()
+    voiceClient.setMode(mode)
+    writePreference(voiceModePreference, mode)
   })
 
   function syncSelfMuteState() {
@@ -670,6 +846,10 @@ function initApp() {
       voiceMuted: vstate.muted,
     })
     el('chat-panel').classList.toggle('is-room-muted', studioMode === 'online' && selfMuted)
+    const stagePrivate = studioMode === 'online' && privateMinigameStage(state)
+    el('chat-panel').classList.toggle('is-minigame-private', stagePrivate)
+    el('minigame-chat-paused').hidden = !stagePrivate
+    form('chat-form').hidden = stagePrivate
     const chatInput = input('chat-input')
     chatInput.disabled = ui.chatDisabled
     chatInput.placeholder = ui.chatPlaceholder
@@ -685,7 +865,8 @@ function initApp() {
     count.hidden = !vm.visible
     studioLayout.updateDrawerBadge({ hasVote: vm.visible })
     if (!vm.visible) return
-    count.textContent = `投票 ${vm.count}/${vm.needed}`
+    const label = `投票 ${vm.count}/${vm.needed}`
+    if (count.textContent !== label) count.textContent = label
     el('vote-banner-text').textContent = vm.summary
     el('vote-banner-progress').textContent = vm.progressText
     const followBtn = button('vote-follow')
@@ -706,13 +887,7 @@ function initApp() {
       feedback('该作品暂无可临摹的笔迹')
       return
     }
-    setInvite()
-    setupStudio('practice', title ? `${title} · 继续创作` : '自由临摹')
-    if (background === 'dark' || background === 'white') {
-      select('export-background').value = background
-    }
-    painter.loadBoard(structuredClone(marks))
-    syncUndoRedo(true)
+    startDraftPractice(title ? `${title} · 继续创作` : '自由临摹', { marks, background })
     showIslandNotice('已载入画板，可继续创作')
   }
 
@@ -760,7 +935,11 @@ function initApp() {
     getView: () => view,
     getStudioMode: () => studioMode,
     setStudioMode: mode => {
+      if (studioMode !== mode) toolPlugins.close()
       studioMode = mode
+      syncRoomGamePlugins()
+      syncAudioScene()
+      button('studio-plugins').hidden = mode === 'replay'
       painter.setViewportFit(mode === 'replay' ? 'contain' : 'cover')
       if (mode === 'replay') {
         setHandTool(false)
@@ -789,11 +968,15 @@ function initApp() {
     openSubmitDialog,
     getUser: () => user,
     onRemix: record => startRemix(record.title, record.marks, record.background),
+    minigameHistory: minigames,
     onAuthorClick: (authorId, authorName) => { void openAuthorProfile(authorId, authorName).catch(showError) },
     onLikeToggle: (reviewId, liked, likes) => syncGalleryLikeState(reviewId, liked, likes),
   })
 
   let admin: ReturnType<typeof setupAdmin> | undefined
+  const publicStats = setupPublicStats(() => view === 'lobby')
+  const profileStats = setupStatsReport('profile', () => view === 'profile' ? formalAccount() : undefined, minigames.openReplay)
+  window.addEventListener('drawing-stats-uploaded', () => { void profileStats.load() })
 
   async function renderAdmin() {
     if (!admin) {
@@ -819,10 +1002,31 @@ function initApp() {
   }
 
   function updateUser(account: User | null) {
+    const previousDraftOwner = formalAccount()
+    const nextDraftOwner = account?.role === 'guest' ? undefined : account?.id
     const identityChanged = user?.id !== account?.id || user?.role !== account?.role
-    if (identityChanged) admin?.reset()
+    if (identityChanged) {
+      admin?.reset()
+      toolPlugins.close()
+      gamePlugins.close()
+      aiSketch.close()
+      roomGamePlugins.update(undefined)
+    }
+    if (previousDraftOwner && previousDraftOwner !== nextDraftOwner && draftPracticeTitle) {
+      painter.finishActiveStroke()
+      draftSync.stop()
+      draftCloudLocked = true
+    }
     user = account
     if (identityChanged) {
+      drawingStats.accountChanged()
+      draftLibrary.reset()
+      recoveryPanel.reset()
+      const draftOwner = formalAccount()
+      if (!previousDraftOwner && draftOwner && draftPracticeTitle && !draftCloudLocked && isPracticeOpen()) {
+        draftSync.start(draftPracticeTitle)
+        draftSync.pause(canvasPointerActive)
+      }
       gallerySnapshot = undefined
       galleryRequest += 1
       galleryLoading = false
@@ -831,11 +1035,19 @@ function initApp() {
       profileWorksLoading = false
       profileWorksSnapshot = undefined
       el('profile-works').replaceChildren()
+      draftLibrary.refreshReviewSelection()
       replay.invalidateReviews()
+      minigames.accountChanged()
+      profileStats.reset()
+      el('profile-stats').hidden = true
       el('review-list').replaceChildren()
       if (view === 'gallery') void showGallery()
       if (view === 'reviews') void replay.ensureReviews()
       if (view === 'profile' && account) void showProfile().catch(showError)
+      if (view === 'drafts') {
+        if (draftOwner) void refreshDrafts()
+        else show('lobby')
+      }
     }
     const userBtn = button('user-link')
     if (!account) {
@@ -911,6 +1123,7 @@ function initApp() {
     voiceClient.updateMembers([])
     const connection = roomConnection
     roomConnection = null
+    roomGamePlugins.update(undefined)
     if (!connection) return
     clearTimeout(connection.timer)
     if (connection.joined && connection.socket?.readyState === WebSocket.OPEN) {
@@ -964,7 +1177,8 @@ function initApp() {
   function renderUnreadChat() {
     button('chat-toggle').classList.toggle('has-notice', Boolean(unreadChat))
     const badge = el('chat-unread')
-    badge.textContent = String(Math.min(99, unreadChat))
+    const count = String(Math.min(99, unreadChat))
+    if (badge.textContent !== count) badge.textContent = count
     badge.hidden = !unreadChat || studioMode === 'replay'
   }
 
@@ -972,8 +1186,14 @@ function initApp() {
     const connection = el('connection')
     const notice = el('island-notice')
     const status = el('round-status')
-    status.hidden = !connection.hidden || !notice.hidden
-    button('chat-toggle').title = (!connection.hidden ? connection : !notice.hidden ? notice : status).textContent ?? ''
+    const showNotice = !notice.hidden
+    status.hidden = !connection.hidden || showNotice
+    const summary = (!connection.hidden ? connection : showNotice ? notice : status).textContent ?? ''
+    const toggle = button('chat-toggle')
+    const full = el('island-full-summary')
+    if (toggle.title !== summary) toggle.title = summary
+    if (full.textContent !== summary) full.textContent = summary
+    if (full.hidden !== !summary) full.hidden = !summary
   }
 
   function setRoundStatus(text: string) {
@@ -1073,21 +1293,38 @@ function initApp() {
   }
 
   function playerScrollContainers(target: (typeof mainViews)[number]): HTMLElement[] {
-    if (target === 'gallery' || target === 'reviews' || target === 'profile') return [el(target)]
+    if (target === 'gallery' || target === 'reviews' || target === 'profile' || target === 'drafts') return [el(target)]
     if (target === 'lobby') return [...el('lobby').querySelectorAll<HTMLElement>('.lobby-stage, .lobby-float-col')]
     return []
+  }
+
+  function syncAudioScene() {
+    audio.setScene(view === 'lobby' || view === 'settings' ? view
+      : view === 'studio' && studioMode !== 'replay' ? 'studio' : 'silent')
   }
 
   function show(next: (typeof mainViews)[number]) {
     const changed = view !== next
     if (changed) {
+      if (next !== 'studio') voiceHold.release()
+      toolPlugins.close()
+      gamePlugins.close()
+      aiSketch.close()
+      if (view === 'drafts' || view === 'profile') draftLibrary.clearSelection(view)
       for (const area of playerScrollContainers(view)) playerScrollPositions.set(area, area.scrollTop)
       unloadThumbnails(el(view))
     }
     if (view === 'admin' && next !== 'admin') admin?.leave()
+    if (view === 'settings' && next !== 'settings') appearance.cancelPreview()
+    if (changed && next === 'settings') void appearance.refresh()
+    if (view === 'lobby' && next !== 'lobby') publicStats.clear()
+    if (view === 'profile' && next !== 'profile') profileStats.clear()
+    if (view === 'reviews' && next !== 'reviews') minigames.hideHistory()
+    if (view === 'drafts' && next !== 'drafts') recoveryPanel.reset()
     if (next !== 'studio') studioShortcuts.close()
     const keepingStudioForSettings = (view === 'studio' && next === 'settings') || (view === 'settings' && next === 'studio')
     if (next !== 'studio' && !keepingStudioForSettings) {
+      endDraftPractice()
       const leave = dialog('leave-studio-dialog')
       if (leave.open) leave.close('')
       if (exercise && studioMode === 'solo') {
@@ -1110,9 +1347,12 @@ function initApp() {
     }
     setNavigation(false)
     view = next
+    syncRoomGamePlugins()
+    syncAudioScene()
     document.body.classList.toggle('studio-open', next === 'studio')
     document.body.classList.toggle('studio-online', next === 'studio' && studioMode === 'online')
     for (const name of mainViews) el(name).hidden = name !== next
+    if (changed && next === 'lobby') void publicStats.load()
     painter.setActive(next === 'studio')
     if (!thumbnailObserver) {
       for (const thumb of el(next).querySelectorAll<HTMLCanvasElement>('canvas.gallery-thumb')) thumbnailStates.get(thumb)?.load()
@@ -1130,6 +1370,20 @@ function initApp() {
       }
     }
     window.scrollTo(0, 0)
+    if (changed && next !== 'studio') {
+      // 等 URL 锚点切换完成，再把键盘焦点放到新页面的标题。
+      requestAnimationFrame(() => {
+        if (view !== next || document.querySelector('dialog[open]')) return
+        const page = el(next)
+        const focused = document.activeElement
+        if (focused !== page && page.contains(focused)) return
+        const heading = page.querySelector('h1')
+        if (heading) {
+          heading.tabIndex = -1
+          heading.focus({ preventScroll: true })
+        }
+      })
+    }
     void updateWakeLock()
     updateKeepAliveAudio()
   }
@@ -1143,6 +1397,102 @@ function initApp() {
 
   function isPracticeOpen() {
     return studioMode === 'practice' && (view === 'studio' || (view === 'settings' && settingsReturn === 'studio'))
+  }
+
+  function endDraftPractice() {
+    if (!draftPracticeTitle) return
+    painter.finishActiveStroke()
+    draftPracticeTitle = undefined
+    draftSync.stop()
+    draftCloudLocked = false
+    drawingPointers.clear()
+    canvasPointerActive = false
+    if (originalPracticePaper) {
+      painter.setPaperColor(originalPracticePaper)
+      syncPaperControls()
+    }
+    originalPracticePaper = undefined
+    draftPaper = undefined
+  }
+
+  function applyDraftBoard(draft: DraftDetail) {
+    painter.accept({ type: 'board', marks: draft.marks })
+    painter.setPaperColor(draft.paperColor)
+    draftPaper = draft.paperColor
+    el('room-title').textContent = draft.title
+    syncPaperControls()
+    syncLocalStrokeCount()
+    syncUndoRedo()
+  }
+
+  function startDraftPractice(title: string, { draft, marks, background, recovered }: {
+    draft?: DraftDetail; marks?: Mark[]; background?: string; recovered?: DraftRecovery
+  } = {}) {
+    setInvite()
+    setupStudio('practice', title)
+    originalPracticePaper = painter.getPaperColor()
+    if (draft) applyDraftBoard(draft)
+    if (recovered) {
+      painter.accept({ type: 'board', marks: recovered.content.marks })
+      painter.setPaperColor(recovered.content.paperColor)
+      syncPaperControls()
+      syncLocalStrokeCount()
+      syncUndoRedo()
+    }
+    if (marks) {
+      painter.loadBoard(marks)
+      if (background === 'dark' || background === 'white') select('export-background').value = background
+      syncUndoRedo(true)
+    }
+    draftPracticeTitle = title.slice(0, 60)
+    draftPaper = painter.getPaperColor()
+    draftSync.start(draftPracticeTitle, draft, recovered)
+  }
+
+  function warnUnsynced(event: BeforeUnloadEvent) {
+    preserveBackgroundDraft()
+    event.preventDefault()
+    event.returnValue = ''
+  }
+
+  function preserveBackgroundDraft() {
+    if (!draftPracticeTitle || !isPracticeOpen()) return
+    if (canvasPointerActive) {
+      // 移动端可能在手指仍接触画布时切到后台，没有后续抬笔事件。
+      painter.finishActiveStroke()
+      drawingPointers.clear()
+      canvasPointerActive = false
+      if (!pendingStudioExit && !dialog('leave-studio-dialog').open) draftSync.pause(false)
+    }
+    draftSync.persistLocal()
+  }
+
+  function renderDraftSync(status: DraftSyncState) {
+    const labels = {
+      idle: '', dirty: '云草稿待同步', syncing: '云草稿同步中…', synced: '已同步到云端',
+      offline: '离线 · 等待云端同步', error: '云草稿同步失败', conflict: '云草稿有冲突',
+    }
+    const phase = status.phase === 'synced' && status.dirty ? 'dirty' : status.phase
+    const text = status.missing ? '云端草稿已删除'
+      : phase === 'error' && status.message ? `${labels.error} · ${status.message}` : labels[phase]
+    const output = el('draft-sync-status')
+    if (output.textContent !== text) output.textContent = text
+    output.hidden = !text
+    output.dataset.phase = phase
+    const local = el('draft-local-status')
+    const localText = status.local === 'saved' ? '已保存到本机' : status.local === 'error' ? '本机保存失败' : ''
+    if (local.textContent !== localText) local.textContent = localText
+    local.hidden = !localText
+    local.dataset.phase = status.local ?? ''
+    const action = button('draft-sync-action')
+    action.hidden = status.phase !== 'error' && status.phase !== 'conflict'
+    const actionLabel = status.phase === 'conflict' ? '处理冲突' : '重试同步'
+    if (action.textContent !== actionLabel) action.textContent = actionLabel
+    action.title = status.message ?? ''
+    if (status.draft && draftPracticeTitle && el('room-title').textContent !== status.draft.title) el('room-title').textContent = status.draft.title
+    if (status.dirty && status.local !== 'saved') window.addEventListener('beforeunload', warnUnsynced)
+    else window.removeEventListener('beforeunload', warnUnsynced)
+    if (dialog('leave-studio-dialog').open) syncDraftLeave(status)
   }
 
   function lobby(confirmed = false) {
@@ -1212,7 +1562,10 @@ function initApp() {
       const title = document.createElement('strong')
       title.textContent = room.title
       const detail = document.createElement('small')
-      detail.textContent = `${modeLabels[room.mode]} · ${room.id} · ${room.count}/${room.capacity}${room.locked ? ' · 密码房' : ''}`
+      const gameStatus = !isMinigame(room.mode) ? ''
+        : room.inProgress ? ' · 进行中'
+          : room.minigameEnabled === false ? ' · 游戏已停用' : ' · 等待开局'
+      detail.textContent = `${modeLabels[room.mode]} · ${room.id} · ${room.count}/${room.capacity}${room.locked ? ' · 密码房' : ''}${gameStatus}`
       caption.append(title, detail)
       row.append(caption, makeButton('加入', () => {
         const join = form('join-form')
@@ -1265,6 +1618,7 @@ function initApp() {
   }
 
   async function loadRooms() {
+    void refreshRoomCatalog()
     if (roomsLoading) return
     roomsLoading = true
     roomsError = false
@@ -1393,6 +1747,8 @@ function initApp() {
   }
 
   function setupStudio(mode: typeof studioMode, title: string) {
+    toolPlugins.close()
+    endDraftPractice()
     painter.setEnabled(false)
     closeConnection()
     replay.stop()
@@ -1405,6 +1761,7 @@ function initApp() {
     activeMatchRecords = []
     activeMatchRecorded = new Set()
     state = null
+    minigames.renderRoom()
     lines = new Map()
     unreadChat = 0
     renderUnreadChat()
@@ -1464,6 +1821,7 @@ function initApp() {
     }
     updateTools(mode === 'practice', mode === 'practice')
     button('studio-layout-btn').hidden = mode === 'replay'
+    button('studio-plugins').hidden = mode === 'replay'
     studioLayout.updateDrawerBadge({ hasVote: false, penColor: input('pen-color').value })
     syncSelfMuteState()
     show('studio')
@@ -1474,6 +1832,7 @@ function initApp() {
 
   function updateTools(canDraw: boolean, canClear: boolean) {
     studioCanDraw = canDraw
+    toolPlugins.updateContext()
     drawingTools.setEnabled(canDraw)
     studioShortcuts.setEnabled(canDraw)
     for (const id of ['pen-color', 'pick']) {
@@ -1486,13 +1845,35 @@ function initApp() {
   function joinRoom(room: string, password: string) {
     setupStudio('online', room)
     setInvite(room)
-    const connection: RoomConnection = { room, password, joined: false, retries: 0 }
+    const connection: RoomConnection = { room, playerId: user?.id, password, joined: false, retries: 0, lastAudioMessage: 0 }
     roomConnection = connection
     connect(connection)
   }
 
+  function syncRoomGamePlugins() {
+    const room = roomConnection
+    const selfId = user?.id
+    const current = state?.room.id === room?.room ? state : undefined
+    if (!room || !selfId || room.playerId !== selfId || (current && isMinigame(current.room.mode))) {
+      roomGamePlugins.update(undefined)
+      return
+    }
+    roomGamePlugins.update({
+      roomId: room.room,
+      selfId,
+      hostId: current?.host,
+      members: current?.players ?? [],
+      connected: room.joined,
+      visible: view === 'studio' && studioMode === 'online',
+      canControlGame: user?.role !== 'guest',
+      canInvite: current?.phase === 'lobby' || current?.phase === 'finished',
+    })
+  }
+
   function connectionStatus(message: string, retryAvailable = false) {
     const online = !message
+    syncRoomGamePlugins()
+    toolPlugins.updateContext()
     for (const id of ['hint', 'flower', 'skip', 'restart', 'vote-reroll', 'vote-end', 'vote-follow', 'toggle-host-draw', 'room-settings', 'save-review', 'phase-start']) {
       button(id).disabled = !online
     }
@@ -1501,6 +1882,7 @@ function initApp() {
     connection.hidden = !message || studioMode === 'replay'
     button('room-reconnect').hidden = !retryAvailable
     syncIslandSummary()
+    if (!online && studioMode === 'online') minigames.renderRoom(state ?? undefined, false)
     if (message) danmaku.clear()
     if (retryAvailable && !isChatOpen() && !studioLayout.isEditingLayout()) setChatOpen(true, { forPhase: true })
     syncSelfMuteState()
@@ -1539,8 +1921,14 @@ function initApp() {
           lobby()
           openJoin(connection.room)
         }
+        if (event.scope === 'room-game-plugin' && roomGamePlugins.reject(event.message)) return
         if (dialog('round-settings-dialog').open) el('round-settings-status').textContent = event.message
         else showIslandNotice(event.message)
+        return
+      }
+      if (event.type === 'room-game-plugin') {
+        syncRoomGamePlugins()
+        roomGamePlugins.accept(event.game)
         return
       }
       if (event.type === 'closed') {
@@ -1552,17 +1940,18 @@ function initApp() {
       if (event.type === 'voice-state') {
         if (state) state.voice = event.members
         voiceClient.updateMembers(event.members)
-        if (isSelfRoomMuted() && voiceClient.isJoined() && !voiceClient.isMuted()) {
+        if (isSelfRoomMuted() && (voiceClient.isJoined() || voiceClient.getState().joining) && !voiceClient.isMuted()) {
           voiceClient.setMuted(true)
         }
         syncSelfMuteState()
         return
       }
       if (event.type === 'voice-signal') {
-        void voiceClient.handleSignal(event.from, event.signal)
+        if (!privateMinigameStage(state)) void voiceClient.handleSignal(event.from, event.signal)
         return
       }
       if (event.type === 'state') {
+        const liveUpdate = connection.joined
         if (!connection.joined) {
           connection.joined = true
           clearTimeout(joinDeadline)
@@ -1573,17 +1962,20 @@ function initApp() {
         voiceClient.updateMembers(event.state.voice ?? [])
         if (replay.isInMatchReplay() && event.state.phase === 'finished') return
         if (replay.isInMatchReplay()) replay.finishMatchReplay(false)
-        updateState(event.state)
+        updateState(event.state, liveUpdate)
       } else if (event.type === 'message') {
         const { line } = event
-        if (connection.joined && view === 'studio' && studioMode === 'online' && !lines.has(line.id) && line.from && !blocked.has(line.from) && !isChatFocused()) {
+        if (connection.joined && studioMode === 'online' && line.from === null && line.cue && line.id > connection.lastAudioMessage) {
+          audio.play(line.cue)
+        }
+        connection.lastAudioMessage = Math.max(connection.lastAudioMessage, line.id)
+        if (connection.joined && view === 'studio' && studioMode === 'online' && !privateMinigameStage(state) &&
+          !lines.has(line.id) && line.from && !blocked.has(line.from) && !isChatFocused()) {
           if (line.from !== user?.id) unreadChat++
           danmaku.push(line)
         }
         if (connection.joined && studioMode === 'online' && line.from === null) {
           const sysText = line.text
-          if (sysText.includes('猜中了')) [523, 659, 784].forEach((note, index) => tone(note, index * .085))
-          else if (sysText.startsWith('线索')) [492, 586].forEach((note, index) => tone(note, index * .085))
           if (!isSelfMuteSystemNotice(sysText, user?.name)) showIslandNotice(sysText)
         }
         lines.set(line.id, line)
@@ -1591,7 +1983,7 @@ function initApp() {
         renderMessages()
       } else if (replay.isInMatchReplay() && event.type === 'board') {
         replay.setMatchReplayBoard(event.marks)
-      } else {
+      } else if (isBoardEvent(event)) {
         painter.accept(event)
       }
     })
@@ -1649,19 +2041,22 @@ function initApp() {
     chat.scrollTop = following ? chat.scrollHeight : previousScroll
   }
 
-  function updateState(next: RoomState) {
+  function updateState(next: RoomState, liveUpdate = false) {
     const prevRoomId = state?.room.id
+    const miniMode = isMinigame(next.room.mode)
+    const stagePrivate = privateMinigameStage(next)
     const phaseChanged = prevRoomId !== next.room.id || state?.phase !== next.phase ||
-      state?.round !== next.round || state?.host !== next.host
+      state?.round !== next.round || state?.host !== next.host || state?.minigame?.stepId !== next.minigame?.stepId
     if (phaseChanged) clearIslandNotice()
     const prevSelfMuted = isPlayerMuted(getSelfPlayer(state, user?.id))
-    if (state?.phase !== next.phase && next.phase === 'drawing') tone(430)
+    const cue = liveUpdate ? roomTransitionCue(state, next) : undefined
+    if (cue) audio.play(cue)
     if (next.round === 1 && (next.phase === 'choosing' || next.phase === 'drawing') &&
       (state?.phase === 'finished' || (state?.phase === 'reveal' && state.round >= 1))) {
       activeMatchRecords = []
       activeMatchRecorded = new Set()
     }
-    if (next.phase === 'reveal' && !activeMatchRecorded.has(next.round)) {
+    if (!miniMode && next.phase === 'reveal' && !activeMatchRecorded.has(next.round)) {
       activeMatchRecorded.add(next.round)
       const marks = painter.snapshot()
       if (marks.length) activeMatchRecords.push({
@@ -1674,8 +2069,12 @@ function initApp() {
         if (module.saveLocalReviewSession(next.room.title, records, maxLocalReviews)) reloadSavedReviews()
       }).catch(showError)
     }
-    if (state?.phase !== next.phase && next.phase === 'reveal') tone(660)
     state = next
+    syncRoomGamePlugins()
+    if (stagePrivate) {
+      if (voiceClient.isJoined() || voiceClient.getState().joining) voiceClient.leave()
+      danmaku.clear()
+    }
     el('scoreboard-title').textContent = '记分板'
     el('room-title').textContent = next.room.title
     el('room-mode').textContent = [
@@ -1686,15 +2085,19 @@ function initApp() {
     ].filter(Boolean).join(' · ')
     button('room-settings').hidden = false
     button('copy-invite').hidden = false
+    painter.setViewportFit(next.minigame?.task === 'guess' ? 'contain' : 'cover')
     painter.setEnabled(next.canDraw)
-    updateTools(next.canDraw, next.canDraw && (next.host === user?.id || next.artist === user?.id))
-    button('export').hidden = next.room.mode === 'guess' && !['reveal', 'finished'].includes(next.phase)
-    button('submit-gallery').hidden = !next.canDraw
-    button('save-review').hidden = next.room.mode === 'guess' || !next.canDraw
-    button('toggle-host-draw').hidden = next.room.mode === 'guess' || next.host !== user?.id
+    const canClearBoard = isMinigame(next.room.mode) ? bundledGamePlugins[next.room.mode].canClearBoard
+      : next.host === user?.id || next.artist === user?.id
+    updateTools(next.canDraw, next.canDraw && canClearBoard)
+    button('export').hidden = (miniMode && next.minigame?.phase !== 'finished') ||
+      (next.room.mode === 'guess' && !['reveal', 'finished'].includes(next.phase))
+    button('submit-gallery').hidden = miniMode || !next.canDraw
+    button('save-review').hidden = miniMode || next.room.mode === 'guess' || !next.canDraw
+    button('toggle-host-draw').hidden = miniMode || next.room.mode === 'guess' || next.host !== user?.id
     button('toggle-host-draw').textContent = next.room.mode === 'host' ? '开放共画' : '仅房主画'
-    button('hint').hidden = next.room.mode !== 'guess' || next.hints === 'off' || next.phase !== 'drawing'
-    button('flower').hidden = next.phase !== 'drawing' || !next.artist || next.artist === user?.id
+    button('hint').hidden = !isGuessRoomMode(next.room.mode) || next.hints === 'off' || next.phase !== 'drawing'
+    button('flower').hidden = miniMode || next.phase !== 'drawing' || !next.artist || next.artist === user?.id
 
     const voteVis = roomRoundActions(next)
     const skipBtn = button('skip')
@@ -1724,7 +2127,7 @@ function initApp() {
     renderVoteBanner(next)
 
     const nextSelfMuted = isPlayerMuted(getSelfPlayer(next, user?.id))
-    if (nextSelfMuted && voiceClient.isJoined() && !voiceClient.isMuted()) {
+    if (nextSelfMuted && (voiceClient.isJoined() || voiceClient.getState().joining) && !voiceClient.isMuted()) {
       voiceClient.setMuted(true)
     }
     syncSelfMuteState()
@@ -1738,14 +2141,16 @@ function initApp() {
       showIslandNotice('你已被禁言，暂时无法发言或开麦')
     }
 
-    setRoundStatus(next.room.mode !== 'guess' ? (next.canDraw ? '用画笔开始创作' : '正在观看房主作画') :
+    setRoundStatus(minigameRoomStatus(next, user?.id) ?? (next.room.mode !== 'guess' ? (next.canDraw ? '用画笔开始创作' : '正在观看房主作画') :
       next.phase === 'lobby' ? '等待房主开始游戏' :
         next.phase === 'choosing' ? (next.choices ? '从候选题中选一个' : '画师正在选题') :
         next.phase === 'drawing' ? `第 ${next.round}/${next.rounds} 轮 · ${next.prompt ? '题目：' + next.prompt : '从聊天框猜答案'}` :
-          next.phase === 'reveal' ? `答案：${next.prompt ?? ''}` : '对局结束')
+          next.phase === 'reveal' ? `答案：${next.prompt ?? ''}` : '对局结束'))
     renderRoomPhase(next)
+    minigames.renderRoom(next, isOnlineRoomJoined())
+    if (miniMode) studioLayout.positionChatPanel()
     if (dialog('round-settings-dialog').open) renderRoundSettingsPlayers()
-    if (next.phase === 'reveal' && next.prompt && next.deadline && next.deadline > Date.now()) {
+    if (!miniMode && next.phase === 'reveal' && next.prompt && next.deadline && next.deadline > Date.now()) {
       const correctPlayers = next.reveal?.correctPlayers ?? next.players.filter(player => player.guessed)
       showRoundReveal('第 ' + next.round + '/' + next.rounds + ' 轮', next.reveal?.answer ?? next.prompt,
         correctPlayers.length ? '答对玩家：' + correctPlayers.map(player => player.name).join('、') : '本轮无人答对')
@@ -1755,6 +2160,8 @@ function initApp() {
     if (phaseChanged) {
       if (next.phase === 'drawing' && chatOpenedForPhase && !studioLayout.getChatPinned()) {
         setChatOpen(false)
+      } else if (hasMinigameRuntime(next.room.mode, 'guess') && next.minigame?.phase === 'finished' && !studioLayout.isEditingLayout()) {
+        setChatOpen(true, { forPhase: true })
       } else if (next.room.mode === 'guess' && !isChatOpen() && !studioLayout.isEditingLayout() &&
         ((next.phase === 'lobby' && next.host === user?.id) ||
           (next.phase === 'choosing' && next.choices?.length) ||
@@ -1785,7 +2192,7 @@ function initApp() {
         stealth.textContent = '隐身'
         description.append(stealth)
       }
-      const suffix = `${role ? `（${role}）` : ''}${next.room.mode === 'guess' ? ` · ${player.score} 分` : ''}`
+      const suffix = `${role ? `（${role}）` : ''}${isGuessRoomMode(next.room.mode) ? ` · ${player.score} 分` : ''}`
       if (suffix) description.append(document.createTextNode(suffix))
       row.append(description)
       if (user?.id !== player.id) {
@@ -1812,7 +2219,7 @@ function initApp() {
       }
       players.append(row)
     }
-    updateClock()
+    updateClock(liveUpdate)
   }
 
   function renderRoomPhase(next: RoomState) {
@@ -1874,23 +2281,34 @@ function initApp() {
 
   let lastClock = -1
   let lastClockTotal = -1
+  let lastCountdown = ''
 
   function renderClock(seconds: number, total = 0) {
     if (seconds === lastClock && total === lastClockTotal) return
     lastClock = seconds
     lastClockTotal = total
     const clock = el('clock')
-    clock.textContent = seconds < 0 ? '' : seconds + ' 秒'
+    if (clock.hidden !== (seconds < 0)) clock.hidden = seconds < 0
+    const text = seconds < 0 ? '' : `${seconds} 秒`
+    if (clock.textContent !== text) clock.textContent = text
     clock.classList.toggle('urgent', seconds >= 0 && seconds <= 10)
     showProgress(Math.max(0, seconds), total)
   }
 
-  function updateClock() {
+  function playCountdown(stage: string, seconds: number, audible: boolean) {
+    if (seconds <= 0 || seconds > 10) return
+    const key = `${stage}:${seconds}`
+    if (lastCountdown === key) return
+    lastCountdown = key
+    if (audible) audio.play('countdown')
+  }
+
+  function updateClock(audible = true) {
     if (view !== 'studio' || studioMode === 'replay') return
     if (studioMode === 'solo' && exercise) {
       if (!exercise.deadline) { renderClock(-1); return }
       const seconds = Math.max(0, Math.ceil((exercise.deadline - Date.now()) / 1000))
-      if (exercise.phase === 'drawing' && seconds !== lastClock && seconds > 0 && seconds <= 10) tone(260)
+      if (exercise.phase === 'drawing') playCountdown(`solo:${exercise.deadline}`, seconds, audible)
       renderClock(seconds, exercise.phase === 'drawing' ? exercise.roundSeconds : 5)
       if (seconds === 0) {
         if (exercise.phase === 'choosing') void loadExerciseChoices(exercise)
@@ -1901,8 +2319,18 @@ function initApp() {
     }
     if (!state?.deadline) { renderClock(-1); return }
     const seconds = Math.max(0, Math.ceil((state.deadline - Date.now()) / 1000))
+    const canPlay = audible && Boolean(roomConnection?.joined)
+    if (state.minigame) {
+      const { mode, phase, stepId } = state.minigame
+      const active = phase === 'drawing' || phase === 'guessing'
+      if (active) playCountdown(`${state.room.id}:${stepId}:${state.deadline}`, seconds, canPlay)
+      const rules = bundledGamePlugins[mode]
+      const duration = phase === 'drawing' ? rules.drawingSeconds : phase === 'guessing' && 'guessSeconds' in rules ? rules.guessSeconds : 0
+      renderClock(seconds, duration)
+      return
+    }
     if (state.phase === 'reveal' && seconds === 0) el('round-reveal').hidden = true
-    if (seconds !== lastClock && seconds <= 10 && seconds > 0 && state.phase === 'drawing') tone(260)
+    if (state.phase === 'drawing') playCountdown(`${state.room.id}:${state.round}:${state.deadline}`, seconds, canPlay)
     renderClock(seconds, state.phase === 'drawing' ? state.drawSeconds ?? 75 : 0)
   }
 
@@ -2064,6 +2492,7 @@ function initApp() {
       return
     }
     updateUser(result.user)
+    accountChanges?.postMessage(null)
     applyFavoriteBrush(result.user.favoriteBrush)
     const next = pendingLogin
     pendingLogin = undefined
@@ -2077,6 +2506,7 @@ function initApp() {
   bind('logout', async () => {
     await api('auth/logout', 'POST')
     updateUser(null)
+    accountChanges?.postMessage(null)
     dialog('account-dialog').close()
     lobby()
   })
@@ -2316,6 +2746,7 @@ function initApp() {
     const label = getWorkStatusLabel(item)
     badge.className = `status-badge ${item.featured ? 'is-featured' : Number(item.submitted) === 1 ? 'is-pending' : 'is-saved'}`
     badge.textContent = label
+    if (formalAccount()) titleRow.append(draftLibrary.reviewCheckbox(item.id, item.title))
     titleRow.append(title, badge)
 
     const sub = document.createElement('small')
@@ -2323,6 +2754,7 @@ function initApp() {
       new Date(item.createdAt).toLocaleDateString('zh-CN'),
       item.answer ? `题目：${item.answer}` : '自由绘画',
       `♥ ${item.likes ?? 0} · 👁 ${item.views ?? 0}`,
+      ...(formalAccount() && item.categoryId !== undefined ? [draftLibrary.categoryName(item.categoryId)] : []),
     ].join(' · ')
     info.append(titleRow, sub)
 
@@ -2339,6 +2771,9 @@ function initApp() {
         }).catch(showError)
       }),
     )
+    if (formalAccount() && item.categoryId !== undefined) {
+      acts.append(makeButton('移动分类', () => { void draftLibrary.editReview(item.id, item.categoryId ?? null) }, `移动「${item.title}」的分类`))
+    }
     if (!item.featured) {
       acts.append(makeButton('撤回', () => {
         if (!window.confirm(`确认删除作品「${item.title}」？删除后不可恢复。`)) return
@@ -2356,10 +2791,12 @@ function initApp() {
   function profileWorksQuery(offset = 0) {
     const query = new URLSearchParams('mine=1')
     const status = select('profile-works-status').value
+    const category = formalAccount() ? select('profile-works-category').value : ''
     const q = input('profile-works-search').value.trim()
     query.set('status', status)
     query.set('limit', '24')
     query.set('offset', String(offset))
+    if (category) query.set('categoryId', category)
     if (q) {
       query.set('q', q)
       query.set('searchFields', 'title-answer')
@@ -2376,12 +2813,15 @@ function initApp() {
     const count = el('profile-works-count')
     const more = button('profile-works-more')
     const retry = button('profile-works-retry')
-    const hasFilter = Boolean(input('profile-works-search').value.trim() || select('profile-works-status').value !== 'all')
+    const hasFilter = Boolean(input('profile-works-search').value.trim() || select('profile-works-status').value !== 'all'
+      || (formalAccount() && select('profile-works-category').value))
     button('profile-works-clear').hidden = !hasFilter
     if (reset) {
       profileWorksSnapshot = undefined
       profileWorksOffset = 0
+      draftLibrary.clearSelection('profile')
       list.replaceChildren()
+      draftLibrary.refreshReviewSelection()
       more.hidden = true
     }
     list.setAttribute('aria-busy', 'true')
@@ -2394,6 +2834,7 @@ function initApp() {
       const { reviews, total, hasMore } = await api<{ reviews: Review[]; total: number; hasMore: boolean }>(profileWorksQuery(profileWorksOffset))
       if (generation !== profileWorksRequest) return
       list.append(...reviews.map(renderProfileWork))
+      draftLibrary.refreshReviewSelection()
       profileWorksOffset += reviews.length
       profileWorksSnapshot = snapshot
       count.textContent = profileWorksOffset
@@ -2421,8 +2862,12 @@ function initApp() {
 
   const cancelProfileSearch = watchListSearch(input('profile-works-search'), () => {
     if (view === 'profile') void loadProfileWorks()
-  })
+  }, undefined, { before: () => draftLibrary.clearSelection('profile') })
   select('profile-works-status').addEventListener('change', () => {
+    cancelProfileSearch()
+    void loadProfileWorks()
+  })
+  select('profile-works-category').addEventListener('change', () => {
     cancelProfileSearch()
     void loadProfileWorks()
   })
@@ -2430,6 +2875,7 @@ function initApp() {
     cancelProfileSearch()
     input('profile-works-search').value = ''
     select('profile-works-status').value = 'all'
+    select('profile-works-category').value = ''
     input('profile-works-search').focus({ preventScroll: true })
     return loadProfileWorks()
   })
@@ -2443,6 +2889,11 @@ function initApp() {
     if (view === 'reviews') void replay.ensureReviews()
   }
 
+  function updateProfileCategories() {
+    profileWorksSnapshot = undefined
+    if (view === 'profile') void loadProfileWorks()
+  }
+
   async function showProfile(restore = false) {
     if (!user) {
       requireUser(() => { void showProfile().catch(showError) })
@@ -2451,6 +2902,11 @@ function initApp() {
     const accountId = user.id
     show('profile')
     setInvite()
+    const hasCloudLibrary = Boolean(formalAccount())
+    el('profile-stats').hidden = !hasCloudLibrary
+    if (hasCloudLibrary) void profileStats.load()
+    select('profile-works-category').hidden = !hasCloudLibrary
+    el('profile-library-actions').hidden = !hasCloudLibrary
     const brushSelect = select('profile-brush')
     if (!brushSelect.options.length) {
       for (const [k, label] of Object.entries(brushes)) {
@@ -2462,7 +2918,7 @@ function initApp() {
     }
     const [{ profile }] = await Promise.all([
       api<{ profile: UserProfile }>('profile'),
-      restore ? ensureProfileWorks() : loadProfileWorks(),
+      draftLibrary.loadCategories(!restore).catch(() => undefined).then(() => restore ? ensureProfileWorks() : loadProfileWorks()),
     ])
     if (view !== 'profile' || user?.id !== accountId) return
     el('profile-avatar').textContent = profile.avatarEmoji
@@ -2485,6 +2941,33 @@ function initApp() {
   bind('home-gallery', openGallery)
   bind('profile-link', showProfile)
   bind('profile-back', () => { show('lobby'); void loadHome().catch(() => undefined) })
+
+  async function refreshDrafts() {
+    const local = view === 'drafts' ? recoveryPanel.load() : undefined
+    await draftLibrary.loadCategories(true).catch(() => undefined)
+    if (view === 'drafts') await draftLibrary.loadDrafts()
+    await local
+  }
+
+  async function showDrafts() {
+    if (!formalAccount()) {
+      pendingLogin = () => {
+        if (formalAccount()) void showDrafts().catch(showError)
+        else feedback('请使用正式账号访问云草稿')
+      }
+      openAccount('login')
+      return
+    }
+    if (view !== 'drafts' && view !== 'studio') draftsReturn = view === 'profile' ? 'profile' : 'lobby'
+    show('drafts')
+    setInvite()
+    await refreshDrafts()
+  }
+
+  bind('home-drafts', showDrafts)
+  bind('profile-drafts', showDrafts)
+  bind('drafts-back', () => draftsReturn === 'profile' ? showProfile() : lobby())
+  bind('drafts-new', () => startDraftPractice('自由试画'))
   el('profile-form').addEventListener('submit', event => {
     event.preventDefault()
     void api<{ user?: User; profile: UserProfile }>('profile', 'POST', {
@@ -2523,6 +3006,7 @@ function initApp() {
     await replay.loadReviews()
   }
   bind('home-history', showHistory)
+  bind('reviews-back', () => lobby())
 
   async function showAdmin() {
     if (user?.role !== 'admin') { feedback('此账号没有管理员权限'); return }
@@ -2567,6 +3051,7 @@ function initApp() {
   }
 
   bind('admin-link', openAdminEntry)
+  bind('admin-back', () => lobby())
   bind('first-run-admin', openAdminEntry)
 
   bind('refresh-rooms', loadRooms)
@@ -2607,6 +3092,7 @@ function initApp() {
   }
 
   let editingRoom: string | undefined
+  let editingRoomMode: RoomConfig['mode'] | undefined
   let roomPresets: RoomPreset[] = []
 
   function roomField(name: string) {
@@ -2614,12 +3100,36 @@ function initApp() {
   }
 
   function updateRoomFields() {
-    const guess = roomField('mode').value === 'guess'
+    const mode = roomField('mode').value
+    const miniMode = isMinigame(mode)
+    const classic = mode === 'guess'
+    const guess = isGuessRoomMode(mode)
     const source = roomField('wordSource').value
-    el<HTMLFieldSetElement>('guess-fields').hidden = !guess
-    el('private-word-field').hidden = source === 'default'
-    roomField('category').disabled = source === 'private'
-    roomField('privateWords').disabled = source === 'default'
+    const capacity = roomField('capacity') as HTMLInputElement
+    const game = miniMode ? bundledGamePlugins[mode] : undefined
+    const minimum = game?.minPlayers ?? 2
+    const maximum = game?.maxPlayers ?? 8
+    const fixedCapacity = minimum === maximum
+    capacity.min = String(minimum)
+    capacity.max = String(maximum)
+    capacity.disabled = fixedCapacity
+    if (fixedCapacity || Number(capacity.value) < minimum) capacity.value = String(minimum)
+    else if (Number(capacity.value) > maximum) capacity.value = String(maximum)
+    el('room-capacity-note').textContent = fixedCapacity ? `固定 ${minimum} 人` : `${minimum}–${maximum} 人`
+    el('room-mode-note').hidden = !miniMode
+    const unavailable = !minigames.allowsNewRoom(mode)
+    el('room-mode-note').textContent = unavailable ? '该小游戏已停用。' : game?.description ?? ''
+    button('room-submit').disabled = unavailable && mode !== editingRoomMode
+    el('room-rule-heading').textContent = guess ? '猜画规则' : '题库'
+    el<HTMLFieldSetElement>('guess-fields').hidden = !guess && !miniMode
+    el('room-artist-option').hidden = !classic
+    el('room-hint-option').hidden = !guess
+    el('room-rounds-option').hidden = !guess
+    el('room-seconds-option').hidden = !classic
+    el('room-word-source-option').hidden = !guess
+    el('private-word-field').hidden = !guess || source === 'default'
+    roomField('category').disabled = guess && source === 'private'
+    roomField('privateWords').disabled = !guess || source === 'default'
   }
 
   function parsePrivateWords(text: string) {
@@ -2631,20 +3141,23 @@ function initApp() {
 
   function readRoomConfig(fields: FormData): RoomConfig & { password?: string } {
     const values = Object.fromEntries(fields)
-    const privateWords = parsePrivateWords(String(values.privateWords ?? ''))
+    const mode = values.mode as RoomConfig['mode']
+    const guess = isGuessRoomMode(mode)
+    const game = isMinigame(mode) ? bundledGamePlugins[mode] : undefined
+    const privateWords = guess ? parsePrivateWords(String(values.privateWords ?? '')) : []
     const password = String(values.password ?? '')
     return {
       title: String(values.title),
-      mode: values.mode as RoomConfig['mode'],
+      mode,
       visibility: values.visibility as RoomConfig['visibility'],
-      capacity: Number(values.capacity),
-      rounds: Number(values.rounds),
-      seconds: Number(values.seconds),
+      capacity: game && game.minPlayers === game.maxPlayers ? game.minPlayers : Number(values.capacity),
+      rounds: isMinigame(mode) && !guess ? 1 : Number(values.rounds),
+      seconds: game?.drawingSeconds ?? Number(values.seconds),
       category: String(values.category ?? '全部'),
       chooseWord: true,
-      artistOrder: values.artistOrder as RoomConfig['artistOrder'],
+      artistOrder: isMinigame(mode) ? 'rotate' : values.artistOrder as RoomConfig['artistOrder'],
       hints: values.hints as RoomConfig['hints'],
-      wordSource: values.wordSource as RoomConfig['wordSource'],
+      wordSource: !isMinigame(mode) || guess ? values.wordSource as RoomConfig['wordSource'] : 'default',
       privateWords,
       ...(password || values.clearPassword ? { password } : {}),
     }
@@ -2683,9 +3196,40 @@ function initApp() {
     button('preset-delete').disabled = !selected
   }
 
-  async function openRoomForm(room?: string) {
-    const config = room ? (await api<{ config: RoomEditableConfig }>('rooms/' + room + '/config')).config : undefined
+  function updateRoomModeAvailability() {
+    for (const option of select('room-mode-select').options) {
+      const available = minigames.allowsNewRoom(option.value)
+      const disabled = !available && option.value !== editingRoomMode
+      if (option.disabled !== disabled) option.disabled = disabled
+      const label = modeLabels[option.value as RoomConfig['mode']]
+      const text = available ? label : `${label} · 已停用`
+      if (option.text !== text) option.text = text
+    }
+  }
+
+  async function refreshRoomCatalog() {
+    await minigames.refreshCatalog()
+    if (dialog('create-dialog').open) {
+      updateRoomModeAvailability()
+      updateRoomFields()
+    }
+  }
+
+  function refreshVisibleRoomCatalog() {
+    if (!document.hidden && (view === 'lobby' || dialog('create-dialog').open)) void refreshRoomCatalog()
+  }
+  window.setInterval(refreshVisibleRoomCatalog, 30_000)
+  document.addEventListener('visibilitychange', refreshVisibleRoomCatalog)
+
+  async function openRoomForm(room?: string, selectedMode?: MinigameMode) {
+    const [config] = await Promise.all([
+      room ? api<{ config: RoomEditableConfig }>('rooms/' + room + '/config').then(result => result.config) : undefined,
+      minigames.refreshCatalog(),
+    ])
+    if (selectedMode && !minigames.allowsNewRoom(selectedMode)) throw new Error('该游戏已停用')
     editingRoom = room
+    editingRoomMode = config?.mode
+    updateRoomModeAvailability()
     form('create-form').reset()
     el<HTMLDetailsElement>('room-advanced').open = Boolean(room)
     el('room-form-heading').textContent = room ? '画室设置' : '创建画室'
@@ -2695,7 +3239,8 @@ function initApp() {
     el('room-presets').hidden = !canUsePresets
     if (config) fillRoomConfig(config)
     else {
-      roomField('title').value = (user?.name ?? '我的') + '的画室'
+      if (selectedMode) roomField('mode').value = selectedMode
+      roomField('title').value = selectedMode ? `${user?.name ?? '我'}的${modeLabels[selectedMode]}` : (user?.name ?? '我的') + '的画室'
       updateRoomFields()
     }
     dialog('create-dialog').showModal()
@@ -2713,6 +3258,9 @@ function initApp() {
 
   function roomRoundActions(room: RoomState): RoomVoteVisibility {
     const existing = getRoomVoteButtonVisibility(room, user?.id)
+    if (isMinigame(room.room.mode)) {
+      return { ...existing, end: Boolean(canModerateRoom(room) && room.minigame && room.minigame.phase !== 'finished') }
+    }
     if (!canModerateRoom(room) || room.room.mode !== 'guess') return existing
     const { phase } = room
     return {
@@ -2874,7 +3422,11 @@ function initApp() {
   select('preset-select').addEventListener('change', updatePresetSelection)
   bind('preset-apply', () => {
     const preset = roomPresets.find(entry => String(entry.id) === select('preset-select').value)
-    if (preset) fillRoomConfig(preset.config)
+    if (!preset) return
+    if ([...select('room-mode-select').options].some(option => option.value === preset.config.mode && option.disabled)) {
+      throw new Error('预设中的游戏已停用')
+    }
+    fillRoomConfig(preset.config)
   })
   bind('preset-save', async () => {
     const name = input('preset-name').value.trim()
@@ -2926,21 +3478,102 @@ function initApp() {
     }
   })
 
-  bind('practice-link', () => { setInvite(); setupStudio('practice', '自由试画') })
+  bind('practice-link', () => startDraftPractice('自由试画'))
   const leaveDialog = dialog('leave-studio-dialog')
+  const conflictDialog = dialog('draft-conflict')
   let pendingStudioExit: (() => void) | undefined
+  let leavingWithDraft = false
+  let leavingWithLocalReview = false
+  let resolvingDraft = false
+
+  function syncDraftLeave(status = draftSync.state()) {
+    const keep = button('leave-keep-draft')
+    const keepLocal = button('leave-keep-local')
+    const exportLocal = button('leave-export-local')
+    const output = el('leave-draft-status')
+    const hasDraft = isPracticeOpen() && Boolean(formalAccount() && (status.draft || status.dirty))
+    keep.hidden = !hasDraft
+    const saving = leavingWithDraft || leavingWithLocalReview
+    button('leave-stay').disabled = saving
+    keep.disabled = saving || (status.phase === 'offline' && status.dirty)
+    keepLocal.hidden = !hasDraft || status.local !== 'saved'
+    keepLocal.disabled = saving
+    exportLocal.hidden = !hasDraft || status.local !== 'error' || !painter.localMarkCount()
+    button('leave-discard').disabled = saving || status.phase === 'syncing'
+    button('leave-save').disabled = saving || !painter.localMarkCount()
+    const text = hasDraft && status.local === 'error' ? '本机保存失败。可以导出画板，或继续等待云端同步。'
+      : hasDraft && status.phase === 'syncing' ? '正在确认已提交的更改。离开不会撤销已经同步的版本。'
+      : hasDraft && status.phase === 'offline' && status.dirty
+      ? status.local === 'saved' ? '可先离开，稍后从草稿页恢复。' : '当前离线。可以保存为本机复盘，或继续编辑。'
+      : hasDraft && status.phase === 'error' ? status.message ?? '同步未完成，请重试或保存本机复盘。'
+        : hasDraft && status.phase === 'conflict' ? '请先选择使用云端版本或保留为副本。' : ''
+    output.textContent = text
+    output.hidden = !text
+  }
+
+  function openDraftConflict() {
+    const status = draftSync.state()
+    if (status.phase !== 'conflict') return
+    painter.finishActiveStroke()
+    el('draft-conflict-message').textContent = status.missing
+      ? '云端草稿已删除。当前画布还在，可以另存为新草稿。'
+      : '这份草稿已在其他位置更新。使用云端版本会替换当前画布，另存会保留当前画布。'
+    button('draft-conflict-cloud').hidden = Boolean(status.missing)
+    if (!conflictDialog.open) conflictDialog.showModal()
+  }
+
+  async function resolveDraftConflict(useCloud: boolean) {
+    if (resolvingDraft) return
+    resolvingDraft = true
+    for (const id of ['draft-conflict-cloud', 'draft-conflict-copy', 'draft-conflict-cancel']) button(id).disabled = true
+    el('draft-conflict-message').textContent = useCloud ? '正在读取云端版本…' : '正在保存副本…'
+    try {
+      if (await draftSync.resolve(useCloud)) {
+        conflictDialog.close()
+        showIslandNotice(useCloud ? '已载入云端版本' : '已另存为云草稿')
+        if (leaveDialog.open && pendingStudioExit && !draftSync.state().dirty) leaveDialog.close('leave')
+      } else {
+        const status = draftSync.state()
+        el('draft-conflict-message').textContent = !navigator.onLine
+          ? status.local === 'saved' ? '当前离线。笔迹已保存到本机。' : '当前离线。笔迹仍保留在当前页面。'
+          : status.message ?? '操作失败，请重试。'
+        button('draft-conflict-cloud').hidden = Boolean(status.missing)
+      }
+    } finally {
+      resolvingDraft = false
+      for (const id of ['draft-conflict-cloud', 'draft-conflict-copy', 'draft-conflict-cancel']) button(id).disabled = false
+    }
+  }
+  bind('draft-conflict-cloud', () => resolveDraftConflict(true))
+  bind('draft-conflict-copy', () => resolveDraftConflict(false))
+  bind('draft-conflict-cancel', () => conflictDialog.close())
+  conflictDialog.addEventListener('cancel', event => { if (resolvingDraft) event.preventDefault() })
+  bind('draft-sync-action', async () => {
+    if (canvasPointerActive) return
+    if (draftSync.state().phase === 'conflict') openDraftConflict()
+    else if (!await draftSync.flush() && draftSync.state().phase === 'conflict') openDraftConflict()
+  })
+  window.addEventListener('online', draftSync.networkChanged)
+  window.addEventListener('offline', draftSync.networkChanged)
 
   function requestStudioLeave(exit: () => void) {
-    if (leaveDialog.open) return
+    if (pendingStudioExit) return
     const practice = studioMode === 'practice'
-    painter.finishActiveStroke()
     pendingStudioExit = exit
+    draftSync.pause(true)
+    painter.finishActiveStroke()
+    draftSync.persistLocal()
     leaveDialog.returnValue = ''
-    button('leave-discard').textContent = practice ? '不保存并离开' : '确认离开'
+    button('leave-discard').textContent = practice
+      ? draftSync.state().dirty ? '放弃未同步更改并离开' : '不保存并离开' : '确认离开'
     button('leave-save').hidden = !practice
-    button('leave-save').disabled = practice && !painter.localMarkCount()
+    button('leave-save').textContent = '保存本机复盘并离开'
     el('leave-studio-description').textContent = practice ? '可将当前笔迹保存为本机复盘。'
       : studioMode === 'online' ? '离开后将退出当前画室。' : '离开后会结束当前练习。'
+    if (practice && draftPracticeTitle && !draftCloudLocked && formalAccount()) {
+      el('leave-studio-description').textContent = '可以保留草稿或保存本机复盘。云端已有的草稿会保留。'
+    }
+    syncDraftLeave()
     leaveDialog.showModal()
   }
 
@@ -2948,11 +3581,48 @@ function initApp() {
     const exit = pendingStudioExit
     pendingStudioExit = undefined
     if (leaveDialog.returnValue === 'leave' && (view === 'studio' || isPracticeOpen())) exit?.()
+    else draftSync.pause(canvasPointerActive)
+  })
+  leaveDialog.addEventListener('cancel', event => { if (leavingWithDraft || leavingWithLocalReview) event.preventDefault() })
+  bind('leave-keep-local', () => {
+    if (pendingStudioExit && draftSync.state().local === 'saved') leaveDialog.close('leave')
+  })
+  bind('leave-export-local', () => painter.exportPng('paper'))
+  bind('leave-discard', async () => {
+    if (!pendingStudioExit || leavingWithDraft || leavingWithLocalReview || draftSync.state().phase === 'syncing') return
+    const exit = pendingStudioExit
+    leavingWithDraft = true
+    syncDraftLeave()
+    try {
+      if (!await draftSync.discard()) throw new Error('无法移除本机草稿，请重试或保留本机草稿离开')
+      if (leaveDialog.open && pendingStudioExit === exit) leaveDialog.close('leave')
+    } finally {
+      leavingWithDraft = false
+      if (leaveDialog.open) syncDraftLeave()
+    }
+  })
+  bind('leave-keep-draft', async () => {
+    if (!pendingStudioExit || leavingWithDraft) return
+    if (draftSync.state().phase === 'conflict') { openDraftConflict(); return }
+    const exit = pendingStudioExit
+    leavingWithDraft = true
+    syncDraftLeave()
+    try {
+      if (await draftSync.flush()) {
+        if (leaveDialog.open && pendingStudioExit === exit) leaveDialog.close('leave')
+      } else if (leaveDialog.open && pendingStudioExit === exit && draftSync.state().phase === 'conflict') {
+        openDraftConflict()
+      }
+    } finally {
+      leavingWithDraft = false
+      if (leaveDialog.open) syncDraftLeave()
+    }
   })
   bind('leave-save', async () => {
+    if (leavingWithLocalReview || leavingWithDraft) return
     const exit = pendingStudioExit
-    const save = button('leave-save')
-    save.disabled = true
+    leavingWithLocalReview = true
+    syncDraftLeave()
     try {
       const { saveLocalReview } = await import('./local-boards.js')
       if (pendingStudioExit !== exit || !leaveDialog.open || !isPracticeOpen()) return
@@ -2962,7 +3632,8 @@ function initApp() {
       reloadSavedReviews()
       leaveDialog.close('leave')
     } finally {
-      if (pendingStudioExit === exit && leaveDialog.open) save.disabled = !painter.localMarkCount()
+      leavingWithLocalReview = false
+      if (leaveDialog.open) syncDraftLeave()
     }
   })
   bind('leave', () => {
@@ -2986,31 +3657,44 @@ function initApp() {
       else if (target === 'reviews') void replay.ensureReviews()?.catch(showError)
       else void loadRooms().catch(showError)
     } else {
-      requestStudioLeave(() => lobby(true))
+      requestStudioLeave(() => {
+        if (isPracticeOpen() && parseHashRoute(studioOriginHash) === 'drafts' && formalAccount()) void showDrafts().catch(showError)
+        else lobby(true)
+      })
     }
   })
 
-  async function copyInviteLink() {
-    if (!roomConnection) return
+  async function copyInviteLink(fallback?: HTMLInputElement): Promise<boolean> {
+    const room = roomConnection
+    if (!room) return false
     const inviteUrl = new URL(location.href)
-    inviteUrl.searchParams.set('room', roomConnection.room)
+    inviteUrl.searchParams.set('room', room.room)
     inviteUrl.hash = ''
     const href = inviteUrl.toString()
     if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(href)
-      showIslandNotice('邀请链接已复制')
-    } else {
-      const link = document.createElement('input')
-      link.value = href
-      link.readOnly = true
+      try {
+        await navigator.clipboard.writeText(href)
+        if (!fallback) showIslandNotice('邀请链接已复制')
+        return true
+      } catch (error) {
+        if (!fallback) throw error
+      }
+    }
+    if (roomConnection !== room || (fallback && !fallback.closest('dialog')?.open)) return false
+    const link = fallback ?? document.createElement('input')
+    link.value = href
+    link.readOnly = true
+    link.hidden = false
+    if (!fallback) {
       el('connection').replaceChildren(link)
       el('connection').hidden = false
-      link.select()
     }
+    link.select()
+    return false
   }
 
-  bind('invite', copyInviteLink)
-  bind('copy-invite', copyInviteLink)
+  bind('invite', async () => { await copyInviteLink() })
+  bind('copy-invite', async () => { await copyInviteLink() })
 
   bind('voice-join', () => {
     requireUser(() => {
@@ -3022,6 +3706,7 @@ function initApp() {
         showIslandNotice('你已被禁言，暂时无法加入语音')
         return
       }
+      if (privateMinigameStage(state)) return
       void voiceClient.join(user.id).then(() => {
         if (isSelfRoomMuted() && voiceClient.isJoined() && !voiceClient.isMuted()) {
           voiceClient.setMuted(true)
@@ -3091,6 +3776,7 @@ function initApp() {
       form('chat-form').reset()
       return
     }
+    if (privateMinigameStage(state)) return
     if (isSelfRoomMuted()) {
       showIslandNotice('你已被禁言，暂时无法发言或猜词')
       return
@@ -3253,6 +3939,7 @@ function initApp() {
   function chooseExerciseWord(active: Exercise, word: string) {
     if (exercise !== active || active.phase !== 'choosing' || active.choiceRequest || !active.choices.includes(word)) return
     active.phase = 'drawing'
+    audio.play('round-start')
     active.answer = word
     active.roundSeconds = active.seconds
     active.deadline = active.roundSeconds ? Date.now() + active.roundSeconds * 1000 : 0
@@ -3313,6 +4000,7 @@ function initApp() {
     painter.finishActiveStroke()
     captureExercise()
     exercise.phase = 'reveal'
+    audio.play('reveal')
     exercise.deadline = Date.now() + 5000
     painter.setEnabled(false)
     updateTools(false, false)
@@ -3362,16 +4050,20 @@ function initApp() {
     return loadExerciseChoices(exercise)
   })
 
+  let displayedZoom = 100
   canvas.addEventListener('zoomchange', event => {
-    const zoom = (event as CustomEvent<{ zoom: number }>).detail.zoom
-    el('studio-grid').classList.toggle('is-zoomed', zoom > 1.001)
-    const pct = Math.round(zoom * 100) + '%'
+    const zoom = Math.round((event as CustomEvent<{ zoom: number }>).detail.zoom * 100)
+    if (zoom === displayedZoom) return
+    displayedZoom = zoom
+    el('studio-grid').classList.toggle('is-zoomed', zoom > 100)
+    const pct = zoom + '%'
     const badge = button('zoom-badge')
-    badge.hidden = zoom <= 1.01
+    const reset = button('zoom-reset')
+    badge.hidden = zoom <= 100
     badge.textContent = pct
-    button('zoom-reset').textContent = pct
-    button('zoom-out').disabled = zoom <= 1.001
-    button('zoom-in').disabled = zoom >= 3.999
+    reset.textContent = pct
+    button('zoom-out').disabled = zoom <= 100
+    button('zoom-in').disabled = zoom >= 400
   })
   select('guides').addEventListener('change', () => {
     painter.setGuide(select('guides').value as 'none' | 'thirds' | 'symmetry' | 'perspective')
@@ -3456,6 +4148,8 @@ function initApp() {
       if (button('nav-toggle').getAttribute('aria-expanded') === 'true') {
         setNavigation(false)
         button('nav-toggle').focus()
+      } else if (view === 'studio' && studioLayout.exitImmersion()) {
+        event.preventDefault()
       } else if (studioLayout.isDrawerOpen()) {
         studioLayout.closeDrawer(true)
       } else if (view === 'studio' && isChatOpen()) {
@@ -3548,7 +4242,11 @@ function initApp() {
     writePreference('moew-wake-lock', input('wake-lock').checked ? 'on' : 'off')
     void updateWakeLock()
   })
-  document.addEventListener('visibilitychange', () => { void updateWakeLock() })
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) preserveBackgroundDraft()
+    void updateWakeLock()
+  })
+  window.addEventListener('pagehide', preserveBackgroundDraft)
 
   function reducedMotion() {
     return input('reduce-motion').checked || matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -3590,6 +4288,7 @@ function initApp() {
   bind('settings-logout-btn', async () => {
     await api('auth/logout', 'POST')
     updateUser(null)
+    accountChanges?.postMessage(null)
     feedback('已退出登录')
   })
   bind('settings-back', () => {
@@ -3610,6 +4309,7 @@ function initApp() {
   })
   submit('password-form', async fields => {
     await api('user/change-password', 'POST', Object.fromEntries(fields))
+    accountChanges?.postMessage(null)
     form('password-form').reset()
     feedback('密码已更换，旧登录会话已失效')
   })
@@ -3629,16 +4329,24 @@ function initApp() {
     painter.setPaperColor(paperControl.value)
     syncPaperControls()
   })
-  paperControl.addEventListener('change', () => writePreference('moew-board-paper-color', painter.getPaperColor()))
+  function savePaperChange() {
+    const color = painter.getPaperColor()
+    if (draftPracticeTitle && isPracticeOpen()) {
+      if (color !== draftPaper) {
+        draftPaper = color
+        draftSync.noteEdit()
+      }
+    } else writePreference('moew-board-paper-color', color)
+  }
+  paperControl.addEventListener('change', () => {
+    painter.setPaperColor(paperControl.value)
+    syncPaperControls()
+    savePaperChange()
+  })
   input('dark-paper').addEventListener('change', () => {
     painter.setDarkPaper(input('dark-paper').checked)
-    writePreference('moew-board-paper-color', painter.getPaperColor())
+    savePaperChange()
     syncPaperControls()
-  })
-
-  input('settings-sound').checked = soundEnabled
-  input('settings-sound').addEventListener('change', () => {
-    setSoundEnabled(input('settings-sound').checked)
   })
 
   function navigateToRoute(target: HashRoute, confirmed = false) {
@@ -3652,6 +4360,7 @@ function initApp() {
       case 'lobby': lobby(confirmed); break
       case 'gallery': void openGallery().catch(showError); break
       case 'profile': void showProfile().catch(showError); break
+      case 'drafts': void showDrafts().catch(showError); break
       case 'reviews': void showHistory().catch(showError); break
       case 'leaderboard': void showLeaderboard().catch(showError); break
       case 'settings': void openPreferences().catch(showError); break
@@ -3673,12 +4382,14 @@ function initApp() {
     navigateToRoute(target)
   })
 
-  initAudio()
   window.setInterval(updateClock, 200)
   window.setInterval(() => { if (view === 'lobby' && !document.hidden) void loadRooms().catch(() => undefined) }, 15_000)
   startArt()
 
-  const initialAccount = api<{ user: User | null }>('me').then(result => {
+  async function restoreInitialAccount() {
+    const before = user
+    const result = await api<{ user: User | null }>('me')
+    if (user !== before) return false
     updateUser(result.user)
     applyFavoriteBrush(result.user?.favoriteBrush)
     const invite = new URL(location.href).searchParams.get('room')?.trim().toUpperCase()
@@ -3700,8 +4411,14 @@ function initApp() {
       return false
     }
     return true
-  })
+  }
 
+  const initialAccount = restoreInitialAccount().catch(error => {
+    window.addEventListener('online', () => {
+      if (!user) void restoreInitialAccount().catch(showError)
+    }, { once: true })
+    throw error
+  })
   void Promise.all([initialAccount, refreshAdminSetup()]).then(([plainLobby, status]) => {
     if (plainLobby && status.available && status.requiresToken === false && user?.role !== 'admin'
       && view === 'lobby' && !roomConnection && !document.querySelector('dialog[open]')) {
@@ -3709,6 +4426,7 @@ function initApp() {
     }
   }).catch(showError)
   void Promise.all([loadRooms(), loadHome()]).catch(showError)
+  void publicStats.load()
 
   dialog('setup-dialog').addEventListener('close', () => form('setup-form').reset())
   submit('setup-form', async fields => {
@@ -3734,6 +4452,7 @@ function initApp() {
     }
     adminSetup = { initialized: true, available: false, requiresToken: false }
     updateUser(result.user)
+    accountChanges?.postMessage(null)
     form('setup-form').reset()
     if (setupDialog.open) {
       setupDialog.close()

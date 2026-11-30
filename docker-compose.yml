@@ -10,6 +10,9 @@ services:
       ADMIN_SETUP_TOKEN: "${ADMIN_SETUP_TOKEN:-}"
       PUBLIC_ORIGIN: "${PUBLIC_ORIGIN:-}"
       TRUST_PROXY_HOPS: "${TRUST_PROXY_HOPS:-0}"
+      DB_PATH: "${COMPOSE_DB_PATH:-/app/data/moewdoodle-web.sqlite}"
+      MOEW_AI_OPENAI_KEY: "${MOEW_AI_OPENAI_KEY:-}"
+      MOEW_AI_OPENAI_MODEL: "${MOEW_AI_OPENAI_MODEL:-}"
     volumes:
       - web_data:/app/data
     restart: unless-stopped

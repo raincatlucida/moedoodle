@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { createHost, provisionAdmin } from './app.js'
 
 function localAdminSetup(bindAddress: string) {
@@ -35,9 +35,18 @@ if (process.argv[2] === 'import-legacy') {
     throw new Error('TRUST_PROXY_HOPS 必须是 0 到 4 之间的整数')
   }
   const bindAddress = process.env.HOST || '127.0.0.1'
+  let updateMarker = process.env.MOEW_UPDATE_HOLD_FILE
   const host = createHost({
     database, site: 'dist/site', publicOrigin: process.env.PUBLIC_ORIGIN || undefined, trustProxyHops,
     setupToken: process.env.ADMIN_SETUP_TOKEN, localAdminSetup: localAdminSetup(bindAddress),
+    updatePending: () => {
+      if (!updateMarker) return false
+      try { statSync(updateMarker) }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') updateMarker = undefined
+      }
+      return updateMarker !== undefined
+    },
   })
   let stopping = false
   const stop = () => {

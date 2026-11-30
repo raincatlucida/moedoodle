@@ -4,7 +4,8 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [release/windows/**, .github/workflows/windows-release.yml]
+    tags: ['v*']
+    paths: [release/windows/**, scripts/restore-backup.mjs, .github/workflows/windows-release.yml]
 
 permissions:
   contents: read
@@ -17,19 +18,23 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          ref: refs/tags/v1.0.0
-          path: windows-source
-          persist-credentials: false
       - name: Build the portable ZIP
-        run: ./release/windows/build.ps1 -Source windows-source -OutputDir release-output
+        id: package
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+              throw "Tag $env:GITHUB_REF_NAME does not match package version $version"
+          }
+          ./release/windows/build.ps1 -Source . -OutputDir release-output
+          "name=moedoodle-v$version-win" >> $env:GITHUB_OUTPUT
       - name: Run from the extracted ZIP on Windows
+        env:
+          ZIP_NAME: ${{ steps.package.outputs.name }}
         run: |
           $ErrorActionPreference = 'Stop'
           $fixture = Join-Path $env:RUNNER_TEMP 'Moedoodle Windows Smoke'
-          Expand-Archive -Path release-output/moedoodle-v1.0.0-win.zip -DestinationPath $fixture
-          $app = Join-Path $fixture 'moedoodle-v1.0.0-win'
+          Expand-Archive -Path "release-output/${env:ZIP_NAME}.zip" -DestinationPath $fixture
+          $app = Join-Path $fixture $env:ZIP_NAME
           $start = Join-Path $app 'Start.cmd'
           $env:MOEWDOODLE_PORT = '55410'
           $env:MOEWDOODLE_NO_BROWSER = '1'
@@ -82,9 +87,24 @@ jobs:
           } finally {
               Stop-Fixture $worker
           }
+          $restored = Join-Path $app 'data/restored fixture.sqlite'
+          & (Join-Path $app 'runtime/node.exe') (Join-Path $app 'restore-backup.mjs') --source (Join-Path $app 'data/moewdoodle-web.sqlite') --output $restored
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path $restored)) { throw 'Portable SQLite restore failed' }
+          $env:MOEWDOODLE_DB_PATH = $restored
+          $worker = Start-Fixture
+          try {
+              $restoredSetup = Wait-For-Setup $worker
+              if (!$restoredSetup.initialized) { throw 'Restored admin account was not found' }
+              $session = @{username='package-smoke'; password='fixture-only-password'} | ConvertTo-Json
+              $login = Invoke-RestMethod "$origin/api/auth/login" -Method Post -ContentType 'application/json' -Headers @{Origin=$origin} -Body $session
+              if ($login.user.role -ne 'admin') { throw 'Restored admin could not sign in' }
+          } finally {
+              Stop-Fixture $worker
+              Remove-Item Env:MOEWDOODLE_DB_PATH
+          }
       - uses: actions/upload-artifact@v7
         with:
-          name: moedoodle-v1.0.0-win
-          path: release-output/moedoodle-v1.0.0-win.zip
+          name: ${{ steps.package.outputs.name }}
+          path: release-output/${{ steps.package.outputs.name }}.zip
           compression-level: 0
           if-no-files-found: error

@@ -5,10 +5,14 @@ export type VoiceClientCommand = Extract<
   { type: 'voice-join' | 'voice-leave' | 'voice-mute' | 'voice-speaking' | 'voice-signal' }
 >
 
+export type VoiceMode = 'continuous' | 'push-to-talk'
+
 export interface VoiceClientState {
   joined: boolean
   joining: boolean
   muted: boolean
+  mode: VoiceMode
+  transmitting: boolean
   speaking: boolean
   selfId: string | null
   members: VoiceMember[]
@@ -19,6 +23,7 @@ export interface RoomVoiceClientOptions {
   onStateChange?: (state: VoiceClientState) => void
   onError?: (error: Error) => void
   iceServers?: RTCIceServer[]
+  mode?: VoiceMode
 }
 
 interface PeerEntry {
@@ -72,11 +77,15 @@ export class RoomVoiceClient {
   private joined = false
   private joining = false
   private muted = false
+  private mode: VoiceMode
+  private holdActive = false
   private speaking = false
   private destroyed = false
   private joinGeneration = 0
 
-  constructor(private readonly options: RoomVoiceClientOptions) {}
+  constructor(private readonly options: RoomVoiceClientOptions) {
+    this.mode = options.mode ?? 'continuous'
+  }
 
   isJoined(): boolean {
     return this.joined
@@ -91,6 +100,8 @@ export class RoomVoiceClient {
       joined: this.joined,
       joining: this.joining,
       muted: this.muted,
+      mode: this.mode,
+      transmitting: this.joined && !this.transmissionMuted(),
       speaking: this.speaking,
       selfId: this.selfId,
       members: this.members.map(member => ({ ...member })),
@@ -103,6 +114,7 @@ export class RoomVoiceClient {
     this.joining = true
     this.selfId = selfId
     this.muted = false
+    this.holdActive = false
     this.speaking = false
     this.emitState()
 
@@ -131,13 +143,13 @@ export class RoomVoiceClient {
 
       this.localStream = stream
       for (const track of stream.getAudioTracks()) {
-        track.enabled = !this.muted
+        track.enabled = !this.transmissionMuted()
       }
       this.joining = false
       this.joined = true
       this.startSpeakingMonitor(stream)
       this.safeSend({ type: 'voice-join' })
-      if (this.muted) {
+      if (this.transmissionMuted()) {
         this.safeSend({ type: 'voice-mute', muted: true })
       }
       this.reconcilePeers()
@@ -151,6 +163,7 @@ export class RoomVoiceClient {
       this.joined = false
       this.selfId = null
       this.muted = false
+      this.holdActive = false
       this.speaking = false
       this.stopSpeakingMonitor()
       this.stopLocalStream()
@@ -167,6 +180,7 @@ export class RoomVoiceClient {
     this.joined = false
     this.selfId = null
     this.muted = false
+    this.holdActive = false
     this.speaking = false
     this.stopSpeakingMonitor()
     this.stopLocalStream()
@@ -178,8 +192,35 @@ export class RoomVoiceClient {
   }
 
   setMuted(muted: boolean): void {
+    if (this.muted === muted) return
+    const previouslyMuted = this.transmissionMuted()
     this.muted = muted
-    if (this.localStream) {
+    if (muted) this.holdActive = false
+    this.syncTransmission(previouslyMuted)
+  }
+
+  setMode(mode: VoiceMode): void {
+    if (this.mode === mode) return
+    const previouslyMuted = this.transmissionMuted()
+    this.mode = mode
+    this.holdActive = false
+    this.syncTransmission(previouslyMuted)
+  }
+
+  setTalkHeld(held: boolean): void {
+    if (this.holdActive === held || (held && (!this.joined || this.muted || this.mode !== 'push-to-talk'))) return
+    const previouslyMuted = this.transmissionMuted()
+    this.holdActive = held
+    this.syncTransmission(previouslyMuted)
+  }
+
+  private transmissionMuted() {
+    return this.muted || (this.mode === 'push-to-talk' && !this.holdActive)
+  }
+
+  private syncTransmission(previouslyMuted: boolean): void {
+    const muted = this.transmissionMuted()
+    if (this.localStream && previouslyMuted !== muted) {
       for (const track of this.localStream.getAudioTracks()) {
         track.enabled = !muted
       }
@@ -190,7 +231,7 @@ export class RoomVoiceClient {
         this.safeSend({ type: 'voice-speaking', speaking: false })
       }
     }
-    if (this.joined) {
+    if (this.joined && previouslyMuted !== muted) {
       this.safeSend({ type: 'voice-mute', muted })
     }
     this.emitState()
@@ -549,7 +590,7 @@ export class RoomVoiceClient {
       const setTimer = globalThis.setInterval
       this.speakTimer = setTimer(() => {
         if (this.destroyed || !this.joined || !this.analyser) return
-        if (this.muted) {
+        if (this.transmissionMuted()) {
           if (this.speaking) {
             this.speaking = false
             this.safeSend({ type: 'voice-speaking', speaking: false })

@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "apiVersion": 1,
+  "kind": "game",
+  "id": "pattern-challenge",
+  "name": "图形找规律",
+  "version": "1.0.0",
+  "description": "找出序列下一项的形状或数量，可慢慢推理。",
+  "entry": "game.json"
+}

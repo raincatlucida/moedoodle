@@ -25,7 +25,8 @@ export function renderBoardMark(ctx: CanvasRenderingContext2D, mark: Mark, size 
   const x = Math.max(0, Math.min(width - 1, Math.floor(mark.points[0][0] * width)))
   const y = Math.max(0, Math.min(height - 1, Math.floor(mark.points[0][1] * height)))
   const image = ctx.getImageData(0, 0, width, height)
-  if (toleranceFloodFill(image.data, width, height, x, y, mark.pen.color, opacity)) ctx.putImageData(image, 0, 0)
+  const dirty = toleranceFloodFill(image.data, width, height, x, y, mark.pen.color, opacity)
+  if (dirty) ctx.putImageData(image, 0, 0, dirty.x, dirty.y, dirty.width, dirty.height)
 }
 
 function startBoardRender(ctx: CanvasRenderingContext2D) {

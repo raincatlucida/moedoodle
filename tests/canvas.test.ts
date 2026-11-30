@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { brushes, type Command, type Mark } from '../src/shared/protocol.js'
+import type { DrawingStroke } from '../src/shared/stats.js'
 import { penSchema } from '../src/shared/validation.js'
 import { brushWidths, drawStroke, LiveStrokeBuffer } from '../src/browser/brushes.js'
 import { clampRatio, clampView, toleranceFloodFill } from '../src/browser/canvas-math.js'
@@ -10,6 +11,7 @@ import {
   DARK_PAPER,
   downloadMarksPng,
   LIGHT_PAPER,
+  renderBoardMark,
   renderMarksToCanvas,
   resolveBoardBackground,
   sanitizePngFilename,
@@ -48,7 +50,7 @@ test('toleranceFloodFill fills anti-aliased fringe without leaking across dark b
   }
 
   const changed = toleranceFloodFill(data, width, height, 0, 0, '#305dba', 1)
-  assert.equal(changed, true)
+  assert.deepEqual(changed, { x: 0, y: 0, width: 2, height: 5 })
 
   const leftOff = (2 * width + 1) * 4
   assert.deepEqual([data[leftOff], data[leftOff + 1], data[leftOff + 2]], [0x30, 0x5d, 0xba])
@@ -78,6 +80,7 @@ interface Poly {
 
 class MockPath2D {
   static arcCalls = 0
+  static lineCalls = 0
   subpaths: Poly[] = []
   private current: [number, number][] = []
   private cx = 0
@@ -91,6 +94,7 @@ class MockPath2D {
   }
 
   lineTo(x: number, y: number) {
+    MockPath2D.lineCalls++
     if (!this.current.length) this.current.push([this.cx, this.cy])
     this.current.push([x, y])
     this.cx = x
@@ -188,7 +192,9 @@ class Mock2DContext {
     putImageData: 0,
   }
   drawImageSources: unknown[] = []
-  drawImageCalls: { source: unknown; globalAlpha: number }[] = []
+  drawImageCalls: { source: unknown; globalAlpha: number; sourceArea: number }[] = []
+  clearRectAreas: number[] = []
+  putImageDataAreas: number[] = []
   private currentPath = new MockPath2D()
   private transform: [number, number, number, number, number, number] = [1, 0, 0, 1, 0, 0]
   private stateStack: {
@@ -309,6 +315,7 @@ class Mock2DContext {
 
   clearRect(x: number, y: number, w: number, h: number) {
     this.calls.clearRect++
+    this.clearRectAreas.push(w * h)
     if (!this.pixels) return
     const x0 = Math.max(0, Math.floor(x))
     const y0 = Math.max(0, Math.floor(y))
@@ -409,29 +416,32 @@ class Mock2DContext {
     }
   }
 
-  drawImage(source: unknown, dx = 0, dy = 0) {
+  drawImage(source: unknown, ...rect: [number, number] | [number, number, number, number, number, number, number, number]) {
     this.calls.drawImage++
     this.drawImageSources.push(source)
-    this.drawImageCalls.push({ source, globalAlpha: this.globalAlpha })
+    const sourceWidth = source instanceof MockCanvas ? source.width : 0
+    const sourceHeight = source instanceof MockCanvas ? source.height : 0
+    const [sx, sy, sw, sh, dx, dy, dw, dh] = rect.length === 8 ? rect : [
+      0, 0, sourceWidth, sourceHeight, rect[0], rect[1], sourceWidth, sourceHeight,
+    ]
+    this.drawImageCalls.push({ source, globalAlpha: this.globalAlpha, sourceArea: sw * sh })
     if (!this.pixels || !(source instanceof MockCanvas) || !source.ctx?.pixels || this.globalAlpha <= 0) return
     const srcPixels = source.ctx.pixels
-    const sw = source.width
-    const sh = source.height
-    const dw = this.canvas.width
-    const dh = this.canvas.height
     const ox = Math.floor(dx)
     const oy = Math.floor(dy)
-    for (let py = 0; py < sh; py++) {
+    for (let py = 0; py < dh; py++) {
       const ty = oy + py
-      if (ty < 0 || ty >= dh) continue
-      for (let px = 0; px < sw; px++) {
+      if (ty < 0 || ty >= this.canvas.height) continue
+      const sourceY = sy + Math.floor(py * sh / dh)
+      for (let px = 0; px < dw; px++) {
         const tx = ox + px
-        if (tx < 0 || tx >= dw) continue
-        const srcOff = (py * sw + px) * 4
+        if (tx < 0 || tx >= this.canvas.width) continue
+        const sourceX = sx + Math.floor(px * sw / dw)
+        const srcOff = (sourceY * source.width + sourceX) * 4
         const sa = srcPixels[srcOff + 3]
         if (sa === 0) continue
         this.blendPixel(
-          (ty * dw + tx) * 4,
+          (ty * this.canvas.width + tx) * 4,
           srcPixels[srcOff],
           srcPixels[srcOff + 1],
           srcPixels[srcOff + 2],
@@ -463,13 +473,17 @@ class Mock2DContext {
     return { data, width: w, height: h }
   }
 
-  putImageData(image: { data: Uint8ClampedArray; width: number; height: number }, x: number, y: number) {
+  putImageData(
+    image: { data: Uint8ClampedArray; width: number; height: number }, x: number, y: number,
+    dirtyX = 0, dirtyY = 0, dirtyWidth = image.width, dirtyHeight = image.height,
+  ) {
     this.calls.putImageData++
+    this.putImageDataAreas.push(dirtyWidth * dirtyHeight)
     if (!this.pixels) return
-    for (let row = 0; row < image.height; row++) {
+    for (let row = dirtyY; row < dirtyY + dirtyHeight; row++) {
       const dy = y + row
       if (dy < 0 || dy >= this.canvas.height) continue
-      for (let col = 0; col < image.width; col++) {
+      for (let col = dirtyX; col < dirtyX + dirtyWidth; col++) {
         const dx = x + col
         if (dx < 0 || dx >= this.canvas.width) continue
         const src = (row * image.width + col) * 4
@@ -920,6 +934,41 @@ function makePointerEvent(type: string, opts: {
   return base as unknown as PointerEvent
 }
 
+test('drawing statistics get only genuine completed local strokes, including a fill once', t => {
+  installDomEnv(t)
+  const stage = new MockElement('div')
+  const canvas = new MockCanvas()
+  stage.append(canvas)
+  const completed: Array<{ account: string; stroke: DrawingStroke }> = []
+  let owner = 'one'
+  const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, () => true, () => {
+    const account = owner
+    return stroke => completed.push({ account, stroke })
+  })
+  painter.setLocal(true)
+  painter.setEnabled(true)
+  const send = (type: string, id: number) =>
+    canvas.dispatchEvent(makePointerEvent(type, { pointerId: id }) as unknown as { type: string })
+
+  send('pointerdown', 1)
+  owner = 'two'
+  send('pointerup', 1)
+  painter.undo()
+  painter.redo()
+  painter.loadBoard(painter.snapshot())
+  assert.equal(completed.length, 1)
+  assert.equal(completed[0].account, 'one')
+  send('pointerdown', 2)
+  send('pointercancel', 2)
+  painter.setPen({ brush: 'fill', color: '#0000ff', width: 4 })
+  send('pointerdown', 3)
+  send('pointerup', 3)
+  painter.setLocal(false)
+  send('pointerdown', 4)
+  send('pointerup', 4)
+  assert.deepEqual(completed.map(({ account, stroke }) => [account, stroke.brush]), [['one', 'round'], ['two', 'fill']])
+})
+
 test('Feature #17: touch draws with 0ms provisional ink, cancels cleanly on 2nd finger pinch, and uses cached bounds', t => {
   const env = installDomEnv(t)
   const stage = new MockElement('div')
@@ -997,10 +1046,215 @@ test('Feature #17: touch draws with 0ms provisional ink, cancels cleanly on 2nd 
   assert.ok(snap[0].points.length >= 90)
 })
 
+test('pinch coalesces transforms and zoom displays, including a release before the next frame', t => {
+  const env = installDomEnv(t)
+  const canvas = new MockCanvas()
+  const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, () => true)
+  painter.setLocal(true)
+  painter.setEnabled(true)
+  env.flushRaf()
+
+  const zoomChanges: number[] = []
+  canvas.addEventListener('zoomchange', event => zoomChanges.push((event as CustomEvent<{ zoom: number }>).detail.zoom))
+  const pointer = (type: string, pointerId: number, clientX: number, pointerType = 'touch') => {
+    canvas.dispatchEvent(makePointerEvent(type, { pointerId, pointerType, clientX, clientY: 300 }) as unknown as { type: string })
+  }
+  pointer('pointerdown', 1, 200)
+  pointer('pointerdown', 2, 600)
+  env.flushRaf()
+  const drawsBeforePinch = canvas.ctx!.calls.drawImage
+
+  for (let distance = 20; distance <= 80; distance += 20) {
+    pointer('pointermove', 1, 200 - distance)
+    pointer('pointermove', 2, 600 + distance)
+  }
+  assert.equal(Math.round(painter.getZoom() * 100), 140)
+  assert.deepEqual(zoomChanges, [])
+  assert.equal(canvas.style.transform, '')
+  env.flushRaf()
+  assert.deepEqual(zoomChanges.map(zoom => Math.round(zoom * 100)), [140])
+  assert.match(canvas.style.transform, /^translate3d\(.*scale\(/)
+  assert.equal(canvas.ctx!.calls.drawImage, drawsBeforePinch)
+
+  pointer('pointermove', 1, 121)
+  pointer('pointermove', 2, 681)
+  env.flushRaf()
+  assert.equal(zoomChanges.length, 1, 'translation at the same zoom should not rerender zoom controls')
+
+  pointer('pointermove', 1, 100)
+  pointer('pointermove', 2, 700)
+  pointer('pointerup', 1, 100)
+  pointer('pointerup', 2, 700)
+  assert.equal(canvas.style.transform, '')
+  env.flushRaf()
+  assert.equal(canvas.style.transform, '')
+  assert.deepEqual(zoomChanges.map(zoom => Math.round(zoom * 100)), [140, 150])
+
+  pointer('pointerdown', 3, 400, 'mouse')
+  pointer('pointerup', 3, 400, 'mouse')
+  assert.deepEqual(painter.snapshot()[0]?.points[0]?.slice(0, 2), [0.5, 0.5])
+})
+
+test('moving the brush cursor without drawing leaves the rendered canvas untouched', t => {
+  const env = installDomEnv(t)
+  const stage = new MockElement()
+  const canvas = new MockCanvas()
+  stage.append(canvas)
+  const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, () => true)
+  painter.setLocal(true)
+  painter.setEnabled(true)
+  env.flushRaf()
+
+  const { clearRect, drawImage } = canvas.ctx!.calls
+  canvas.dispatchEvent(makePointerEvent('pointermove', { clientX: 120, clientY: 180 }) as unknown as { type: string })
+  env.flushRaf()
+  assert.equal(canvas.ctx!.calls.clearRect, clearRect)
+  assert.equal(canvas.ctx!.calls.drawImage, drawImage)
+  const cursor = stage.children.find(element => element.className === 'board-brush-cursor')!
+  assert.equal(cursor.hidden, false)
+  assert.match(cursor.style.transform, /120px, 180px/)
+
+  painter.zoomBy(2)
+  env.flushRaf()
+  assert.equal(cursor.style.width, '14px')
+  painter.setHandMode(true)
+  env.flushRaf()
+  assert.equal(cursor.hidden, true)
+  painter.setHandMode(false)
+  env.flushRaf()
+  assert.equal(cursor.hidden, false)
+  canvas.dispatchEvent({ type: 'pointerleave' })
+  env.flushRaf()
+  assert.equal(cursor.hidden, true)
+})
+
+test('undo on a large local board rerenders only the latest strokes and keeps the older ink', t => {
+  const env = installDomEnv(t, { pixelBacked: true })
+  const canvas = new MockCanvas(true)
+  const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, () => true)
+  painter.setLocal(true)
+  painter.setEnabled(true)
+  const marks: Mark[] = Array.from({ length: 160 }, (_, index) => ({
+    id: `saved-stroke-${index}`,
+    owner: '',
+    pen: { brush: 'round', color: '#315291', width: 12 },
+    points: [[0.25, 0.5, 1]],
+    complete: true,
+  }))
+  painter.accept({ type: 'board', marks })
+  env.flushRaf()
+
+  const pointer = (type: string, clientX: number) =>
+    canvas.dispatchEvent(makePointerEvent(type, { clientX, clientY: 300 }) as unknown as { type: string })
+  painter.setPen({ brush: 'eraser', color: '#ffffff', width: 30 })
+  pointer('pointerdown', 200)
+  pointer('pointerup', 200)
+  env.flushRaf()
+  const center = () => [...canvas.ctx!.getImageData(400, 600, 1, 1).data]
+  assert.deepEqual(center(), [0, 0, 0, 0])
+
+  const renderedBeforeUndo = MockPath2D.arcCalls
+  painter.undo()
+  env.flushRaf()
+  assert.deepEqual(center(), [0x31, 0x52, 0x91, 0xff])
+  assert.ok(MockPath2D.arcCalls - renderedBeforeUndo <= 64, 'undo should only rerender the final batch of strokes')
+  assert.deepEqual(painter.snapshot(), marks)
+
+  painter.redo()
+  env.flushRaf()
+  assert.deepEqual(center(), [0, 0, 0, 0])
+  painter.clear()
+  env.flushRaf()
+  painter.undo()
+  env.flushRaf()
+  assert.deepEqual(center(), [0, 0, 0, 0])
+  assert.equal(painter.snapshot().length, 161)
+  painter.setActive(false)
+  assert.ok(env.createdCanvases.every(surface => surface.width === 0))
+})
+
+test('dense online boards reuse settled ink after a matching snapshot and an undo near the end', t => {
+  const env = installDomEnv(t)
+  const canvas = new MockCanvas()
+  const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, () => true)
+  const history: Mark[] = Array.from({ length: 480 }, (_, index) => ({
+    id: `dense-peer-${index}`, owner: 'peer',
+    pen: {
+      brush: index === 39 ? 'fill' : index % 3 === 0 ? 'round' : index % 3 === 1 ? 'watercolor' : 'eraser',
+      color: '#315291', width: 7, smoothing: 0.75,
+    },
+    points: Array.from({ length: index === 39 ? 1 : 24 }, (_, point) => [
+      (index % 12) / 13 + point / 180, 0.02 + (index % 37) / 40, 0.6 + (point % 4) / 10,
+    ]),
+    complete: true,
+  }))
+  const measure = (action: () => void) => {
+    const arcsBefore = MockPath2D.arcCalls
+    const start = performance.now()
+    action()
+    env.flushRaf()
+    return { arcs: MockPath2D.arcCalls - arcsBefore, ms: Math.round(performance.now() - start) }
+  }
+  const loaded = measure(() => painter.accept({ type: 'board', marks: history }))
+  const reloaded = measure(() => painter.accept({ type: 'board', marks: structuredClone(history) }))
+  const tail = { ...history[2], id: 'dense-append' }
+  const appended = measure(() => painter.accept({ type: 'mark', mark: tail }))
+  const undone = measure(() => painter.accept({ type: 'remove', id: tail.id }))
+  assert.deepEqual(painter.snapshot(), history)
+  assert.ok(loaded.arcs > 1000)
+  assert.equal(reloaded.arcs, 0, JSON.stringify({ loaded, reloaded, appended, undone }))
+  assert.ok(undone.arcs < loaded.arcs / 4, JSON.stringify({ loaded, reloaded, appended, undone }))
+})
+
+test('a reconnect reconciles settled pixels when the same stroke ID has corrected data', t => {
+  const env = installDomEnv(t, { pixelBacked: true })
+  const canvas = new MockCanvas(true)
+  const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, () => true)
+  const original: Mark = {
+    id: 'corrected-stroke', owner: 'peer', pen: { brush: 'round', color: '#152633', width: 14 },
+    points: [[0.25, 0.5, 1]], complete: true,
+  }
+  const pixel = (x: number) => [...canvas.ctx!.getImageData(x, 600, 1, 1).data]
+  painter.accept({ type: 'board', marks: [original] })
+  env.flushRaf()
+  assert.deepEqual(pixel(400), [0x15, 0x26, 0x33, 255])
+
+  const corrected: Mark = { ...original, points: [[0.75, 0.5, 1]], pen: { ...original.pen, color: '#315291' } }
+  painter.accept({ type: 'board', marks: [corrected] })
+  env.flushRaf()
+  assert.deepEqual(pixel(400), [0, 0, 0, 0])
+  assert.deepEqual(pixel(1200), [0x31, 0x52, 0x91, 255])
+  assert.deepEqual(painter.snapshot(), [corrected])
+})
+
+test('a local fill updates just the affected rectangle on a dense-size canvas', t => {
+  const env = installDomEnv(t, { pixelBacked: true })
+  const canvas = env.docObj.createElement('canvas') as MockCanvas
+  canvas.width = 1600
+  canvas.height = 1200
+  const ctx = canvas.getContext('2d')!
+  ctx.fillStyle = '#000000'
+  ctx.fillRect(0, 0, 1600, 1200)
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(780, 585, 40, 30)
+  renderBoardMark(ctx as unknown as CanvasRenderingContext2D, {
+    id: 'bounded-fill', owner: 'self', pen: { brush: 'fill', color: '#315291', width: 1 },
+    points: [[0.5, 0.5, 1]], complete: true,
+  })
+  assert.deepEqual([...ctx.getImageData(800, 600, 1, 1).data], [0x31, 0x52, 0x91, 255])
+  assert.deepEqual([...ctx.getImageData(779, 600, 1, 1).data], [0, 0, 0, 255])
+  assert.deepEqual(ctx.putImageDataAreas, [40 * 30])
+})
+
 test('new remote watercolor samples render only the changed part of an active stroke', t => {
   const env = installDomEnv(t)
   const canvas = new MockCanvas()
   const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, () => true)
+  const history: Mark[] = Array.from({ length: 160 }, (_, index) => ({
+    id: `prior-stroke-${index}`, owner: 'peer', pen: { brush: 'round', color: '#315291', width: 7 },
+    points: [[0.3, 0.7, 1]], complete: true,
+  }))
+  painter.accept({ type: 'board', marks: history })
   const points: Mark['points'] = Array.from({ length: 160 }, (_, index) => [0.1 + index * 0.004, 0.4, 0.7])
   painter.accept({ type: 'mark', mark: {
     id: 'remote-watercolor', owner: 'peer', pen: { brush: 'watercolor', color: '#315291', width: 7, smoothing: 0.75 },
@@ -1008,10 +1262,104 @@ test('new remote watercolor samples render only the changed part of an active st
   } })
   env.flushRaf()
   const before = MockPath2D.arcCalls
+  const renderer = painter as unknown as { displayMarks(): Mark[] }
+  const collectMarks = t.mock.method(renderer, 'displayMarks')
   painter.accept({ type: 'points', id: 'remote-watercolor', points: [[0.74, 0.4, 0.65]] })
   env.flushRaf()
   const newArcs = MockPath2D.arcCalls - before
   assert.ok(newArcs > 0 && newArcs < 40, `single remote point painted ${newArcs} watercolor dabs`)
+  assert.equal(collectMarks.mock.callCount(), 0, 'points do not alter the order of marks')
+  painter.accept({ type: 'end', id: 'remote-watercolor' })
+  env.flushRaf()
+  assert.equal(painter.snapshot().at(-1)?.points.length, points.length + 1)
+})
+
+for (const brush of ['round', 'fine'] as const) {
+  test(`remote ${brush} previews append to long strokes without rebuilding their entire path`, t => {
+    const env = installDomEnv(t)
+    const canvas = new MockCanvas()
+    const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, () => true)
+    const points: Mark['points'] = Array.from({ length: 160 }, (_, index) => [0.1 + index * 0.004, 0.4, 0.7])
+    const id = `remote-${brush}`
+    const initial: Mark = { id, owner: 'peer', pen: { brush, color: '#315291', width: 7 }, points, complete: false }
+    painter.accept({ type: 'mark', mark: initial })
+    env.flushRaf()
+    const before = MockPath2D.lineCalls
+
+    const next: Mark['points'][number] = [0.74, 0.4, 0.65]
+    painter.accept({ type: 'points', id, points: [next] })
+    env.flushRaf()
+    const lines = MockPath2D.lineCalls - before
+    assert.ok(lines > 0 && lines < 120, `one point generated ${lines} path segments`)
+    const previewSurfaces = env.createdCanvases.slice(2)
+    assert.ok(previewSurfaces.length > 0)
+
+    painter.accept({ type: 'end', id })
+    env.flushRaf()
+    assert.deepEqual(painter.snapshot(), [{ ...initial, points: [...points, next], complete: true }])
+    assert.ok(previewSurfaces.every(surface => surface.width === 0))
+  })
+}
+
+test('a reconnect snapshot replaces any cached preview for the same active stroke', t => {
+  const env = installDomEnv(t, { pixelBacked: true })
+  const canvas = new MockCanvas(true)
+  const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, () => true)
+  const points = (y: number): Mark['points'] => Array.from({ length: 44 }, (_, index) => [0.1 + index * 0.016, y, 0.7])
+  const original: Mark = {
+    id: 'reconnected-active-stroke', owner: 'peer', pen: { brush: 'watercolor', color: '#315291', width: 20 },
+    points: points(0.3), complete: false,
+  }
+  const visibleAlpha = (y: number) => canvas.ctx!.getImageData(800, y, 1, 1).data[3]
+  painter.accept({ type: 'board', marks: [original] })
+  env.flushRaf()
+  assert.ok(visibleAlpha(360) > 0)
+  assert.equal(visibleAlpha(840), 0)
+
+  const replacement = { ...original, points: points(0.7) }
+  painter.accept({ type: 'board', marks: [replacement] })
+  env.flushRaf()
+  assert.equal(visibleAlpha(360), 0)
+  assert.ok(visibleAlpha(840) > 0)
+  painter.accept({ type: 'end', id: replacement.id })
+  env.flushRaf()
+  assert.deepEqual(painter.snapshot(), [{ ...replacement, complete: true }])
+})
+
+test('a buffered remote stroke keeps fill and eraser order through completion and reconnection', t => {
+  const env = installDomEnv(t, { pixelBacked: true })
+  const canvas = new MockCanvas(true)
+  const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, () => true)
+  const divider: Mark = {
+    id: 'remote-divider', owner: 'peer', pen: { brush: 'round', color: '#152633', width: 12, pressure: false },
+    points: Array.from({ length: 40 }, (_, index) => [0.5, index / 39, 1]), complete: false,
+  }
+  const fill: Mark = {
+    id: 'remote-fill', owner: 'other', pen: { brush: 'fill', color: '#d84543', width: 1 },
+    points: [[0.2, 0.5, 1]], complete: true,
+  }
+  const eraser: Mark = {
+    id: 'remote-eraser', owner: 'other', pen: { brush: 'eraser', color: '#152633', width: 30, pressure: false },
+    points: [[0.2, 0.2, 1], [0.3, 0.2, 1]], complete: true,
+  }
+  const pixels = () => [[320, 600], [1280, 600], [400, 240], [800, 600]]
+    .map(([x, y]) => [...canvas.ctx!.getImageData(x, y, 1, 1).data])
+  const expected = [[0xd8, 0x45, 0x43, 255], [0, 0, 0, 0], [0, 0, 0, 0], [0x15, 0x26, 0x33, 255]]
+  painter.accept({ type: 'mark', mark: divider })
+  env.flushRaf()
+  painter.accept({ type: 'mark', mark: fill })
+  painter.accept({ type: 'mark', mark: eraser })
+  env.flushRaf()
+  assert.deepEqual(pixels(), expected)
+
+  painter.accept({ type: 'end', id: divider.id })
+  env.flushRaf()
+  assert.deepEqual(pixels(), expected)
+  const board = [{ ...divider, complete: true }, fill, eraser]
+  assert.deepEqual(painter.snapshot(), board)
+  painter.accept({ type: 'board', marks: board })
+  env.flushRaf()
+  assert.deepEqual(pixels(), expected)
 })
 
 test('later remote ink stays above an active local stroke in server draw order', t => {
@@ -1212,6 +1560,8 @@ test('Feature #18 & #10: GPU transform zoom/pan avoids per-frame redraws, maps z
   const drawsBeforePan = canvas.ctx!.calls.drawImage
   canvas.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 1, clientX: 500, clientY: 350 }) as unknown as { type: string })
   canvas.dispatchEvent(makePointerEvent('pointermove', { pointerId: 1, clientX: 560, clientY: 390 }) as unknown as { type: string })
+  assert.equal(canvas.style.transform, '')
+  env.flushRaf()
   assert.match(canvas.style.transform, /^translate3d\(.*scale\(/)
   assert.equal(canvas.ctx!.calls.drawImage, drawsBeforePan)
   canvas.dispatchEvent(makePointerEvent('pointerup', { pointerId: 1, clientX: 560, clientY: 390 }) as unknown as { type: string })
@@ -1733,6 +2083,44 @@ function diffPixelStats(a: Uint8ClampedArray, b: Uint8ClampedArray) {
   }
   return { diffPixels, maxChannelDiff }
 }
+
+test('round and fine previews only copy the active stroke region and clear reused buffers', t => {
+  const env = installDomEnv(t, { pixelBacked: true })
+  const width = 240
+  const height = 180
+  function makeContext() {
+    const canvas = env.docObj.createElement('canvas') as MockCanvas
+    canvas.width = width
+    canvas.height = height
+    return canvas.getContext('2d')!
+  }
+
+  const target = makeContext()
+  const buffer = new LiveStrokeBuffer()
+  for (const brush of ['round', 'fine'] as const) {
+    const mark: Mark = {
+      id: brush, owner: '', complete: false,
+      pen: { brush, color: '#33577a', width: 18, smoothing: .7 },
+      points: Array.from({ length: 40 }, (_, index) => [index / 240, index % 2 ? .02 : .09, index % 3 ? 1 : .2]),
+    }
+    target.clearRect(0, 0, width, height)
+    buffer.render(target as unknown as CanvasRenderingContext2D, mark, width)
+    mark.points.push([.18, 0, 1])
+    target.clearRect(0, 0, width, height)
+    buffer.render(target as unknown as CanvasRenderingContext2D, mark, width)
+
+    const targetBlit = target.drawImageCalls.at(-1)!
+    const frame = (targetBlit.source as MockCanvas).ctx!
+    const maxArea = width * height * .15
+    assert.ok(targetBlit.sourceArea < maxArea, `${brush} preview copied ${targetBlit.sourceArea} pixels`)
+    assert.ok(frame.drawImageCalls.at(-1)!.sourceArea < maxArea)
+    assert.ok(frame.clearRectAreas.at(-1)! < maxArea)
+
+    const reference = makeContext()
+    new LiveStrokeBuffer().render(reference as unknown as CanvasRenderingContext2D, mark, width)
+    assert.deepEqual(diffPixelStats(target.pixels!, reference.pixels!), { diffPixels: 0, maxChannelDiff: 0 })
+  }
+})
 
 test('dense pressure strokes reuse completed sampling blocks and keep the unfinished tail identical', t => {
   const env = installDomEnv(t, { pixelBacked: true })

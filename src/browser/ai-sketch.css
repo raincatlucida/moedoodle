@@ -1,0 +1,32 @@
+#ai-sketch-dialog {
+  inline-size: min(520px, calc(100vw - 24px));
+  max-block-size: calc(100dvh - 24px);
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+
+#ai-sketch-title:focus { outline: none; }
+#ai-sketch-dialog button { min-block-size: 44px; }
+#ai-sketch-status:not(:empty) { margin-block: 10px; }
+#ai-sketch-prompt { max-block-size: 10rem; }
+
+#ai-sketch-consent-row {
+  flex-direction: row;
+  align-items: center;
+  min-block-size: 44px;
+}
+
+#ai-sketch-preview {
+  display: grid;
+  gap: 10px;
+  margin-block-start: 14px;
+}
+
+#ai-sketch-canvas {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-medium);
+  background: #fff;
+}

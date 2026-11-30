@@ -3705,15 +3705,15 @@ test('F29: sendRaw enforces two-tier WS backpressure and Rooms evicts idle rooms
       terminate() { terminated++ },
     } as unknown as WebSocket
 
-    // Ephemeral event dropped above 256 KB
+    // 仅临时猜题提示可以略过，画布增量与结束帧保持完整。
     sendRoomEvent(softBufferedSocket, { type: 'points', id: 'm1', points: [[0.1, 0.1, 1]] })
     sendRoomEvent(softBufferedSocket, { type: 'guess-feedback', feedback: 'wrong' })
-    assert.equal(sentPayloads.length, 0)
+    assert.equal(sentPayloads.length, 1)
     assert.equal(terminated, 0)
 
     // Critical event still delivered below 1 MB
     sendRoomEvent(softBufferedSocket, { type: 'end', id: 'm1' })
-    assert.equal(sentPayloads.length, 1)
+    assert.deepEqual(sentPayloads.map(payload => JSON.parse(payload).type), ['points', 'end'])
     assert.equal(terminated, 0)
 
     // Hard backpressure > 1 MB terminates socket without sending (both critical and ephemeral events)

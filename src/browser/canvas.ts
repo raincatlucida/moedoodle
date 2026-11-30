@@ -1,4 +1,6 @@
-import type { Command, Mark, Pen, Point, RoomEvent } from '../shared/protocol.js'
+import type { BoardCommand, BoardEvent } from '../shared/board.js'
+import type { Mark, Pen, Point } from '../shared/protocol.js'
+import type { DrawingStroke } from '../shared/stats.js'
 import { DARK_PAPER, downloadMarksPng, LIGHT_PAPER, renderBoardMark } from './board-render.js'
 import { brushWidths, LiveStrokeBuffer } from './brushes.js'
 import { clampRatio, clampView } from './canvas-math.js'
@@ -15,6 +17,9 @@ const sendInterval = 20
 const ackTimeout = 4000
 const touchCommitDelay = 65
 const remoteStrokeCacheLimit = 2
+const remoteInkPreviewMinPoints = 32
+const undoCheckpointMinMarks = 128
+const undoCheckpointTail = 32
 
 export type Guide = 'none' | 'thirds' | 'symmetry' | 'perspective'
 
@@ -37,6 +42,7 @@ interface Gesture {
   lastSent: number
   sentAnyPoints?: boolean
   provisional?: ProvisionalTouch
+  recordCompletion?: (stroke: DrawingStroke) => void
 }
 
 interface Pan {
@@ -65,7 +71,19 @@ function context(canvas: HTMLCanvasElement, willReadFrequently = true) {
   return ctx
 }
 
-function makeId() {
+function sameCompletedMark(left: Mark, right: Mark) {
+  if (!left.complete || !right.complete || left.id !== right.id || left.owner !== right.owner ||
+    left.points.length !== right.points.length || Object.keys(left.pen).length !== Object.keys(right.pen).length) return false
+  for (const key of Object.keys(left.pen) as (keyof Pen)[]) {
+    if (left.pen[key] !== right.pen[key] || !Object.hasOwn(right.pen, key)) return false
+  }
+  return left.points.every(([x, y, pressure], index) => {
+    const point = right.points[index]
+    return point[0] === x && point[1] === y && point[2] === pressure
+  })
+}
+
+export function makeId() {
   const bytes = crypto.getRandomValues(new Uint8Array(16))
   bytes[6] = (bytes[6] & 15) | 64
   bytes[8] = (bytes[8] & 63) | 128
@@ -104,8 +122,10 @@ function drawGuide(ctx: CanvasRenderingContext2D, guide: Guide) {
 
 export class DrawingCanvas {
   private readonly display: CanvasRenderingContext2D
+  private readonly brushCursor: HTMLElement | undefined
   private ink: CanvasRenderingContext2D | undefined
   private settled: CanvasRenderingContext2D | undefined
+  private undoCheckpoint: { surface: CanvasRenderingContext2D; count: number } | undefined
   private readonly liveStroke = new LiveStrokeBuffer()
   private readonly remoteStrokes = new Map<string, LiveStrokeBuffer>()
   private readonly marks = new Map<string, Mark>()
@@ -114,8 +134,9 @@ export class DrawingCanvas {
   private readonly localRedo: LocalUndoEntry[] = []
   private settledCount = 0
   private overlayMarks: Mark[] = []
+  private boardDirty = true
   private inkDirty = true
-  private liveInkDirty = false
+  private overlayDirty = false
   private activeInOverlay = false
   private paperColor = LIGHT_PAPER
   private paperRgb = [255, 255, 255]
@@ -124,11 +145,13 @@ export class DrawingCanvas {
   private gesture: Gesture | undefined
   private pan: Pan | undefined
   private frame: number | undefined
+  private pendingViewTransform = false
   private networkTimer: number | undefined
   private picker: ((color: string) => void) | undefined
   private pen: Pen = { brush: 'round', color: '#152633', width: 7 }
   private guide: Guide = 'none'
   private zoom = 1
+  private notifiedZoomPercent = 100
   private viewX = 0
   private viewY = 0
   private settledView = { x: 0, y: 0, zoom: 1 }
@@ -145,13 +168,24 @@ export class DrawingCanvas {
   private enabled = false
   private active = false
 
-  constructor(private readonly canvas: HTMLCanvasElement, private readonly send: (command: Command) => boolean) {
+  constructor(
+    private readonly canvas: HTMLCanvasElement,
+    private readonly send: (command: BoardCommand) => boolean,
+    private readonly captureLocalStroke?: () => ((stroke: DrawingStroke) => void) | undefined,
+  ) {
     canvas.width = canvasWidth
     canvas.height = canvasHeight
     this.display = context(canvas, false)
     canvas.style.touchAction = 'none'
+    canvas.style.transformOrigin = '0 0'
     const parent = canvas.parentElement
     if (parent) {
+      const cursor = document.createElement('span')
+      cursor.className = 'board-brush-cursor'
+      cursor.setAttribute('aria-hidden', 'true')
+      cursor.hidden = true
+      canvas.after(cursor)
+      this.brushCursor = cursor
       parent.style.touchAction = 'none'
       parent.style.userSelect = 'none'
       ;(parent.style as CSSStyleDeclaration & { webkitUserSelect?: string }).webkitUserSelect = 'none'
@@ -164,14 +198,14 @@ export class DrawingCanvas {
     canvas.addEventListener('pointermove', this.pointerMove)
     canvas.addEventListener('pointerleave', () => {
       this.hover = undefined
-      this.schedule(false)
+      this.requestFrame()
     })
     canvas.addEventListener('pointerup', this.pointerUp)
     canvas.addEventListener('pointercancel', this.pointerCancel)
     canvas.addEventListener('lostpointercapture', this.pointerCancel)
     canvas.addEventListener('keydown', this.keyDown)
-    canvas.addEventListener('keyup', event => { if (event.code === 'Space') this.spaceHeld = false })
-    canvas.addEventListener('blur', () => { this.spaceHeld = false })
+    canvas.addEventListener('keyup', event => { if (event.code === 'Space') this.releaseSpace() })
+    canvas.addEventListener('blur', this.releaseSpace)
     this.setActive(true)
   }
 
@@ -237,7 +271,9 @@ export class DrawingCanvas {
     this.touches.clear()
     this.touchNavigation = false
     for (const pointer of touchPointers) if (this.canvas.hasPointerCapture(pointer)) this.canvas.releasePointerCapture(pointer)
+    this.commitViewTransform(false)
     this.hover = undefined
+    if (this.brushCursor) this.brushCursor.hidden = true
     this.spaceHeld = false
     this.clearPicker()
     if (this.frame !== undefined) cancelAnimationFrame(this.frame)
@@ -245,14 +281,15 @@ export class DrawingCanvas {
     this.resizeObserver?.disconnect()
     window.removeEventListener('resize', this.invalidateViewport)
     window.removeEventListener('scroll', this.invalidateBounds, true)
-    for (const surface of [this.ink, this.settled]) if (surface) surface.canvas.width = 0
+    for (const surface of [this.ink, this.settled, this.undoCheckpoint?.surface]) if (surface) surface.canvas.width = 0
     this.canvas.width = 0
     this.ink = undefined
     this.settled = undefined
+    this.undoCheckpoint = undefined
+    this.settledCount = 0
     this.invalidateSettled()
     this.liveStroke.release()
-    for (const stroke of this.remoteStrokes.values()) stroke.release()
-    this.remoteStrokes.clear()
+    this.clearRemoteStrokes()
   }
 
   setEnabled(enabled: boolean) {
@@ -264,14 +301,14 @@ export class DrawingCanvas {
       this.finishGesture(true)
     }
     this.updateCursorClass()
-    this.schedule(false)
+    this.requestFrame()
   }
 
   setPen(pen: Pen) {
     this.pen = { ...pen }
     this.clearPicker()
     this.updateCursorClass()
-    this.schedule(false)
+    this.requestFrame()
   }
 
   setDarkPaper(dark: boolean) {
@@ -292,7 +329,7 @@ export class DrawingCanvas {
 
   setShortcutsEnabled(enabled: boolean) {
     this.shortcutsEnabled = enabled
-    if (!enabled) this.spaceHeld = false
+    if (!enabled) this.releaseSpace()
   }
 
   setGuide(guide: Guide) {
@@ -312,7 +349,7 @@ export class DrawingCanvas {
     if (!enabled && this.pan) this.finishPan(this.pan.pointer)
     this.canvas.classList.toggle('is-hand', enabled)
     this.updateCursorClass()
-    this.schedule(false)
+    this.requestFrame()
   }
 
   isHandMode(): boolean {
@@ -332,8 +369,8 @@ export class DrawingCanvas {
   }
 
   private updateCursorClass() {
-    const brushCursor = this.enabled && !this.hand && !this.picker && this.pen.brush !== 'fill'
-    this.canvas.classList.toggle('is-brush-cursor', brushCursor)
+    const brushCursor = this.brushCursor && this.enabled && !this.hand && !this.picker && this.pen.brush !== 'fill'
+    this.canvas.classList.toggle('is-brush-cursor', Boolean(brushCursor))
   }
 
   zoomBy(factor: number) {
@@ -366,7 +403,7 @@ export class DrawingCanvas {
     this.picker = callback
     this.canvas.classList.add('is-picking')
     this.updateCursorClass()
-    this.schedule(false)
+    this.requestFrame()
   }
 
   private clearPicker() {
@@ -374,22 +411,31 @@ export class DrawingCanvas {
     this.picker = undefined
     this.canvas.classList.remove('is-picking')
     this.updateCursorClass()
+    this.requestFrame()
   }
 
-  accept(event: RoomEvent) {
+  accept(event: BoardEvent) {
     switch (event.type) {
-      case 'board':
+      case 'board': {
         this.finishGesture(true, false)
         for (const id of this.previews.keys()) this.removePreview(id)
+        this.clearRemoteStrokes()
         this.localUndo.length = 0
         this.localRedo.length = 0
+        const incoming = new Map(event.marks.map(mark => [mark.id, mark]))
+        const unchanged = this.reuseSettledPrefix(incoming)
         this.marks.clear()
-        for (const mark of event.marks) this.marks.set(mark.id, structuredClone(mark))
-        this.invalidateSettled()
+        let index = 0
+        for (const mark of incoming.values()) {
+          this.marks.set(mark.id, index < unchanged ? mark : structuredClone(mark))
+          index++
+        }
+        this.invalidateSettled(unchanged)
         break
+      }
       case 'mark': {
         const mark = event.mark
-        if (this.marks.get(mark.id)?.complete) this.invalidateSettled()
+        if (this.marks.has(mark.id)) this.invalidateSettled(this.settledPrefixBefore(mark.id))
         this.removeRemoteStroke(mark.id)
         this.marks.set(mark.id, structuredClone(mark))
         if (mark.complete) this.removePreview(mark.id)
@@ -401,7 +447,10 @@ export class DrawingCanvas {
         mark.points.push(...event.points)
         // 本地预览已含有发出的点，回执只更新服务器副本。
         if (this.previews.has(event.id)) return
-        break
+        // 新点位不改变笔画顺序，只需更新正在绘制的叠层。
+        this.overlayDirty = true
+        this.schedule(false)
+        return
       }
       case 'end': {
         const mark = this.marks.get(event.id)
@@ -410,14 +459,14 @@ export class DrawingCanvas {
         this.removePreview(event.id)
         break
       }
-      case 'remove':
+      case 'remove': {
         if (this.gesture?.mark.id === event.id) this.finishGesture(true, false)
         this.removePreview(event.id)
+        const unchanged = this.settledPrefixBefore(event.id)
         this.marks.delete(event.id)
-        this.invalidateSettled()
+        this.invalidateSettled(unchanged)
         break
-      default:
-        return
+      }
     }
     this.schedule()
   }
@@ -426,11 +475,11 @@ export class DrawingCanvas {
     this.commitViewTransform(false)
     this.finishGesture(true, false)
     for (const id of this.previews.keys()) this.removePreview(id)
-    const next = structuredClone(marks)
     if (!this.local) {
-      this.accept({ type: 'board', marks: next })
+      this.accept({ type: 'board', marks })
       return
     }
+    const next = structuredClone(marks)
     const before = structuredClone([...this.marks.values()])
     this.localUndo.push({ type: 'board', before, after: structuredClone(next) })
     this.localRedo.length = 0
@@ -474,7 +523,7 @@ export class DrawingCanvas {
       this.marks.delete(entry.mark.id)
     }
     this.localRedo.push(entry)
-    this.invalidateSettled()
+    this.invalidateSettled(entry.type === 'mark' ? this.marks.size : 0)
     this.schedule()
     this.canvas.dispatchEvent(new CustomEvent('boardchange'))
   }
@@ -532,20 +581,58 @@ export class DrawingCanvas {
     return ordered
   }
 
-  private invalidateSettled() {
-    this.settled?.clearRect(0, 0, canvasWidth, canvasHeight)
-    this.settledCount = 0
+  private reuseSettledPrefix(incoming: Map<string, Mark>) {
+    const previous = this.marks.values()
+    let count = 0
+    for (const mark of incoming.values()) {
+      if (count === this.settledCount) break
+      const known = previous.next().value
+      if (!known || !sameCompletedMark(known, mark)) break
+      incoming.set(mark.id, known)
+      count++
+    }
+    return count
+  }
+
+  private settledPrefixBefore(id: string) {
+    let count = 0
+    for (const key of this.marks.keys()) {
+      if (count === this.settledCount || key === id) break
+      count++
+    }
+    return count
+  }
+
+  private invalidateSettled(unchangedPrefix = 0) {
+    const checkpoint = this.undoCheckpoint
+    if (checkpoint && checkpoint.count > unchangedPrefix) checkpoint.count = 0
+    if (this.settled && this.settledCount > unchangedPrefix) {
+      this.settled.clearRect(0, 0, canvasWidth, canvasHeight)
+      this.settledCount = checkpoint?.count ?? 0
+      if (checkpoint?.count) this.settled.drawImage(checkpoint.surface.canvas, 0, 0)
+    }
     this.overlayMarks = []
     this.activeInOverlay = false
     this.inkDirty = true
   }
 
   private schedule(inkDirty = true) {
+    this.boardDirty = true
     this.inkDirty ||= inkDirty
+    this.requestFrame()
+  }
+
+  private requestFrame() {
     if (!this.active || this.frame !== undefined) return
     this.frame = requestAnimationFrame(() => {
       this.frame = undefined
-      this.paint()
+      if (this.boardDirty) this.paint()
+      if (this.pendingViewTransform) {
+        this.pendingViewTransform = false
+        this.applyViewTransform()
+        this.notifyZoomChange()
+      }
+      this.paintCursor()
     })
   }
 
@@ -554,12 +641,19 @@ export class DrawingCanvas {
     this.remoteStrokes.delete(id)
   }
 
-  private paintUnsettled(ink: CanvasRenderingContext2D, mark: Mark, local: Mark | undefined) {
+  private clearRemoteStrokes() {
+    for (const stroke of this.remoteStrokes.values()) stroke.release()
+    this.remoteStrokes.clear()
+  }
+
+  private paintUnsettled(ink: CanvasRenderingContext2D, mark: Mark, local: Mark | undefined, safeToCacheInk: boolean) {
     if (mark === local) {
       this.liveStroke.render(ink, mark, boardWidth)
       return
     }
-    if (!mark.complete && (mark.pen.brush === 'watercolor' || mark.pen.brush === 'spray')) {
+    const brush = mark.pen.brush
+    const longInk = safeToCacheInk && (brush === 'round' || brush === 'fine') && mark.points.length >= remoteInkPreviewMinPoints
+    if (!mark.complete && !this.previews.has(mark.id) && (longInk || brush === 'watercolor' || brush === 'spray')) {
       let buffer = this.remoteStrokes.get(mark.id)
       if (!buffer && this.remoteStrokes.size < remoteStrokeCacheLimit) {
         buffer = new LiveStrokeBuffer()
@@ -574,6 +668,7 @@ export class DrawingCanvas {
   }
 
   private paint() {
+    this.boardDirty = false
     this.getBounds()
     const settled = this.settled ??= context(makeCanvas(), false)
     const active = this.gesture?.mark
@@ -581,9 +676,20 @@ export class DrawingCanvas {
     if (this.inkDirty) {
       this.inkDirty = false
       const ordered = this.displayMarks()
+      const cachedCount = this.undoCheckpoint?.count ?? 0
+      // 大草稿保留一份已完成底图。撤销末尾笔画时，只需重画底图之后的笔迹。
+      const checkpointAt = ordered.length >= undoCheckpointMinMarks
+        && (!cachedCount || ordered.length - cachedCount > undoCheckpointTail * 2)
+        ? Math.max(this.settledCount, ordered.length - undoCheckpointTail) : -1
       while (this.settledCount < ordered.length) {
         const mark = ordered[this.settledCount]
         if (!mark.complete || this.previews.has(mark.id)) break
+        if (this.settledCount === checkpointAt) {
+          const checkpoint = this.undoCheckpoint ??= { surface: context(makeCanvas(), false), count: 0 }
+          checkpoint.surface.clearRect(0, 0, canvasWidth, canvasHeight)
+          checkpoint.surface.drawImage(settled.canvas, 0, 0)
+          checkpoint.count = this.settledCount
+        }
         renderBoardMark(settled, mark, boardWidth)
         this.settledCount++
       }
@@ -599,13 +705,15 @@ export class DrawingCanvas {
     }
 
     const hasOverlay = this.overlayMarks.length > 0
-    if (hasOverlay && (rebuildOverlay || (this.activeInOverlay && this.liveInkDirty))) {
+    if (hasOverlay && (rebuildOverlay || this.overlayDirty)) {
       const ink = this.ink ??= context(makeCanvas(), false)
       ink.clearRect(0, 0, canvasWidth, canvasHeight)
       ink.drawImage(settled.canvas, 0, 0)
-      for (const mark of this.overlayMarks) this.paintUnsettled(ink, mark, active)
+      // 填充读取前方的像素。选区计算沿用标准笔迹，避免预览边缘影响填充。
+      const lastFill = this.overlayMarks.findLastIndex(mark => mark.complete && mark.pen.brush === 'fill')
+      for (const [index, mark] of this.overlayMarks.entries()) this.paintUnsettled(ink, mark, active, index > lastFill)
     }
-    this.liveInkDirty = false
+    this.overlayDirty = false
 
     this.display.clearRect(0, 0, canvasWidth, canvasHeight)
     this.display.save()
@@ -621,29 +729,25 @@ export class DrawingCanvas {
     drawGuide(this.display, this.guide)
 
     this.display.restore()
+  }
 
-    if (this.hover && this.enabled && !this.hand && !this.spaceHeld && !this.pan && !this.picker && this.pen.brush !== 'fill') {
-      this.display.save()
-      this.display.scale(scaleX, scaleY)
-      const radius = Math.max(1.5, this.pen.width * brushWidths[this.pen.brush] * this.settledView.zoom / 2) * renderScale
-      const cx = this.hover.x * renderScale
-      const cy = this.hover.y * renderScale
-      this.display.beginPath()
-      this.display.arc(cx, cy, radius, 0, Math.PI * 2)
-      this.display.lineWidth = 2.2 * renderScale
-      this.display.strokeStyle = '#ffffffcc'
-      this.display.stroke()
-      this.display.beginPath()
-      this.display.arc(cx, cy, radius, 0, Math.PI * 2)
-      this.display.lineWidth = 1.1 * renderScale
-      this.display.strokeStyle = this.pen.brush === 'eraser' ? '#5a6477' : '#121826cc'
-      this.display.stroke()
-      this.display.beginPath()
-      this.display.arc(cx, cy, 1.4 * renderScale, 0, Math.PI * 2)
-      this.display.fillStyle = this.pen.brush === 'eraser' ? '#5a6477' : this.pen.color
-      this.display.fill()
-      this.display.restore()
+  private paintCursor() {
+    const cursor = this.brushCursor
+    if (!cursor) return
+    const hover = this.hover
+    if (!hover || !this.enabled || this.hand || this.spaceHeld || this.pan || this.picker || this.pen.brush === 'fill') {
+      if (!cursor.hidden) cursor.hidden = true
+      return
     }
+    const bounds = this.getBounds()
+    const scaleX = bounds.width / this.viewSize.width
+    const scaleY = bounds.height / this.viewSize.height
+    const diameter = Math.max(3, this.pen.width * brushWidths[this.pen.brush] * this.settledView.zoom)
+    cursor.style.width = `${diameter * scaleX}px`
+    cursor.style.height = `${diameter * scaleY}px`
+    cursor.style.color = this.pen.brush === 'eraser' ? '#5a6477' : this.pen.color
+    cursor.style.transform = `translate3d(${hover.x * scaleX}px, ${hover.y * scaleY}px, 0) translate(-50%, -50%)`
+    if (cursor.hidden) cursor.hidden = false
   }
 
   private viewport(event: Pick<MouseEvent, 'clientX' | 'clientY'>, bounds: DOMRect) {
@@ -663,19 +767,13 @@ export class DrawingCanvas {
   }
 
   private applyViewTransform() {
-    if (this.hover) {
-      this.hover = undefined
-      this.paint()
-    }
+    this.hover = undefined
     const ds = this.zoom / this.settledView.zoom
     const tx = ((this.viewX - this.settledView.x * ds) / this.viewSize.width) * 100
     const ty = ((this.viewY - this.settledView.y * ds) / this.viewSize.height) * 100
-    if (Math.abs(ds - 1) < 1e-6 && Math.abs(tx) < 1e-6 && Math.abs(ty) < 1e-6) {
-      this.canvas.style.transform = ''
-      return
-    }
-    this.canvas.style.transformOrigin = '0 0'
-    this.canvas.style.transform = `translate3d(${tx}%, ${ty}%, 0) scale(${ds})`
+    const atSettledView = Math.abs(ds - 1) < 1e-6 && Math.abs(tx) < 1e-6 && Math.abs(ty) < 1e-6
+    const transform = atSettledView ? '' : `translate3d(${tx}%, ${ty}%, 0) scale(${ds})`
+    if (this.canvas.style.transform !== transform) this.canvas.style.transform = transform
   }
 
   private commitViewTransform(schedulePaint = true) {
@@ -683,9 +781,18 @@ export class DrawingCanvas {
       this.settledView.y !== this.viewY ||
       this.settledView.zoom !== this.zoom ||
       Boolean(this.canvas.style.transform)
+    this.pendingViewTransform = false
     this.canvas.style.transform = ''
     this.settledView = { x: this.viewX, y: this.viewY, zoom: this.zoom }
     if (changed && schedulePaint) this.schedule(false)
+    this.notifyZoomChange()
+  }
+
+  private notifyZoomChange(force = false) {
+    const percent = Math.round(this.zoom * 100)
+    if (!force && percent === this.notifiedZoomPercent) return
+    this.notifiedZoomPercent = percent
+    this.canvas.dispatchEvent(new CustomEvent('zoomchange', { detail: { zoom: this.zoom } }))
   }
 
   private clampView(x: number, y: number) {
@@ -696,12 +803,11 @@ export class DrawingCanvas {
     const clamped = this.clampView(x, y)
     this.viewX = clamped.x
     this.viewY = clamped.y
-    this.canvas.dispatchEvent(new CustomEvent('zoomchange', { detail: { zoom: this.zoom } }))
     if (deferPaint) {
-      this.applyViewTransform()
+      this.pendingViewTransform = true
+      this.requestFrame()
     } else {
-      this.canvas.style.transform = ''
-      this.settledView = { x: this.viewX, y: this.viewY, zoom: this.zoom }
+      this.commitViewTransform(false)
       this.schedule(false)
     }
   }
@@ -714,17 +820,26 @@ export class DrawingCanvas {
     this.setView(x - (x - this.viewX) * ratio, y - (y - this.viewY) * ratio)
   }
 
+  private readonly releaseSpace = () => {
+    if (!this.spaceHeld) return
+    this.spaceHeld = false
+    this.requestFrame()
+  }
+
   private readonly keyDown = (event: KeyboardEvent) => {
     if (!this.shortcutsEnabled || event.isComposing) return
     if (event.code === 'Space') {
       event.preventDefault()
       this.spaceHeld = true
+      this.requestFrame()
     } else if (!this.gesture && !this.pan) {
       const moves = new Map([['ArrowLeft', [30, 0]], ['ArrowRight', [-30, 0]], ['ArrowUp', [0, 30]], ['ArrowDown', [0, -30]]])
       const move = moves.get(event.key)
       if (!move) return
       event.preventDefault()
       this.setView(this.viewX + move[0], this.viewY + move[1])
+      // 方向键沿用视图变更通知，界面可按显示的缩放比例跳过更新。
+      this.notifyZoomChange(true)
     }
   }
 
@@ -755,7 +870,8 @@ export class DrawingCanvas {
         return
       }
     }
-    this.gesture = { pointer, pointerType, mark, pending: [], lastSent: performance.now(), provisional }
+    const recordCompletion = this.local ? this.captureLocalStroke?.() : undefined
+    this.gesture = { pointer, pointerType, mark, pending: [], lastSent: performance.now(), provisional, recordCompletion }
     this.liveStroke.reset()
     if (this.local) {
       this.marks.set(mark.id, mark)
@@ -796,6 +912,7 @@ export class DrawingCanvas {
     if (event.pointerType === 'touch') {
       if (this.gesture?.pointerType === 'pen') return
       this.hover = undefined
+      this.requestFrame()
       this.touches.set(event.pointerId, { x: event.clientX, y: event.clientY })
       if (this.touches.size > 1) {
         event.preventDefault()
@@ -816,6 +933,7 @@ export class DrawingCanvas {
       const { x, y } = this.viewport(event, bounds)
       this.pan = { pointer: event.pointerId, startX: x, startY: y, viewX: this.viewX, viewY: this.viewY }
       this.canvas.setPointerCapture(event.pointerId)
+      this.requestFrame()
       return
     }
     if (!this.enabled || (this.penOnly && event.pointerType !== 'pen' && !this.picker)) return
@@ -851,7 +969,7 @@ export class DrawingCanvas {
     const bounds = this.getBounds()
     if (event.pointerType !== 'touch' && this.enabled && !this.pan && !this.canvas.style.transform) {
       this.hover = this.viewport(event, bounds)
-      this.schedule(false)
+      this.requestFrame()
     }
     if (this.touches.has(event.pointerId)) {
       const prior = this.touchGeometry(bounds)
@@ -921,6 +1039,7 @@ export class DrawingCanvas {
     this.pan = undefined
     if (this.canvas.hasPointerCapture(pointer)) this.canvas.releasePointerCapture(pointer)
     this.commitViewTransform()
+    this.requestFrame()
     return true
   }
 
@@ -932,7 +1051,7 @@ export class DrawingCanvas {
       const point = this.point(lastEvent, bounds, gesture.mark.pen, lastPressure)
       gesture.mark.points.splice(1, gesture.mark.points.length - 1, point)
       this.liveStroke.reset()
-      this.liveInkDirty = true
+      this.overlayDirty ||= this.activeInOverlay
       if (!this.local) {
         if (this.networkTimer !== undefined) {
           clearTimeout(this.networkTimer)
@@ -955,7 +1074,7 @@ export class DrawingCanvas {
       if (!this.local) gesture.pending.push(point)
     }
     if (gesture.mark.points.length === sizeBefore) return
-    this.liveInkDirty = true
+    this.overlayDirty ||= this.activeInOverlay
     if (!gesture.provisional && gesture.pending.length && this.networkTimer === undefined) {
       const delay = Math.max(0, sendInterval - (performance.now() - gesture.lastSent))
       this.networkTimer = window.setTimeout(() => {
@@ -1001,6 +1120,7 @@ export class DrawingCanvas {
         if (last?.type === 'mark' && last.mark.id === mark.id) this.localUndo.pop()
       } else {
         mark.complete = true
+        gesture.recordCompletion?.({ id: mark.id, brush: mark.pen.brush, color: mark.pen.color })
       }
     } else if (notify) {
       const saved = !cancel && !wasProvisional && this.flush(gesture) && this.send({ type: 'end', id: mark.id })

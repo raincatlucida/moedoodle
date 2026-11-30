@@ -1,0 +1,25 @@
+#plugins-dialog {
+  box-sizing: border-box;
+  inline-size: min(560px, calc(100vw - 24px));
+  max-block-size: min(680px, calc(100dvh - 24px));
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+#plugins-dialog h2, #plugins-dialog h3 { margin: 0; }
+#plugins-dialog button { min-block-size: 38px; }
+#plugins-list {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 0;
+  list-style: none;
+}
+#plugins-list > li, #plugins-panel {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-medium);
+}
+#plugins-list p { margin: 6px 0; }
+#plugins-panel > p { white-space: pre-line; }
+#plugins-panel > button { margin-block-start: 10px; }
+#plugins-panel .actions { display: flex; flex-wrap: wrap; gap: 6px; }

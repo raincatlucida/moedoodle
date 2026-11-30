@@ -1,0 +1,80 @@
+button#room-game-plugin-toggle {
+  flex: 0 0 auto;
+  inline-size: 3rem;
+  min-block-size: 28px;
+  padding-inline: 2px;
+  border-radius: 999px;
+  background: var(--surface-low);
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+button#room-game-plugin-toggle.is-active {
+  background: var(--pale);
+  color: var(--on-pale);
+}
+
+#room-game-plugin-dialog {
+  inline-size: min(560px, calc(100vw - 24px));
+  max-block-size: min(720px, calc(100dvh - 24px));
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+#room-game-plugin-dialog h3 { margin: 0; }
+#room-game-plugin-dialog button { min-block-size: 40px; }
+#room-game-plugin-title:focus, #room-game-plugin-prompt:focus { outline: none; }
+#room-game-plugin-dialog > p:not(:empty) { margin-block-start: 10px; }
+#room-game-plugin-connection { color: var(--muted); }
+
+#room-game-plugin-timer { font-variant-numeric: tabular-nums; }
+#room-game-plugin-swatch {
+  inline-size: min(100%, 160px);
+  block-size: 62px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-medium);
+  background: var(--game-swatch);
+}
+#room-game-plugin-reveal {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-medium);
+  background: var(--surface-low);
+  white-space: pre-line;
+}
+#room-game-plugin-players { display: grid; gap: 4px; }
+#room-game-plugin-players > li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 10px;
+  padding: 5px 0;
+  border-block-end: 1px solid var(--line);
+}
+#room-game-plugin-players > li > span { color: var(--muted); }
+#room-game-plugin-share-field { inline-size: 100%; }
+
+#room-game-plugin-control {
+  margin-block-start: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-medium);
+}
+#room-game-plugin-control summary {
+  min-block-size: 28px;
+  cursor: pointer;
+}
+#room-game-plugin-control > p {
+  margin-block: 8px;
+  color: var(--muted);
+}
+#room-game-plugin-control-status:empty { display: none; }
+#room-game-plugin-control-credentials {
+  display: grid;
+  gap: 6px;
+}
+#room-game-plugin-control-credentials label { min-inline-size: 0; }
+#room-game-plugin-control-credentials input { inline-size: 100%; }
+
+@media (max-width: 600px) {
+  #room-game-plugin-dialog button { min-block-size: 44px; }
+}

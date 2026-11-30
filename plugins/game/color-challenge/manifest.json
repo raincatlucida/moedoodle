@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "apiVersion": 1,
+  "kind": "game",
+  "id": "color-challenge",
+  "name": "画室色感挑战",
+  "version": "1.0.0",
+  "description": "看色块判断颜色和配色，每题 15 秒。",
+  "entry": "game.json"
+}

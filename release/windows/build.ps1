@@ -43,8 +43,11 @@ try {
         Copy-Item (Join-Path $sourceRoot $path) -Destination $app -Recurse
     }
     Copy-Item (Join-Path $PSScriptRoot 'launch.mjs'), (Join-Path $PSScriptRoot 'README.md') -Destination $bundle
-    $batch = (Get-Content (Join-Path $PSScriptRoot 'Start.cmd') -Raw) -replace '\r?\n', "`r`n"
-    [IO.File]::WriteAllText((Join-Path $bundle 'Start.cmd'), $batch, [Text.Encoding]::ASCII)
+    Copy-Item (Join-Path $sourceRoot 'scripts/restore-backup.mjs') -Destination $bundle
+    foreach ($script in 'Start.cmd', 'Restore.cmd') {
+        $batch = (Get-Content (Join-Path $PSScriptRoot $script) -Raw) -replace '\r?\n', "`r`n"
+        [IO.File]::WriteAllText((Join-Path $bundle $script), $batch, [Text.Encoding]::ASCII)
+    }
     [IO.Compression.ZipFile]::CreateFromDirectory(
         $bundle, (Join-Path $outputRoot "$name.zip"), [IO.Compression.CompressionLevel]::Optimal, $true
     )
