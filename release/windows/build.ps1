@@ -42,9 +42,9 @@ try {
     foreach ($path in 'dist', 'node_modules', 'package.json') {
         Copy-Item (Join-Path $sourceRoot $path) -Destination $app -Recurse
     }
-    Copy-Item (Join-Path $PSScriptRoot 'launch.mjs'), (Join-Path $PSScriptRoot 'README.md') -Destination $bundle
+    Copy-Item (Join-Path $PSScriptRoot 'launch.mjs'), (Join-Path $PSScriptRoot 'update.mjs'), (Join-Path $PSScriptRoot 'README.md') -Destination $bundle
     Copy-Item (Join-Path $sourceRoot 'scripts/restore-backup.mjs') -Destination $bundle
-    foreach ($script in 'Start.cmd', 'Restore.cmd') {
+    foreach ($script in 'Start.cmd', 'Restore.cmd', 'Update.cmd') {
         $batch = (Get-Content (Join-Path $PSScriptRoot $script) -Raw) -replace '\r?\n', "`r`n"
         [IO.File]::WriteAllText((Join-Path $bundle $script), $batch, [Text.Encoding]::ASCII)
     }

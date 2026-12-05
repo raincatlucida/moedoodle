@@ -41,11 +41,12 @@ sh ./start.sh
 
 公网部署时，让 HTTPS 反向代理把网页、`/api/` 和 `/ws` 请求转发给该端口，保留 WebSocket 升级所需的请求头。同时在 Compose 的环境或本地 `.env` 中设置 `PUBLIC_ORIGIN=https://draw.example.com`，值与浏览器访问的协议、域名和端口一致，包含 HTTPS 时服务端会使用安全 Cookie。如果只有一个同机反向代理且后端端口仅能通过该代理访问，可设 `TRUST_PROXY_HOPS=1`，并让代理覆盖或正确追加 `X-Forwarded-For`，以便按真实客户端 IP 限流。
 
-使用 Cloudflare 或 Cloudflare Tunnel 时，`PUBLIC_ORIGIN` 填浏览器地址栏中的 HTTPS 站点，例如 `https://draw.example.com`，修改后重建服务容器。若后端只接受可信代理连接，代理也保留公网 `Host` 并覆盖 `X-Forwarded-Proto`，启用 `TRUST_PROXY_HOPS` 后可直接使用这两个请求头识别访问源。若 Tunnel 设置了 HTTP Host Header 覆盖，使用 `PUBLIC_ORIGIN` 指定公网地址。
+站点默认接受任意公开域名，同一部署可同时经 Cloudflare、Tunnel 或自有反向代理访问。网页和画室使用当前访问的域名建立会话，浏览器仍按站点隔离登录状态。固定单一公开地址时，设 `ALLOW_ALL_ORIGINS=0` 并填 `PUBLIC_ORIGIN`，例如 `https://draw.example.com`。旧浏览器缺少 Fetch Metadata 请求头时也可通过固定来源访问。
 
 | 配置 | 默认值或用途 |
 | --- | --- |
 | `PUBLIC_ORIGIN` | 公网访问源，例如 `https://draw.example.com` |
+| `ALLOW_ALL_ORIGINS` | 默认 `1`，接受任意部署域名发起的同源请求。设为 `0` 恢复固定来源校验 |
 | `TRUST_PROXY_HOPS` | 默认 `0`，不信任转发请求头。仅在后端端口与可信代理隔离时按实际跳数设置 |
 | `PUBLISH_HOST` | Compose 发布地址，默认 `127.0.0.1`。内网需要直接访问时可设为 `0.0.0.0` |
 | `PUBLISH_PORT` | Compose 发布端口，默认 `8080` |
@@ -158,11 +159,13 @@ Docker 用户可在容器中运行 `node /app/ops/restore-backup.mjs`。使用�
 
 ### 更新
 
-管理员打开后台时会收到新版提示，也可以点「检查更新」。有可更新的正式版本时，复制弹窗里的命令，在原 Docker Compose 项目目录执行。命令固定到所选版本，需 Docker Compose v2 和 Python 3.9 或更新版本。
+管理员打开后台时会自动检查 GitHub 上适用于当前部署的正式版本，也可以点「检查更新」。更新面板提供对应的 Docker 或 Windows 安装包。有可更新的 Docker 版本时，可复制弹窗里的版本命令，在原 Docker Compose 项目目录执行。命令需 Docker Compose v2 和 Python 3.9 或更新版本。
 
 ```sh
 ./update.sh --release vX.Y.Z
 ```
+
+在 v1.2.2 及更新版本的部署目录运行 `./update.sh --latest`，可以让脚本自动选择有 Docker 包的最新正式版本。
 
 v1.2.0 及更早的更新脚本只接受纯数字标签。升级到 v1.2.1-fix 时，先备份，再将新版部署文件更新到原 Compose 项目目录（保留 `.env` 和数据卷），然后在该目录执行 `./update.sh --release v1.2.1-fix`。已有自定义 Compose 设置时，合并新版配置以保留原有设置。
 

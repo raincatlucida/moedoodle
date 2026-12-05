@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from zipfile import ZipFile
 
 REPOSITORY = "raincatlucida/moedoodle"
-API = f"https://api.github.com/repos/{REPOSITORY}/releases/tags"
+API = f"https://api.github.com/repos/{REPOSITORY}/releases"
 RELEASES = f"https://github.com/{REPOSITORY}/releases/download"
 VERSION = re.compile(r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}(?:-fix)?")
 MAX_ARCHIVE = 128 * 1024 * 1024
@@ -30,20 +30,27 @@ class ReleaseRedirect(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def asset_metadata(tag):
-    request = Request(f"{API}/{tag}", headers={
+def fetch_metadata(url):
+    request = Request(url, headers={
         "Accept": "application/vnd.github+json", "User-Agent": "moewdoodle-update",
     })
     with build_opener(ReleaseRedirect()).open(request, timeout=15) as response:
         metadata = response.read(1024 * 1024 + 1)
+        has_next = bool(re.search(r'rel="next"', response.headers.get("Link", "")))
     if len(metadata) > 1024 * 1024:
         raise ValueError("发布元数据过大")
-    release = json.loads(metadata)
-    if release.get("tag_name") != tag or release.get("draft") is not False or release.get("prerelease") is not False:
+    return json.loads(metadata), has_next
+
+
+def asset_metadata(release, tag):
+    if not isinstance(release, dict) or release.get("tag_name") != tag or release.get("draft") is not False or release.get("prerelease") is not False:
         raise ValueError("仅支持已发布的正式版本")
     name = f"moedoodle-{tag}.zip"
     url = f"{RELEASES}/{tag}/{name}"
-    for asset in release.get("assets", []):
+    assets = release.get("assets")
+    for asset in assets if isinstance(assets, list) else []:
+        if not isinstance(asset, dict):
+            continue
         size = asset.get("size")
         digest = asset.get("digest")
         if (asset.get("name") == name and asset.get("state") == "uploaded"
@@ -103,12 +110,43 @@ def version_key(version):
     return (*map(int, version.removesuffix("-fix").split(".")), not version.endswith("-fix"))
 
 
+def latest_docker_release(current):
+    if not VERSION.fullmatch(current):
+        raise ValueError("当前运行的版本号无效")
+    best = None
+    for page in range(1, 11):
+        releases, has_next = fetch_metadata(f"{API}?per_page=100&page={page}")
+        if not isinstance(releases, list):
+            raise ValueError("GitHub 返回了无效的发布列表")
+        for release in releases:
+            if not isinstance(release, dict):
+                continue
+            tag = release.get("tag_name", "")
+            if not isinstance(tag, str) or not tag.startswith("v") or not VERSION.fullmatch(tag[1:]):
+                continue
+            if version_key(tag[1:]) <= version_key(current):
+                continue
+            try:
+                asset_metadata(release, tag)
+            except ValueError:
+                continue
+            if best is None or version_key(tag[1:]) > version_key(best[1:]):
+                best = tag
+        if not has_next:
+            return best
+    raise ValueError("GitHub 发布列表超出检查范围，请指定版本")
+
+
 def prepare(tag, current, destination):
     if not tag.startswith("v") or not VERSION.fullmatch(tag[1:]) or not VERSION.fullmatch(current):
         raise ValueError("只支持 v主版本.次版本.修订号（可带 -fix）的正式发布")
     if version_key(tag[1:]) <= version_key(current):
         raise ValueError(f"当前正在运行 v{current}，请选择更新版本")
-    url, size, digest = asset_metadata(tag)
+    return prepare_asset(tag, asset_metadata(fetch_metadata(f"{API}/tags/{tag}")[0], tag), destination)
+
+
+def prepare_asset(tag, metadata, destination):
+    url, size, digest = metadata
     archive = destination / "release.zip"
     download(url, size, digest, archive)
     return extract(archive, destination / "source", tag)
@@ -144,6 +182,8 @@ if __name__ == "__main__":
     try:
         if sys.argv[1] == "verify-storage":
             verify_storage(json.load(sys.stdin), sys.argv[2], json.loads(sys.argv[3]))
+        elif sys.argv[1] == "--latest":
+            print(latest_docker_release(sys.argv[2]) or "")
         else:
             print(prepare(sys.argv[1], sys.argv[2], Path(sys.argv[3])))
     except Exception as error:

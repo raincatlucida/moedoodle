@@ -35,6 +35,8 @@ jobs:
           $fixture = Join-Path $env:RUNNER_TEMP 'Moedoodle Windows Smoke'
           Expand-Archive -Path "release-output/${env:ZIP_NAME}.zip" -DestinationPath $fixture
           $app = Join-Path $fixture $env:ZIP_NAME
+          & (Join-Path $app 'Update.cmd') --help
+          if ($LASTEXITCODE -ne 0) { throw 'Portable updater entry point failed' }
           $start = Join-Path $app 'Start.cmd'
           $env:MOEWDOODLE_PORT = '55410'
           $env:MOEWDOODLE_NO_BROWSER = '1'

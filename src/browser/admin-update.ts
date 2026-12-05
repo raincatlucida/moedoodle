@@ -2,12 +2,14 @@ import { api, bind, button, dialog, el } from './api.js'
 
 interface UpdateInfo {
   currentVersion: string
-  release: { tag: string; url: string } | null
+  platform: 'docker' | 'windows' | 'source'
+  release: { tag: string; url: string; downloadUrl: string } | null
   checkedAt: number
 }
 
 const releasePage = 'https://github.com/raincatlucida/moedoodle/releases/tag/'
-const releaseTag = /^v(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})$/
+const githubRepo = 'https://github.com/raincatlucida/moedoodle'
+const releaseTag = /^v(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})(?:-fix)?$/
 const dateTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' })
 
 export function setupAdminUpdate(activeOperator: () => string | undefined) {
@@ -18,10 +20,15 @@ export function setupAdminUpdate(activeOperator: () => string | undefined) {
   const summary = el('admin-update-summary')
   const command = el('admin-update-command')
   const releaseLink = el<HTMLAnchorElement>('admin-update-release')
+  const instructions = el('admin-update-instructions')
+  const commandBox = el('admin-update-command-box')
+  const proxyHelp = el('admin-update-proxy-help')
+  const download = el<HTMLAnchorElement>('admin-update-download')
   const copyStatus = el('admin-update-copy-status')
   const prompted = new Set<string>()
   let operator: string | undefined
   let controller: AbortController | undefined
+  let poll: number | undefined
   let releaseAvailable = false
 
   function clearRelease() {
@@ -29,6 +36,7 @@ export function setupAdminUpdate(activeOperator: () => string | undefined) {
     detailsButton.hidden = true
     if (popup.open) popup.close()
     releaseLink.removeAttribute('href')
+    download.removeAttribute('href')
     copyStatus.textContent = ''
   }
 
@@ -58,7 +66,7 @@ export function setupAdminUpdate(activeOperator: () => string | undefined) {
     status.textContent = '正在检查更新…'
     checkButton.disabled = true
     try {
-      const { currentVersion, release, checkedAt } = await api<UpdateInfo>('admin/update', 'GET', undefined, pending.signal)
+      const { currentVersion, release, checkedAt, platform } = await api<UpdateInfo>('admin/update', 'GET', undefined, pending.signal)
       if (!authorized()) return
       if (release && (!releaseTag.test(release.tag) || release.url !== releasePage + release.tag)) {
         throw new Error('版本信息无效')
@@ -69,6 +77,20 @@ export function setupAdminUpdate(activeOperator: () => string | undefined) {
         clearRelease()
         return
       }
+      const docker = platform === 'docker'
+      const windows = platform === 'windows'
+      const expectedDownload = platform === 'source'
+        ? `${githubRepo}/archive/refs/tags/${release.tag}.zip`
+        : `${githubRepo}/releases/download/${release.tag}/moedoodle-${release.tag}${windows ? '-win' : ''}.zip`
+      if (release.downloadUrl !== expectedDownload) throw new Error('下载地址无效')
+      instructions.textContent = docker
+        ? '在 Docker Compose 项目目录运行命令。更新会备份数据库，画室会短暂停机。'
+        : windows ? '关闭画室后运行安装目录内的 Update.cmd，或下载 Windows 便携包。'
+          : '下载同版本源码后，按当前部署方式升级。'
+      commandBox.hidden = !docker
+      proxyHelp.hidden = !docker
+      download.href = expectedDownload
+      download.textContent = docker ? '下载 Docker 部署包' : windows ? '下载 Windows 便携包' : '下载源码'
       summary.textContent = `当前版本 ${currentVersion}，可更新到 ${release.tag}。`
       command.textContent = './update.sh --release ' + release.tag
       releaseLink.href = release.url
@@ -89,6 +111,7 @@ export function setupAdminUpdate(activeOperator: () => string | undefined) {
   }
 
   function leave() {
+    window.clearInterval(poll)
     controller?.abort()
     controller = undefined
     operator = undefined
@@ -103,6 +126,7 @@ export function setupAdminUpdate(activeOperator: () => string | undefined) {
     leave()
     operator = id
     void check()
+    poll = window.setInterval(() => { if (!document.hidden) void check() }, 5 * 60_000)
   }
 
   bind('admin-update-check', check)

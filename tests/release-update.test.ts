@@ -9,8 +9,8 @@ import { createReleaseCheck } from '../src/host/release-update.js'
 import { createHost } from '../src/host/app.js'
 
 const repo = 'https://github.com/raincatlucida/moedoodle/releases'
-function release(tag: string) {
-  const name = `moedoodle-${tag}.zip`
+function release(tag: string, windows = false) {
+  const name = `moedoodle-${tag}${windows ? "-win" : ""}.zip`
   return {
     tag_name: tag, draft: false, prerelease: false,
     assets: [{
@@ -22,10 +22,10 @@ function release(tag: string) {
 
 test('release checks require a newer stable tag and an official checksummed Docker asset', async () => {
   const next = release('v1.10.0')
-  const check = (data: unknown) => createReleaseCheck(async () => Response.json(data), '1.9.9')()
-  assert.deepEqual((await check(next)).release, { tag: 'v1.10.0', url: repo + '/tag/v1.10.0' })
+  const check = (data: unknown) => createReleaseCheck(async () => Response.json([data]), '1.9.9')()
+  assert.equal((await check(next)).release?.downloadUrl, next.assets[0].browser_download_url)
   assert.equal((await check(release('v1.10.0-fix'))).release?.tag, 'v1.10.0-fix')
-  assert.equal((await createReleaseCheck(async () => Response.json(next), '1.10.0-fix')()).release?.tag, 'v1.10.0')
+  assert.equal((await createReleaseCheck(async () => Response.json([next]), '1.10.0-fix')()).release?.tag, 'v1.10.0')
   for (const invalid of [
     release('v1.9.9'), release('v1.9.8'), release('v1.10.0-rc.1'),
     { ...next, draft: true }, { ...next, prerelease: true }, { ...next, assets: [] },
@@ -34,12 +34,23 @@ test('release checks require a newer stable tag and an official checksummed Dock
   ]) assert.equal((await check(invalid)).release, null)
 })
 
+test('Windows selects the newest valid portable package across release pages', async () => {
+  const portable = release('v1.2.2', true)
+  const check = createReleaseCheck(async url => new URL(String(url)).searchParams.get('page') === '1'
+    ? Response.json([release('v2.0.0'), release('v1.2.1', true)], { headers: { Link: '<https://api.github.com/example>; rel="next"' } })
+    : Response.json([portable, release('v1.2.0', true)]), '1.2.0', undefined, 'windows')
+  const result = await check()
+  assert.equal(result.platform, 'windows')
+  assert.equal(result.release?.downloadUrl, portable.assets[0].browser_download_url)
+  assert.equal(result.release?.digest, portable.assets[0].digest)
+})
+
 test('release checks coalesce concurrent requests, cache success and recover after an outage', async () => {
   let now = 50
   let requests = 0
   const check = createReleaseCheck(async () => {
     requests++
-    return requests === 1 ? new Response(null, { status: 503 }) : Response.json(release('v2.0.0'))
+    return requests === 1 ? new Response(null, { status: 503 }) : Response.json([release('v2.0.0')])
   }, '1.0.1', () => now)
   const results = await Promise.allSettled([check(), check()])
   assert.deepEqual(results.map(result => result.status), ['rejected', 'rejected'])

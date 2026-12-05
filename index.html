@@ -1406,13 +1406,14 @@
       <button type="button" class="quiet" data-close="admin-update-dialog" aria-label="关闭" autofocus>✕</button>
     </div>
     <p id="admin-update-summary"></p>
-    <p>在部署 Docker Compose 的主机上，从项目目录运行下面的命令。更新会备份数据库，服务会短暂停机。</p>
-    <div class="admin-update-command">
+    <p id="admin-update-instructions"></p>
+    <div id="admin-update-command-box" class="admin-update-command">
       <code id="admin-update-command"></code>
       <button id="admin-update-copy" class="quiet compact-btn" type="button">复制命令</button>
     </div>
     <p id="admin-update-copy-status" role="status"></p>
-    <p class="muted">主机需通过代理访问 GitHub 时，可先设置 <code>HTTPS_PROXY</code>。</p>
+    <p id="admin-update-proxy-help" class="muted">主机需通过代理访问 GitHub 时，可先设置 <code>HTTPS_PROXY</code>。</p>
+    <a id="admin-update-download" target="_blank" rel="noopener noreferrer">下载安装包</a>
     <a id="admin-update-release" target="_blank" rel="noopener noreferrer">查看 GitHub 发布说明</a>
   </dialog>
   <dialog id="admin-ban-dialog" class="miuix-dialog" aria-labelledby="admin-ban-heading">

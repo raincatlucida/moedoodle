@@ -1,4 +1,4 @@
-import { createHash, randomInt, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import express, { type Request, type Response } from 'express'
 import { createServer } from 'node:http'
@@ -39,8 +39,10 @@ interface HostOptions {
   personalAiMasterKey?: string
   site: string
   publicOrigin?: string
+  allowAllOrigins?: boolean
   trustProxyHops?: number
   setupToken?: string
+  releasePlatform?: 'docker' | 'windows' | 'source'
   updatePending?: () => boolean
   localAdminSetup?: 'loopback' | { gateway: string }
   deliverVerification?: (email: string, token: string) => Promise<void>
@@ -391,7 +393,7 @@ export function compressionMiddleware(request: Request, response: Response, next
 }
 
 export function createHost(options: HostOptions) {
-  const checkRelease = createReleaseCheck()
+  const checkRelease = createReleaseCheck(fetch, undefined, Date.now, options.releasePlatform)
   const startedAt = Date.now()
   const publicUrl = options.publicOrigin ? new URL(options.publicOrigin) : undefined
   if (publicUrl && (!['http:', 'https:'].includes(publicUrl.protocol) || publicUrl.href !== publicUrl.origin + '/')) {
@@ -417,8 +419,27 @@ export function createHost(options: HostOptions) {
   // 代理应保留 Host。改写 Host 的部署须显式配置 PUBLIC_ORIGIN。
   const expectedOrigin = (headers: Request['headers']) => publicUrl?.origin
     ?? `${secureOrigin(headers) ? 'https' : 'http'}://${headers.host}`
+  function browserOrigin(headers: Request['headers']) {
+    if (!options.allowAllOrigins || headers['sec-fetch-site'] !== 'same-origin' ||
+      typeof headers.origin !== 'string') return
+    const url = URL.parse(headers.origin)
+    if (url?.origin === headers.origin && (url.protocol === 'http:' || url.protocol === 'https:')) return url
+  }
+  const allowsOrigin = (headers: Request['headers']) =>
+    headers.origin === expectedOrigin(headers) || Boolean(browserOrigin(headers))
+  const socketProofKey = randomBytes(32)
+  const socketProof = (origin: string, session: string, expires: string) =>
+    createHmac('sha256', socketProofKey).update(JSON.stringify([origin, session, expires])).digest('hex')
+  function validSocketProof(headers: Request['headers'], session: string) {
+    if (!options.allowAllOrigins || !headers.origin) return false
+    const protocol = headers['sec-websocket-protocol']
+    const match = typeof protocol === 'string' && /^moew\.(\d{13})\.([0-9a-f]{64})$/.exec(protocol)
+    if (!match || Number(match[1]) < Date.now()) return false
+    return timingSafeEqual(Buffer.from(match[2]), Buffer.from(socketProof(headers.origin, session, match[1])))
+  }
   const cookieOptions = (headers: Request['headers']) => ({
-    httpOnly: true, sameSite: 'lax' as const, path: '/', secure: secureOrigin(headers),
+    httpOnly: true, sameSite: 'lax' as const, path: '/',
+    secure: secureOrigin(headers) || browserOrigin(headers)?.protocol === 'https:',
   })
   const setupToken = options.setupToken
   const hash = (value: string) => createHash('sha256').update(value).digest()
@@ -429,6 +450,7 @@ export function createHost(options: HostOptions) {
     if (setupToken) return setupTokenDigest ? 'token' : undefined
     const local = options.localAdminSetup
     if (!local || publicUrl || options.trustProxyHops || !isLoopbackAuthority(request.headers.host)) return
+    if (request.headers.origin !== undefined && request.headers.origin !== expectedOrigin(request.headers)) return
     if (Object.keys(request.headers).some(name =>
       name === 'forwarded' || name === 'via' || name === 'x-real-ip' || name.startsWith('x-forwarded-'),
     )) return
@@ -484,7 +506,7 @@ export function createHost(options: HostOptions) {
     response.set('Cache-Control', 'no-store')
     const nativeGameControl = request.method === 'POST' && request.headers.origin === undefined
       && (request.path === gameControlMcpPath.slice('/api'.length) || request.path === '/game-control/answer')
-    if (!['GET', 'HEAD'].includes(request.method) && !nativeGameControl && request.headers.origin !== expectedOrigin(request.headers)) {
+    if (!['GET', 'HEAD'].includes(request.method) && !nativeGameControl && !allowsOrigin(request.headers)) {
       response.status(403).json({ error: '请求来源不匹配' })
       return
     }
@@ -534,6 +556,21 @@ export function createHost(options: HostOptions) {
   })
 
   function user(request: Request) { return store.authenticate(sessionToken(request)) }
+  // 浏览器的 WebSocket 握手可能不带 Fetch Metadata，先通过同源 POST 验证会话和公开来源。
+  app.post('/api/ws-proof', (request, response) => {
+    const session = sessionToken(request)
+    if (!session || !store.isSessionActive(session)) {
+      response.status(401).json({ error: '请先登录' })
+      return
+    }
+    const origin = browserOrigin(request.headers)?.origin
+    if (!origin || origin === expectedOrigin(request.headers)) {
+      response.json({ proof: null })
+      return
+    }
+    const expires = String(Date.now() + 15_000)
+    response.json({ proof: `moew.${expires}.${socketProof(origin, session, expires)}` })
+  })
   const gameControl = registerGameControl(app, {
     account: user,
     findConnection(request, account, roomId) {
@@ -549,7 +586,7 @@ export function createHost(options: HostOptions) {
       return Boolean(client && client.user.id === actor && client.room === room && rooms.active.get(room.id) === room
         && socket.readyState === WebSocket.OPEN && store.isSessionActive(client.token))
     },
-    origin: request => expectedOrigin(request.headers),
+    origin: request => browserOrigin(request.headers)?.origin ?? expectedOrigin(request.headers),
     allow: (key, max) => limit.allow(key, max),
   })
   registerGameMcp(app, gameControl)
@@ -1607,8 +1644,9 @@ export function createHost(options: HostOptions) {
     }
     const token = sessionToken(request)
     const account = store.authenticate(token)
-    if (request.url !== '/ws' || request.headers.origin !== expectedOrigin(request.headers) ||
-      !token || !account || clients.size >= 800 || !limit.allow(`ws:${account.id}`, 20)) {
+    if (request.url !== '/ws' || !token || !account ||
+      (request.headers.origin !== expectedOrigin(request.headers) && !validSocketProof(request.headers, token)) ||
+      clients.size >= 800 || !limit.allow(`ws:${account.id}`, 20)) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       return
     }

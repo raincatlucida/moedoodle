@@ -147,6 +147,44 @@ test('uses the trusted proxy protocol for public HTTP and WebSocket origins and 
   assert.match(logout.headers['set-cookie']?.[0] ?? '', /; Secure/)
 })
 
+test('accepts any deployment domain with same-origin browser metadata after a proxy rewrites Host', async t => {
+  const host = await startHost(':memory:', 'dist/site', { allowAllOrigins: true, localAdminSetup: 'loopback' })
+  t.after(() => host.close())
+  const origin = 'https://alternate.example.test'
+  const post = (path: string, site: string, body: object) => rawRequest(host.origin + path, {
+    method: 'POST',
+    headers: { Origin: origin, 'Sec-Fetch-Site': site, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  for (const site of ['cross-site', 'same-site']) {
+    assert.equal((await post('/api/auth/guest', site, { name: '他站访客' })).status, 403)
+  }
+  assert.equal((await post(setupAdminPath, 'same-origin', firstAdmin)).status, 403)
+  const guest = await post('/api/auth/guest', 'same-origin', { name: '代理访客' })
+  assert.equal(guest.status, 200)
+  const cookie = guest.headers['set-cookie']?.[0]
+  assert(cookie)
+  assert.match(cookie, /; Secure/)
+  const session = cookie.split(';')[0]
+  const proofRequest = (site: string) => rawRequest(host.origin + '/api/ws-proof', {
+    method: 'POST', headers: { Origin: origin, Cookie: session, 'Sec-Fetch-Site': site },
+  })
+  assert.equal((await proofRequest('cross-site')).status, 403)
+  const proofResponse = await proofRequest('same-origin')
+  assert.equal(proofResponse.status, 200)
+  const proof = JSON.parse(proofResponse.body).proof as string
+  const connect = (source: string, protocol: string[] = []) =>
+    new WebSocket(host.origin.replace('http', 'ws') + '/ws', protocol, { origin: source, headers: { Cookie: session } })
+  const rejected = connect(origin)
+  const [error] = await once(rejected, 'error')
+  assert.match((error as Error).message, /403/)
+  const otherOrigin = connect('https://other.example.test', [proof])
+  assert.match(((await once(otherOrigin, 'error'))[0] as Error).message, /403/)
+  const accepted = connect(origin, [proof])
+  t.after(() => accepted.terminate())
+  await once(accepted, 'open')
+})
+
 test('first-run admin setup creates just one administrator and stays closed on reopen', async t => {
   const folder = await mkdtemp(join(tmpdir(), 'moewdoodle-first-admin-'))
   const database = join(folder, 'web.sqlite')

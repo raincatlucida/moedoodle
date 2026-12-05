@@ -11,6 +11,7 @@ FROM node:24-bookworm-slim
 WORKDIR /app
 LABEL org.moedoodle.update-gate="1"
 ENV NODE_ENV=production \
+    MOEW_RELEASE_PLATFORM=docker \
     HOST=0.0.0.0 \
     PORT=8080 \
     DB_PATH=/app/data/moewdoodle-web.sqlite

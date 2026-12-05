@@ -10,7 +10,9 @@
 
 从后台下载完整 SQLite 备份后，可拖到 `Restore.cmd` 上生成新的 `data/restored.sqlite`。工具会校验完整性并撤销旧登录会话。恢复后可在命令提示符设置 `MOEWDOODLE_DB_PATH` 指向恢复文件，再运行 `Start.cmd`。
 
-更新时先下载完整备份，再停止旧服务。将新版完整解压到另一个目录，在新版目录执行 `Restore.cmd "备份文件路径" "新版目录\data\moewdoodle-web.sqlite"`，随后运行新版 `Start.cmd`。旧目录完整保留，便于切回。
+关闭画室后双击 `Update.cmd`，脚本会从 GitHub 下载并校验最新的 Windows x64 便携版，在同级目录准备新版。默认 SQLite 数据和 AI 密钥会复制到新版。准备完成后运行新版的 `Start.cmd`，旧目录可用于回退。
+
+使用自定义数据库路径时，在启动新版前先下载完整备份，在新版目录执行 `Restore.cmd "备份文件路径" "新版目录\data\moewdoodle-web.sqlite"`，并移除指向旧库的 `MOEWDOODLE_DB_PATH` 配置。
 
 已配置 AI 插件时，备份和恢复也要保留原数据库旁的 `.ai-key` 文件。首次启动恢复库前，将密钥复制到恢复库旁，文件名为恢复库文件名加 `.ai-key`。如果用 `MOEW_AI_PERSONAL_MASTER_KEY` 配置密钥，恢复后沿用原值。
 

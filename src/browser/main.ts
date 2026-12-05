@@ -445,6 +445,7 @@ function initApp() {
     password: string
     resuming: boolean
     socket?: WebSocket
+    requestingProof?: boolean
     joined: boolean
     retries: number
     lastAudioMessage: number
@@ -2018,8 +2019,22 @@ function initApp() {
     updateTools(false, false)
   }
 
-  function connect(connection: NonNullable<typeof roomConnection>) {
-    if (roomConnection !== connection) return
+  function retryRoom(connection: RoomConnection) {
+    if (navigator.onLine === false) {
+      connectionStatus('网络已断开，恢复后自动重连…', true)
+      return
+    }
+    if (connection.retries >= 7) {
+      connectionStatus('连接失败', true)
+      return
+    }
+    connectionStatus('连接已中断，正在重连…')
+    const retryIn = Math.min(500 * 2 ** connection.retries++, 6000)
+    connection.timer = window.setTimeout(() => connect(connection), retryIn)
+  }
+
+  async function connect(connection: RoomConnection) {
+    if (roomConnection !== connection || connection.requestingProof) return
     if (connection.socket?.readyState === WebSocket.OPEN || connection.socket?.readyState === WebSocket.CONNECTING) return
     clearTimeout(connection.timer)
     connection.timer = undefined
@@ -2028,15 +2043,27 @@ function initApp() {
       return
     }
     connection.joined = false
+    connectionStatus(connection.retries ? '连接已中断，正在重连…' : '正在连接画室…')
+    connection.requestingProof = true
+    let proof: string | null = null
+    try {
+      ;({ proof } = await api<{ proof: string | null }>('ws-proof', 'POST', {}, AbortSignal.timeout(5000)))
+    } catch {
+      if (roomConnection === connection) retryRoom(connection)
+      return
+    } finally {
+      connection.requestingProof = false
+    }
+    if (roomConnection !== connection) return
+    if (!navigator.onLine) { retryRoom(connection); return }
     let rejected = false
     const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const socket = new WebSocket(`${scheme}//${location.host}/ws`)
+    const socket = new WebSocket(`${scheme}//${location.host}/ws`, proof ?? [])
     connection.socket = socket
     const current = () => roomConnection === connection && connection.socket === socket
     const joinDeadline = window.setTimeout(() => {
       if (current() && !connection.joined) socket.close(4000, 'join timeout')
     }, 9000)
-    connectionStatus(connection.retries ? '连接已中断，正在重连…' : '正在连接画室…')
     socket.addEventListener('open', () => {
       if (!current()) return
       lines.clear()
@@ -2143,17 +2170,7 @@ function initApp() {
         feedback(event.code === 4001 ? '此身份已在另一页面接管画室' : '当前画室连接已结束')
         return
       }
-      if (navigator.onLine === false) {
-        connectionStatus('网络已断开，恢复后自动重连…', true)
-        return
-      }
-      if (connection.retries >= 7) {
-        connectionStatus('连接失败', true)
-        return
-      }
-      connectionStatus('连接已中断，正在重连…')
-      const retryIn = Math.min(500 * 2 ** connection.retries++, 6000)
-      connection.timer = window.setTimeout(() => connect(connection), retryIn)
+      retryRoom(connection)
     })
   }
 

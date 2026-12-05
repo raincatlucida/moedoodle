@@ -5,10 +5,12 @@ CDPATH='' cd "$(dirname "$0")"
 service=moewdoodle
 wait_seconds=${MOEW_UPDATE_WAIT_SECONDS:-90}
 release=''
+latest=0
 case "$#" in
   0) ;;
+  1) if [ "$1" = '--latest' ]; then latest=1; else exit 2; fi ;;
   2) if [ "$1" = '--release' ]; then release=$2; else exit 2; fi ;;
-  *) printf '%s\n' '用法：./update.sh [--release v主版本.次版本.修订号]' >&2; exit 2 ;;
+  *) printf '%s\n' '用法：./update.sh [--latest | --release v主版本.次版本.修订号]' >&2; exit 2 ;;
 esac
 if [ "$#" -eq 2 ] && [ -z "$release" ]; then exit 2; fi
 case "$wait_seconds" in
@@ -33,6 +35,14 @@ resolve_compose_files
 current=$(docker compose ps --status running --quiet "$service")
 if [ -z "$current" ]; then
   printf '%s\n' '当前没有运行中的画室。初次部署请用 ./start.sh。' >&2; exit 1
+fi
+if [ "$latest" -eq 1 ]; then
+  version=$(docker exec "$current" node -p 'require("/app/package.json").version')
+  release=$(python3 scripts/release-update.py --latest "$version")
+  if [ -z "$release" ]; then
+    printf '暂无适用于 Docker 的更新。当前版本 v%s。\n' "$version"
+    exit 0
+  fi
 fi
 stamp=$(date -u +%Y%m%dT%H%M%SZ)-$$
 state="/app/data/maintenance/$stamp"

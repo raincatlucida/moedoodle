@@ -51,6 +51,7 @@ test('admin update notices are scoped to the admin view, with one automatic popu
       else Reflect.deleteProperty(globalThis, key)
     })
   }
+  replaceGlobal('window', { setInterval: () => 1, clearInterval: () => undefined })
   replaceGlobal('document', { getElementById: node, querySelector: () => (popup.open ? popup : null) })
   replaceGlobal('sessionStorage', { getItem: (key: string) => storage.get(key), setItem: (key: string, value: string) => storage.set(key, value) })
   replaceGlobal('fetch', (url: RequestInfo | URL, request?: RequestInit) => {
@@ -62,7 +63,9 @@ test('admin update notices are scoped to the admin view, with one automatic popu
   const tag = 'v1.2.3'
   const url = 'https://github.com/raincatlucida/moedoodle/releases/tag/' + tag
   const release = (candidateUrl = url) => Response.json({
-    currentVersion: 'v1.0.1', release: { tag, url: candidateUrl }, checkedAt: 1953850800000,
+    currentVersion: 'v1.0.1', platform: 'docker',
+    release: { tag, url: candidateUrl, downloadUrl: `https://github.com/raincatlucida/moedoodle/releases/download/${tag}/moedoodle-${tag}.zip` },
+    checkedAt: 1953850800000,
   })
 
   updates.enter('admin')
@@ -101,4 +104,14 @@ test('admin update notices are scoped to the admin view, with one automatic popu
   await setImmediate()
   assert.equal(details.hidden, true)
   assert.equal(status.textContent, '暂时无法检查更新')
+
+  check.dispatchEvent(new Event('click'))
+  await setImmediate()
+  const downloadUrl = `https://github.com/raincatlucida/moedoodle/releases/download/${tag}/moedoodle-${tag}-win.zip`
+  resolveResponse(Response.json({ platform: 'windows', currentVersion: '1.2.2', checkedAt: 1953850800000, release: { tag, url, downloadUrl } }))
+  await setImmediate()
+  assert.equal(node('admin-update-command-box').hidden, true)
+  assert.equal(node('admin-update-download').href, downloadUrl)
+  assert.match(node('admin-update-instructions').textContent, /Update.cmd/)
+  updates.leave()
 })

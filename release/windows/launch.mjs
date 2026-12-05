@@ -19,6 +19,8 @@ const host = createHost({
   personalAiMasterKey: loadPersonalAiMasterKey(database),
   site: fileURLToPath(new URL('./app/dist/site', import.meta.url)),
   localAdminSetup: 'loopback',
+  releasePlatform: 'windows',
+  allowAllOrigins: process.env.ALLOW_ALL_ORIGINS !== '0',
 })
 
 function stop() {

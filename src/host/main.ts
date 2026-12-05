@@ -41,6 +41,8 @@ if (process.argv[2] === 'import-legacy') {
   const host = createHost({
     ...accountMailOptions(),
     database, site: 'dist/site', publicOrigin: process.env.PUBLIC_ORIGIN || undefined, trustProxyHops,
+    allowAllOrigins: process.env.ALLOW_ALL_ORIGINS !== '0',
+    releasePlatform: process.env.MOEW_RELEASE_PLATFORM === 'docker' ? 'docker' : 'source',
     setupToken: process.env.ADMIN_SETUP_TOKEN, localAdminSetup: localAdminSetup(bindAddress),
     personalAiMasterKey: loadPersonalAiMasterKey(database),
     updatePending: () => {
