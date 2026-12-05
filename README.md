@@ -41,6 +41,8 @@ sh ./start.sh
 
 公网部署时，让 HTTPS 反向代理把网页、`/api/` 和 `/ws` 请求转发给该端口，保留 WebSocket 升级所需的请求头。同时在 Compose 的环境或本地 `.env` 中设置 `PUBLIC_ORIGIN=https://draw.example.com`，值与浏览器访问的协议、域名和端口一致，包含 HTTPS 时服务端会使用安全 Cookie。如果只有一个同机反向代理且后端端口仅能通过该代理访问，可设 `TRUST_PROXY_HOPS=1`，并让代理覆盖或正确追加 `X-Forwarded-For`，以便按真实客户端 IP 限流。
 
+使用 Cloudflare 或 Cloudflare Tunnel 时，`PUBLIC_ORIGIN` 填浏览器地址栏中的 HTTPS 站点，例如 `https://draw.example.com`，修改后重建服务容器。若后端只接受可信代理连接，代理也保留公网 `Host` 并覆盖 `X-Forwarded-Proto`，启用 `TRUST_PROXY_HOPS` 后可直接使用这两个请求头识别访问源。若 Tunnel 设置了 HTTP Host Header 覆盖，使用 `PUBLIC_ORIGIN` 指定公网地址。
+
 | 配置 | 默认值或用途 |
 | --- | --- |
 | `PUBLIC_ORIGIN` | 公网访问源，例如 `https://draw.example.com` |
@@ -162,6 +164,8 @@ Docker 用户可在容器中运行 `node /app/ops/restore-backup.mjs`。使用�
 ./update.sh --release vX.Y.Z
 ```
 
+v1.2.0 及更早的更新脚本只接受纯数字标签。升级到 v1.2.1-fix 时，先备份，再将新版部署文件更新到原 Compose 项目目录（保留 `.env` 和数据卷），然后在该目录执行 `./update.sh --release v1.2.1-fix`。已有自定义 Compose 设置时，合并新版配置以保留原有设置。
+
 通过代理下载时，在运行命令的宿主机终端设置 `HTTPS_PROXY`。脚本从 [GitHub Releases](https://github.com/raincatlucida/moedoodle/releases) 下载 Docker ZIP，按 GitHub 记录校验大小和 SHA-256，构建成功后才短暂停服。更新沿用原来的 Compose 配置和数据卷，先备份 SQLite，再验证新版。验证失败会恢复旧镜像和更新前的数据库。备份和失败现场在数据卷的 `/app/data/maintenance/`，正式更新宜安排在对局结束后。
 
 更新后用原目录的 `./start.sh` 启动，脚本会读取 `.moew-release.yml` 沿用已验证的镜像。自行使用 Compose 重建容器时也需要载入这个覆盖文件。直接更新本地源码时，可运行不带参数的 `./update.sh`。要制作可供更新的 Docker 发布包，运行 `python3 scripts/make-docker-release.py <输出目录>`，将 `moedoodle-v<版本>.zip` 上传到与 `package.json` 版本一致的正式标签。
@@ -180,5 +184,6 @@ Windows 用户按[便携版说明](release/windows/README.md)在新版目录还�
 - 管理员可在服务设置调整历史记录与游客保留天数。未收藏历史和符合清理条件的闲置游客默认保留 30 天。游客自动清理可关闭，正在使用或仍关联作品的账号会保留。
 - 对局设置提供换词库、禁言和移出玩家等操作。普通玩家可发起或参与投票，房主和管理员可直接管理当前房间。
 - 自由试画退出时可选择保存或丢弃本机复盘，也可在画笔浮窗导入、导出笔迹 JSON。在外观设置可切换 Material 3 配色、调整统一的界面透明度和自定义画板底色。
-- 正式账号可绑定邮箱。默认部署支持管理员手动验证。自定义 Node Host 可向 `createHost` 提供 `deliverVerification` 接入邮件发送服务。
+- 正式账号可在账号设置用当前密码绑定邮箱和修改登录用户名。登录页的「忘记密码」向已验证邮箱发送一次性验证码，30 分钟内有效。
+- 在 `.env` 配置 `MOEW_RESEND_API_KEY` 和 `MOEW_MAIL_FROM` 并重启服务，即可启用邮箱验证和找回密码邮件。发件地址须属于 [Resend 已验证的发送域名](https://resend.com/docs/dashboard/domains/introduction)。自定义 Node Host 可向 `createHost` 提供 `deliverVerification` 与 `deliverPasswordReset`。
 - 管理员可在成员列表设置已注册账号的角色，并按时长或永久封禁账号。角色变更和封禁会结束现有会话。被封禁玩家在验证密码后可查看封禁原因和解封剩余时间。

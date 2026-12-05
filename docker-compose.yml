@@ -14,6 +14,8 @@ services:
       MOEW_AI_OPENAI_KEY: "${MOEW_AI_OPENAI_KEY:-}"
       MOEW_AI_OPENAI_MODEL: "${MOEW_AI_OPENAI_MODEL:-}"
       MOEW_AI_PERSONAL_MASTER_KEY: "${MOEW_AI_PERSONAL_MASTER_KEY:-}"
+      MOEW_RESEND_API_KEY: "${MOEW_RESEND_API_KEY:-}"
+      MOEW_MAIL_FROM: "${MOEW_MAIL_FROM:-}"
     volumes:
       - web_data:/app/data
     restart: unless-stopped

@@ -263,6 +263,10 @@ export class Store {
           account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
           email TEXT NOT NULL, digest TEXT NOT NULL, expires INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS password_resets (
+          account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+          digest TEXT NOT NULL, expires INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS rankings (
           account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
           score INTEGER NOT NULL DEFAULT 0, flowers INTEGER NOT NULL DEFAULT 0
@@ -326,6 +330,7 @@ export class Store {
       this.toolPlugins = new ToolPluginStore(this.db, auditPlugin)
       this.db.prepare('DELETE FROM web_sessions WHERE expires <= ?').run(Date.now())
       this.db.prepare('DELETE FROM email_verifications WHERE expires <= ?').run(Date.now())
+      this.db.prepare('DELETE FROM password_resets WHERE expires <= ?').run(Date.now())
     } catch (error) {
       this.db.close()
       throw error
@@ -361,24 +366,48 @@ export class Store {
     return { email: row?.email ?? null, verified: Boolean(row?.verified) }
   }
 
+  username(id: string) {
+    const username = this.db.prepare('SELECT username FROM accounts WHERE id = ?').get(id)?.username
+    return typeof username === 'string' ? username : null
+  }
+
   rename(id: string, name: string) {
     this.db.prepare('UPDATE accounts SET name = ? WHERE id = ?').run(name, id)
   }
 
+  async bindRecoveryEmail(id: string, email: string, current: string) {
+    const record = this.db.prepare('SELECT password FROM accounts WHERE id = ?').get(id)?.password
+    if (typeof record !== 'string' || !await matchesPassword(current, record)) return 'denied'
+    return this.updateBoundEmail(id, email, record)
+  }
+
   bindEmail(id: string, email: string) {
+    return this.updateBoundEmail(id, email) === 'bound'
+  }
+
+  private updateBoundEmail(id: string, email: string, expectedPassword?: string) {
     this.db.exec('BEGIN IMMEDIATE')
     try {
+      if (expectedPassword !== undefined && !this.db.prepare(`SELECT 1 FROM accounts
+        WHERE id = ? AND password = ? AND role <> 'guest' AND NOT (${activeBan})`).get(id, expectedPassword, Date.now())) {
+        this.db.exec('ROLLBACK')
+        return 'denied'
+      }
       if (this.db.prepare('SELECT 1 FROM account_emails WHERE email = ? AND account <> ?').get(email, id)) {
         this.db.exec('ROLLBACK')
-        return false
+        return 'duplicate'
       }
       const updated = this.db.prepare(`
         INSERT INTO account_emails(account, email) VALUES (?, ?)
         ON CONFLICT(account) DO UPDATE SET email = excluded.email, verified = 0 WHERE email <> excluded.email
       `).run(id, email)
-      if (updated.changes) this.db.prepare('DELETE FROM email_verifications WHERE account = ?').run(id)
+      if (updated.changes) {
+        this.db.prepare('DELETE FROM email_verifications WHERE account = ?').run(id)
+        this.db.prepare('DELETE FROM password_resets WHERE account = ?').run(id)
+        if (expectedPassword !== undefined) this.audit(id, 'account-email-changed', id)
+      }
       this.db.exec('COMMIT')
-      return true
+      return 'bound'
     } catch (error) {
       this.db.exec('ROLLBACK')
       throw error
@@ -390,6 +419,7 @@ export class Store {
     try {
       const updated = this.db.prepare('UPDATE account_emails SET verified = ? WHERE account = ?').run(Number(verified), id)
       this.db.prepare('DELETE FROM email_verifications WHERE account = ?').run(id)
+      if (!verified) this.db.prepare('DELETE FROM password_resets WHERE account = ?').run(id)
       this.db.exec('COMMIT')
       return updated.changes > 0
     } catch (error) {
@@ -439,13 +469,79 @@ export class Store {
       const updated = this.db.prepare(`UPDATE accounts SET password = ?
         WHERE id = ? AND password = ? AND role <> 'guest' AND NOT (${activeBan})`)
         .run(next, id, record, Date.now())
-      if (updated.changes) this.db.prepare('DELETE FROM web_sessions WHERE user = ?').run(id)
+      if (updated.changes) this.revokePasswordCredentials(id)
       this.db.exec('COMMIT')
       return updated.changes > 0
     } catch (error) {
       this.db.exec('ROLLBACK')
       throw error
     }
+  }
+
+  async changeUsername(id: string, current: string, username: string) {
+    const record = this.db.prepare('SELECT password FROM accounts WHERE id = ?').get(id)?.password
+    if (typeof record !== 'string' || !await matchesPassword(current, record)) return 'denied'
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const duplicate = this.db.prepare('SELECT 1 FROM accounts WHERE lower(username) = ? AND id <> ?').get(username, id)
+      const updated = !duplicate && this.db.prepare(`UPDATE accounts SET username = ?
+        WHERE id = ? AND password = ? AND role <> 'guest' AND NOT (${activeBan})`)
+        .run(username, id, record, Date.now())
+      if (updated && updated.changes) this.audit(id, 'account-username-changed', id)
+      this.db.exec('COMMIT')
+      if (duplicate) return 'duplicate'
+      return updated && updated.changes ? 'changed' : 'denied'
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  startPasswordReset(email: string) {
+    const token = randomBytes(24).toString('base64url')
+    const now = Date.now()
+    const row = this.db.prepare(`
+      INSERT INTO password_resets(account, digest, expires)
+      SELECT accounts.id, ?, ? FROM account_emails JOIN accounts ON account_emails.account = accounts.id
+      WHERE email = ? AND verified = 1 AND role <> 'guest' AND ${hasCredentials} AND NOT (${activeBan})
+      ON CONFLICT(account) DO UPDATE SET digest = excluded.digest, expires = excluded.expires
+      RETURNING account
+    `).get(tokenHash(token), now + 30 * 60_000, email, now)
+    if (typeof row?.account === 'string') return { id: row.account, token }
+  }
+
+  discardPasswordReset(id: string, token: string) {
+    this.db.prepare('DELETE FROM password_resets WHERE account = ? AND digest = ?').run(id, tokenHash(token))
+  }
+
+  async resetPassword(email: string, token: string, replacement: string) {
+    const record = await derivePasswordRecord(replacement)
+    const now = Date.now()
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const row = this.db.prepare(`
+        UPDATE accounts SET password = ?
+        WHERE role <> 'guest' AND NOT (${activeBan}) AND id = (
+          SELECT account_emails.account FROM account_emails JOIN password_resets USING (account)
+          WHERE email = ? AND verified = 1 AND digest = ? AND expires > ?
+        ) RETURNING id
+      `).get(record, now, email, tokenHash(token), now)
+      const id = typeof row?.id === 'string' ? row.id : undefined
+      if (id) {
+        this.revokePasswordCredentials(id)
+        this.audit(id, 'account-password-reset', id)
+      }
+      this.db.exec('COMMIT')
+      return id
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  private revokePasswordCredentials(id: string) {
+    this.db.prepare('DELETE FROM web_sessions WHERE user = ?').run(id)
+    this.db.prepare('DELETE FROM password_resets WHERE account = ?').run(id)
   }
 
   changeRole(id: string, role: Role) {
@@ -475,12 +571,13 @@ export class Store {
   }
 
   async login(username: string, password: string): Promise<User | null> {
-    const lookup = this.db.prepare('SELECT id, password FROM accounts WHERE username = ?')
+    const lookup = this.db.prepare('SELECT id, username, password FROM accounts WHERE username = ?')
     const account = lookup.get(username) ?? lookup.get(username.toLowerCase())
     const record = typeof account?.password === 'string' ? account.password : dummyPasswordRecord
     const match = await matchesPassword(password, record)
-    if (!match || typeof account?.id !== 'string' || typeof account.password !== 'string') return null
+    if (!match || typeof account?.id !== 'string' || typeof account.username !== 'string' || typeof account.password !== 'string') return null
     const id = account.id
+    const currentUsername = account.username
     const lookupCurrent = this.db.prepare(`
       SELECT accounts.id, accounts.name, accounts.role,
         (${activeBan}) AS banned, accounts.banExpiresAt, accounts.banReason,
@@ -490,11 +587,11 @@ export class Store {
         coalesce(account_profiles.showOnline, 1) AS showOnline
       FROM accounts
       LEFT JOIN account_profiles ON accounts.id = account_profiles.account
-      WHERE accounts.id = ? AND accounts.password = ?
+      WHERE accounts.id = ? AND accounts.password = ? AND accounts.username = ?
     `)
     // 密码校验期间凭据或封禁状态可能发生变化，使用当前记录判断能否登录。
     const readCurrent = (expected: string) => {
-      const row = lookupCurrent.get(Date.now(), id, expected)
+      const row = lookupCurrent.get(Date.now(), id, expected, currentUsername)
       if (row?.banned) throw new AccountBannedError({
         expiresAt: row.banExpiresAt === null ? null : Number(row.banExpiresAt),
         reason: String(row.banReason ?? ''),
@@ -506,7 +603,7 @@ export class Store {
     if (record.startsWith('dart-sha256:')) {
       const expected = await derivePasswordRecord(password)
       const upgraded = this.db.prepare(`UPDATE accounts SET password = ?
-        WHERE id = ? AND password = ? AND NOT (${activeBan})`).run(expected, id, record, Date.now())
+        WHERE id = ? AND password = ? AND username = ? AND NOT (${activeBan})`).run(expected, id, record, currentUsername, Date.now())
       if (!upgraded.changes) {
         readCurrent(record)
         return null
@@ -573,6 +670,9 @@ export class Store {
         SELECT account FROM email_verifications WHERE expires <= ? LIMIT ?
       )
     `).run(now, limit).changes)
+    this.db.prepare(`DELETE FROM password_resets WHERE account IN (
+      SELECT account FROM password_resets WHERE expires <= ? LIMIT ?
+    )`).run(now, limit)
     const settings = this.serviceSettings()
     const guests = settings.guestCleanupEnabled ? this.pruneGuestAccounts(now, settings.guestRetentionDays, limit, protectedGuests) : 0
     return { sessions, verifications, guests }

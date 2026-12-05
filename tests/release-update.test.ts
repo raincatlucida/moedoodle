@@ -24,6 +24,8 @@ test('release checks require a newer stable tag and an official checksummed Dock
   const next = release('v1.10.0')
   const check = (data: unknown) => createReleaseCheck(async () => Response.json(data), '1.9.9')()
   assert.deepEqual((await check(next)).release, { tag: 'v1.10.0', url: repo + '/tag/v1.10.0' })
+  assert.equal((await check(release('v1.10.0-fix'))).release?.tag, 'v1.10.0-fix')
+  assert.equal((await createReleaseCheck(async () => Response.json(next), '1.10.0-fix')()).release?.tag, 'v1.10.0')
   for (const invalid of [
     release('v1.9.9'), release('v1.9.8'), release('v1.10.0-rc.1'),
     { ...next, draft: true }, { ...next, prerelease: true }, { ...next, assets: [] },

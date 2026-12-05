@@ -1145,6 +1145,8 @@ function initApp() {
   function selectAuth(kind: 'guest' | 'login' | 'register') {
     const accountForm = form('account-form')
     accountForm.dataset.kind = kind
+    button('forgot-password').hidden = kind !== 'login'
+    el('account-reset-status').hidden = true
     const needed = { name: kind !== 'login', username: kind !== 'guest', password: kind !== 'guest' }
     for (const field of ['name', 'username', 'password'] as const) {
       el(field + '-field').hidden = !needed[field]
@@ -2638,6 +2640,54 @@ function initApp() {
     close.addEventListener('click', () => dialog(close.dataset.close!).close())
   })
   dialog('account-dialog').addEventListener('close', () => { pendingLogin = undefined })
+  const resetFields = el<HTMLFieldSetElement>('password-reset-fields')
+  const resetEmail = form('password-reset-form').elements.namedItem('email') as HTMLInputElement
+  function resetPasswordStep() {
+    resetFields.disabled = resetFields.hidden = true
+    resetEmail.readOnly = false
+    button('password-reset-send').hidden = false
+    button('password-reset-save').hidden = true
+    button('password-reset-restart').hidden = true
+    el('password-reset-status').textContent = ''
+  }
+  bind('forgot-password', () => {
+    form('password-reset-form').reset()
+    resetPasswordStep()
+    dialog('password-reset-dialog').showModal()
+  })
+  bind('password-reset-restart', () => {
+    const email = resetEmail.value
+    form('password-reset-form').reset()
+    resetEmail.value = email
+    resetPasswordStep()
+    resetEmail.focus()
+  })
+  submit('password-reset-form', async fields => {
+    const values = Object.fromEntries(fields)
+    const status = el('password-reset-status')
+    try {
+      if (resetFields.disabled) {
+        await api('auth/request-password-reset', 'POST', { email: values.email })
+        status.textContent = '如果邮箱已验证，验证码会寄到那里。'
+        resetFields.disabled = resetFields.hidden = false
+        resetEmail.readOnly = true
+        button('password-reset-send').hidden = true
+        button('password-reset-save').hidden = false
+        button('password-reset-restart').hidden = false
+        resetFields.querySelector('input')?.focus()
+        return
+      }
+      await api('auth/reset-password', 'POST', values)
+      form('password-reset-form').reset()
+      dialog('password-reset-dialog').close()
+      ;(form('account-form').elements.namedItem('password') as HTMLInputElement).value = ''
+      const loginStatus = el('account-reset-status')
+      loginStatus.textContent = '密码已重置，请用新密码登录。'
+      loginStatus.hidden = false
+    } catch (error) {
+      status.textContent = error instanceof Error ? error.message : '操作失败，请重试'
+    }
+  })
 
   submit('account-form', async fields => {
     const kind = form('account-form').dataset.kind
@@ -4684,7 +4734,13 @@ function initApp() {
     el('settings-security').hidden = !hasAccount
     form('verify-email-form').hidden = true
     show('settings')
-    if (hasAccount) setEmailStatus(await api('user/profile'))
+    if (hasAccount) {
+      const profile = await api<{ email: string | null; verified: boolean; username: string | null }>('user/profile')
+      form('email-form').reset()
+      setEmailStatus(profile)
+      form('username-form').reset()
+      ;(form('username-form').elements.namedItem('username') as HTMLInputElement).value = profile.username ?? ''
+    }
   }
 
   bind('settings-link', openPreferences)
@@ -4700,7 +4756,9 @@ function initApp() {
     show(settingsReturn === 'settings' ? 'lobby' : settingsReturn)
   })
   submit('email-form', async fields => {
-    setEmailStatus(await api('user/bind-email', 'POST', { email: fields.get('email') }))
+    const profile = await api<{ email: string | null; verified: boolean }>('user/bind-email', 'POST', Object.fromEntries(fields))
+    form('email-form').reset()
+    setEmailStatus(profile)
     feedback('邮箱已绑定')
   })
   bind('request-email-code', async () => {
@@ -4717,6 +4775,12 @@ function initApp() {
     accountChanges?.postMessage(null)
     form('password-form').reset()
     feedback('密码已更换，旧登录会话已失效')
+  })
+  submit('username-form', async fields => {
+    const { username } = await api<{ username: string }>('user/change-username', 'POST', Object.fromEntries(fields))
+    form('username-form').reset()
+    ;(form('username-form').elements.namedItem('username') as HTMLInputElement).value = username
+    feedback('登录用户名已更新')
   })
 
   const paperControl = input('board-paper-color')

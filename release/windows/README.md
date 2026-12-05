@@ -14,4 +14,6 @@
 
 已配置 AI 插件时，备份和恢复也要保留原数据库旁的 `.ai-key` 文件。首次启动恢复库前，将密钥复制到恢复库旁，文件名为恢复库文件名加 `.ai-key`。如果用 `MOEW_AI_PERSONAL_MASTER_KEY` 配置密钥，恢复后沿用原值。
 
+如需发送邮箱验证和密码重置邮件，在 `Start.cmd` 旁的 `.env` 设置 `MOEW_RESEND_API_KEY` 和 `MOEW_MAIL_FROM`，重启画室。发件地址须属于 Resend 已验证的域名。
+
 应用许可证见 `LICENSE`。随包分发的 Node.js 许可证见 `runtime/LICENSE`，其余依赖的许可证在各依赖目录内。

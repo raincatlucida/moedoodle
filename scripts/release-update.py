@@ -14,7 +14,7 @@ from zipfile import ZipFile
 REPOSITORY = "raincatlucida/moedoodle"
 API = f"https://api.github.com/repos/{REPOSITORY}/releases/tags"
 RELEASES = f"https://github.com/{REPOSITORY}/releases/download"
-VERSION = re.compile(r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}")
+VERSION = re.compile(r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}(?:-fix)?")
 MAX_ARCHIVE = 128 * 1024 * 1024
 MAX_FILES = 25_000
 MAX_EXTRACTED = 512 * 1024 * 1024
@@ -99,10 +99,14 @@ def extract(archive, destination, tag):
     return root
 
 
+def version_key(version):
+    return (*map(int, version.removesuffix("-fix").split(".")), not version.endswith("-fix"))
+
+
 def prepare(tag, current, destination):
     if not tag.startswith("v") or not VERSION.fullmatch(tag[1:]) or not VERSION.fullmatch(current):
-        raise ValueError("只支持 v主版本.次版本.修订号 的正式发布")
-    if tuple(map(int, tag[1:].split("."))) <= tuple(map(int, current.split("."))):
+        raise ValueError("只支持 v主版本.次版本.修订号（可带 -fix）的正式发布")
+    if version_key(tag[1:]) <= version_key(current):
         raise ValueError(f"当前正在运行 v{current}，请选择更新版本")
     url, size, digest = asset_metadata(tag)
     archive = destination / "release.zip"

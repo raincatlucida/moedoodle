@@ -3,6 +3,7 @@ import { once } from 'node:events'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHost } from './app/dist/host/app.js'
+import { accountMailOptions } from './app/dist/host/account-mail.js'
 import { loadPersonalAiMasterKey } from './app/dist/host/plugins/ai/master-key.js'
 
 const port = Number(process.env.MOEWDOODLE_PORT ?? '8080')
@@ -13,6 +14,7 @@ const url = `http://${hostname}:${port}/`
 const configuredDatabase = process.env.MOEWDOODLE_DB_PATH
 const database = configuredDatabase ? resolve(configuredDatabase) : fileURLToPath(new URL('./data/moewdoodle-web.sqlite', import.meta.url))
 const host = createHost({
+  ...accountMailOptions(),
   database,
   personalAiMasterKey: loadPersonalAiMasterKey(database),
   site: fileURLToPath(new URL('./app/dist/site', import.meta.url)),

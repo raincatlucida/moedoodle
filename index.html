@@ -888,6 +888,7 @@
           <div class="miuix-card miuix-form-card">
             <form id="email-form" class="miuix-form">
               <label>绑定邮箱<input name="email" type="email" required maxlength="254" placeholder="name@example.com"></label>
+              <label>当前密码<input name="current" type="password" autocomplete="current-password" maxlength="4096" required></label>
               <small id="email-status"></small>
               <button type="submit" class="miuix-btn">保存邮箱</button>
             </form>
@@ -897,6 +898,11 @@
               </div>
               <label>邮箱验证码<input name="token" maxlength="128" autocomplete="one-time-code" required placeholder="输入收到的验证码"></label>
               <button type="submit" class="miuix-btn">验证邮箱</button>
+            </form>
+            <form id="username-form" class="miuix-form">
+              <label>登录用户名<input name="username" autocomplete="username" required minlength="3" maxlength="30" pattern="[A-Za-z0-9_.\-]{3,30}"></label>
+              <label>当前密码<input name="current" type="password" autocomplete="current-password" maxlength="4096" required></label>
+              <button type="submit" class="miuix-btn">更改用户名</button>
             </form>
             <form id="password-form" class="miuix-form">
               <label>当前密码<input name="current" type="password" autocomplete="current-password" required maxlength="128"></label>
@@ -1456,12 +1462,28 @@
       <button data-auth="guest" class="quiet">游客进入</button><button data-auth="login" class="quiet">登录</button><button data-auth="register" class="quiet">注册</button>
     </div>
     <form id="account-form" class="dialog-form">
+      <p id="account-reset-status" role="status" hidden></p>
       <label id="name-field">昵称<input name="name" maxlength="24" autocomplete="nickname" placeholder="游客模式留空将随机生成昵称"></label>
       <label id="username-field">用户名<input name="username" maxlength="30" autocomplete="username" pattern="[A-Za-z0-9_.\-]{3,30}"></label>
       <label id="password-field">密码<input name="password" type="password" minlength="8" maxlength="128"></label>
       <button type="submit" class="primary">继续</button>
+      <button id="forgot-password" type="button" class="quiet" hidden>忘记密码？</button>
     </form>
     <button id="logout" class="quiet" hidden>退出当前账号</button>
+  </dialog>
+  <dialog id="password-reset-dialog" class="miuix-dialog" aria-labelledby="password-reset-title">
+    <div class="section-head"><h2 id="password-reset-title">找回密码</h2><button type="button" class="quiet" data-close="password-reset-dialog" aria-label="关闭">✕</button></div>
+    <form id="password-reset-form" class="dialog-form">
+      <label>已验证的邮箱<input name="email" type="email" required maxlength="254" autocomplete="email"></label>
+      <p id="password-reset-status" role="status"></p>
+      <fieldset id="password-reset-fields" class="miuix-fieldset" hidden disabled>
+        <label>邮件验证码<input name="token" required maxlength="128" autocomplete="one-time-code"></label>
+        <label>新密码<input name="replacement" type="password" required minlength="8" maxlength="128" autocomplete="new-password"></label>
+      </fieldset>
+      <button id="password-reset-send" type="submit" class="primary">发送验证码</button>
+      <button id="password-reset-save" type="submit" class="primary" hidden>重置密码</button>
+      <button id="password-reset-restart" type="button" class="quiet" hidden>重新发送或更换邮箱</button>
+    </form>
   </dialog>
   <dialog id="account-ban-dialog" class="miuix-dialog" aria-labelledby="account-ban-heading">
     <div class="section-head"><h2 id="account-ban-heading">账号已封禁</h2><button type="button" data-close="account-ban-dialog" class="quiet" aria-label="关闭">✕</button></div>

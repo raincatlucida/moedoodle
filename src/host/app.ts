@@ -44,6 +44,7 @@ interface HostOptions {
   updatePending?: () => boolean
   localAdminSetup?: 'loopback' | { gateway: string }
   deliverVerification?: (email: string, token: string) => Promise<void>
+  deliverPasswordReset?: (email: string, token: string) => Promise<void>
 }
 const credentials = z.object({
   username: z.string().trim().toLowerCase().regex(/^[a-z0-9_.-]{3,30}$/),
@@ -54,6 +55,8 @@ const loginCredentials = z.object({
   password: z.string().min(4).max(4096),
 })
 const nickname = z.string().trim().min(1).max(24)
+const accountEmail = z.string().trim().toLowerCase().pipe(z.email().max(254))
+const emailToken = z.string().trim().regex(/^[a-zA-Z0-9_-]{32}$/)
 const adminSetupInput = credentials.extend({ token: z.string().max(256).optional(), name: nickname.default('管理员') })
 const cookieName = 'moew_session'
 const numericId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
@@ -408,8 +411,15 @@ export function createHost(options: HostOptions) {
   const pendingRequests = new Set<Promise<void>>()
   let shuttingDown = false
   let backupRunning = false
-  const expectedOrigin = (headers: Request['headers']) => publicUrl?.origin ?? `http://${headers.host}`
-  const cookieOptions = { httpOnly: true, sameSite: 'lax' as const, path: '/', secure: publicUrl?.protocol === 'https:' }
+  const secureOrigin = (headers: Request['headers']) => publicUrl
+    ? publicUrl.protocol === 'https:'
+    : Boolean(options.trustProxyHops && headers['x-forwarded-proto'] === 'https')
+  // 代理应保留 Host。改写 Host 的部署须显式配置 PUBLIC_ORIGIN。
+  const expectedOrigin = (headers: Request['headers']) => publicUrl?.origin
+    ?? `${secureOrigin(headers) ? 'https' : 'http'}://${headers.host}`
+  const cookieOptions = (headers: Request['headers']) => ({
+    httpOnly: true, sameSite: 'lax' as const, path: '/', secure: secureOrigin(headers),
+  })
   const setupToken = options.setupToken
   const hash = (value: string) => createHash('sha256').update(value).digest()
   const setupTokenDigest = setupToken && setupToken.length >= 24 && setupToken.length <= 256 ? hash(setupToken) : undefined
@@ -604,7 +614,7 @@ export function createHost(options: HostOptions) {
   function setSession(response: Response, account: User) {
     const session = store.session(account.id)
     if (!session) { response.status(401).json({ error: '账号状态已变化，请重新登录' }); return }
-    response.cookie(cookieName, session.token, { ...cookieOptions, maxAge: session.maxAge })
+    response.cookie(cookieName, session.token, { ...cookieOptions(response.req.headers), maxAge: session.maxAge })
     response.json({ user: account })
   }
 
@@ -684,13 +694,46 @@ export function createHost(options: HostOptions) {
   }))
   app.post('/api/auth/logout', (request, response) => {
     revoke(sessionToken(request))
-    response.clearCookie(cookieName, cookieOptions).json({ ok: true })
+    response.clearCookie(cookieName, cookieOptions(request.headers)).json({ ok: true })
   })
+
+  let resetDeliveries = 0
+  app.post('/api/auth/request-password-reset', asyncRoute(async (request, response) => {
+    const email = accountEmail.parse(request.body?.email)
+    const deliver = options.deliverPasswordReset
+    if (!deliver) { response.status(503).json({ error: '找回密码邮件尚未配置，请联系管理员' }); return }
+    const emailKey = hash(email).toString('hex')
+    if (resetDeliveries >= 8 || !limit.allow('password-reset-request:' + emailKey, 3)) {
+      response.status(429).json({ error: '请求过于频繁，请稍后再试' }); return
+    }
+    const reset = store.startPasswordReset(email)
+    // 所有已受理地址共用响应，邮件发送结果不用于判断账号是否存在。
+    response.json({ ok: true })
+    if (!reset) return
+    resetDeliveries++
+    try {
+      await deliver(email, reset.token)
+    } catch {
+      store.discardPasswordReset(reset.id, reset.token)
+      console.error('找回密码邮件发送失败')
+    } finally {
+      resetDeliveries--
+    }
+  }))
+  app.post('/api/auth/reset-password', asyncRoute(async (request, response) => {
+    const { email, token, replacement } = z.object({
+      email: accountEmail, token: emailToken, replacement: credentials.shape.password,
+    }).parse(request.body)
+    const id = await store.resetPassword(email, token, replacement)
+    if (!id) { response.status(400).json({ error: '验证码无效或已过期' }); return }
+    for (const [socket, client] of clients) if (client.user.id === id) socket.close(4003, 'session ended')
+    response.json({ ok: true })
+  }))
 
   app.get('/api/user/profile', (request, response) => {
     const account = user(request)
     if (!account) { response.status(401).json({ error: '请先登录' }); return }
-    response.json(store.profile(account.id))
+    response.json({ ...store.profile(account.id), username: store.username(account.id) })
   })
   app.post('/api/user/profile', (request, response) => {
     const account = user(request)
@@ -702,13 +745,16 @@ export function createHost(options: HostOptions) {
     for (const client of clients.values()) if (client.user.id === account.id) client.user = updatedUser
     response.json({ user: updatedUser })
   })
-  app.post('/api/user/bind-email', (request, response) => {
+  app.post('/api/user/bind-email', asyncRoute(async (request, response) => {
     const account = user(request)
     if (!account || account.role === 'guest') { response.status(403).json({ error: '请使用正式账号' }); return }
-    const email = z.email().max(254).parse(String(request.body?.email ?? '').trim().toLowerCase())
-    if (!store.bindEmail(account.id, email)) { response.status(409).json({ error: '无法绑定该邮箱' }); return }
+    if (!limit.allow('email-bind:' + account.id, 5)) { response.status(429).json({ error: '操作过于频繁' }); return }
+    const { email, current } = z.object({ email: accountEmail, current: loginCredentials.shape.password }).parse(request.body)
+    const result = await store.bindRecoveryEmail(account.id, email, current)
+    if (result === 'denied') { response.status(403).json({ error: '无法绑定邮箱，请核对当前密码' }); return }
+    if (result === 'duplicate') { response.status(409).json({ error: '无法绑定该邮箱' }); return }
     response.json(store.profile(account.id))
-  })
+  }))
   app.post('/api/user/request-email-verification', asyncRoute(async (request, response) => {
     const account = user(request)
     if (!account || account.role === 'guest') { response.status(403).json({ error: '请使用正式账号' }); return }
@@ -732,7 +778,7 @@ export function createHost(options: HostOptions) {
     const account = user(request)
     if (!account || account.role === 'guest') { response.status(403).json({ error: '请使用正式账号' }); return }
     if (!limit.allow('email-verify:' + account.id, 10)) { response.status(429).json({ error: '验证过于频繁' }); return }
-    const token = z.string().trim().regex(/^[a-zA-Z0-9_-]{32}$/).parse(request.body?.token)
+    const token = emailToken.parse(request.body?.token)
     if (!store.verifyEmail(account.id, token)) { response.status(400).json({ error: '验证码无效或已过期' }); return }
     response.json(store.profile(account.id))
   })
@@ -749,6 +795,19 @@ export function createHost(options: HostOptions) {
     }
     for (const [socket, client] of clients) if (client.user.id === account.id) socket.close(4003, 'session ended')
     setSession(response, account)
+  }))
+
+  app.post('/api/user/change-username', asyncRoute(async (request, response) => {
+    const account = user(request)
+    if (!account || account.role === 'guest') { response.status(403).json({ error: '请使用正式账号' }); return }
+    if (!limit.allow('username:' + account.id, 5)) { response.status(429).json({ error: '操作过于频繁' }); return }
+    const { username, current } = z.object({
+      username: credentials.shape.username, current: loginCredentials.shape.password,
+    }).parse(request.body)
+    const result = await store.changeUsername(account.id, current, username)
+    if (result === 'duplicate') { response.status(409).json({ error: '用户名已使用' }); return }
+    if (result === 'denied') { response.status(403).json({ error: '无法更换用户名，请核对当前密码' }); return }
+    response.json({ username })
   }))
 
   app.get('/api/rooms', (_, response) => {

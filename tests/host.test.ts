@@ -106,6 +106,47 @@ const adminSetupStatus = '/api/auth/setup-status'
 const setupAdminPath = '/api/auth/setup-admin'
 const firstAdmin = { name: '初始管理员', username: 'first-admin', password: 'local-test-admin-password' }
 
+test('uses the trusted proxy protocol for public HTTP and WebSocket origins and cookies', async t => {
+  const trusted = await startHost(':memory:', 'dist/site', { trustProxyHops: 1 })
+  const direct = await startHost(':memory:', 'dist/site')
+  const fixed = await startHost(':memory:', 'dist/site', { trustProxyHops: 1, publicOrigin: 'https://fixed.example.test' })
+  t.after(async () => { await Promise.all([trusted.close(), direct.close(), fixed.close()]) })
+  const authority = 'drawing.example.test'
+  const source = 'https://' + authority
+  const headers = { Host: authority, 'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'untrusted.example.test' }
+  const createGuest = (host: typeof trusted, origin: string, overrides = {}) => rawRequest(host.origin + '/api/auth/guest', {
+    method: 'POST', headers: { ...headers, ...overrides, Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: '代理测试' }),
+  })
+
+  assert.equal((await createGuest(direct, source)).status, 403)
+  assert.equal((await createGuest(trusted, 'https://untrusted.example.test')).status, 403)
+  assert.equal((await createGuest(trusted, source, { 'X-Forwarded-Proto': 'https, http' })).status, 403)
+  assert.equal((await createGuest(fixed, source)).status, 403)
+  const configured = await createGuest(fixed, 'https://fixed.example.test', { Host: '127.0.0.1:8080' })
+  assert.equal(configured.status, 200)
+  const guest = await createGuest(trusted, source)
+  assert.equal(guest.status, 200)
+  const cookie = guest.headers['set-cookie']?.[0]
+  assert(cookie)
+  assert.match(cookie, /; Secure/)
+
+  const connect = (origin: string) => new WebSocket(trusted.origin.replace('http', 'ws') + '/ws', {
+    origin, headers: { ...headers, Cookie: cookie.split(';')[0] },
+  })
+  const rejected = connect('https://untrusted.example.test')
+  const [error] = await once(rejected, 'error')
+  assert.match((error as Error).message, /403/)
+  const accepted = connect(source)
+  t.after(() => accepted.terminate())
+  await once(accepted, 'open')
+  const logout = await rawRequest(trusted.origin + '/api/auth/logout', {
+    method: 'POST', headers: { ...headers, Origin: source, Cookie: cookie.split(';')[0] },
+  })
+  assert.equal(logout.status, 200)
+  assert.match(logout.headers['set-cookie']?.[0] ?? '', /; Secure/)
+})
+
 test('first-run admin setup creates just one administrator and stays closed on reopen', async t => {
   const folder = await mkdtemp(join(tmpdir(), 'moewdoodle-first-admin-'))
   const database = join(folder, 'web.sqlite')
@@ -245,7 +286,7 @@ test('shutdown keeps SQLite available until an abandoned asynchronous request se
   })
   const cookie = sessionCookie(registration.response)
   assert.equal((await request(host.origin, '/api/user/bind-email', {
-    cookie, body: { email: 'shutdown@example.test' },
+    cookie, body: { email: 'shutdown@example.test', current: 'shutdown-password' },
   })).response.status, 200)
 
   const abort = new AbortController()
@@ -1299,7 +1340,9 @@ test('verifies an email with a private, single-use code for the bound address', 
     body: { name: '邮件测试', username: 'verify-user', password: 'test-email-password' },
   })
   const cookie = sessionCookie(registered.response)
-  const bindEmail = (email: string) => request(host.origin, '/api/user/bind-email', { cookie, body: { email } })
+  const bindEmail = (email: string) => request(host.origin, '/api/user/bind-email', {
+    cookie, body: { email, current: 'test-email-password' },
+  })
   const sendCode = () => request(host.origin, '/api/user/request-email-verification', { cookie, body: {} })
   const verify = (token: string) => request<{ email: string; verified: boolean }>(host.origin, '/api/user/verify-email', { cookie, body: { token } })
   await bindEmail('old@example.test')
@@ -1312,6 +1355,95 @@ test('verifies an email with a private, single-use code for the bound address', 
   await sendCode()
   assert.deepEqual((await verify(delivered[1].token)).data, { email: 'old@example.test', verified: true })
   assert.equal((await verify(delivered[1].token)).response.status, 400)
+})
+
+test('changes the login name and resets the password only through a verified inbox', { timeout: 10_000 }, async t => {
+  const email = 'recovery@example.test'
+  const current = 'fixture-password'
+  const replacement = 'fixture-new-password'
+  let verification: { email: string; token: string } | undefined
+  const fixtureCode = Promise.withResolvers<{ email: string; token: string }>()
+  const host = await startHost(':memory:', 'dist/site', {
+    async deliverVerification(address, token) { verification = { email: address, token } },
+    async deliverPasswordReset(address, token) { fixtureCode.resolve({ email: address, token }) },
+  })
+  t.after(() => host.close())
+  const auth = <T>(action: string, body: object) => request<T>(host.origin, '/api/auth/' + action, { body })
+  const created = await auth<{ user: User }>('register', { name: '猫咪', username: 'old-cat', password: current })
+  const cookie = sessionCookie(created.response)
+  const account = <T>(action: string, body?: object) => request<T>(host.origin, '/api/user/' + action, { cookie, body })
+  const profile = () => account<{ username: string }>('profile')
+  assert.equal((await profile()).data.username, 'old-cat')
+  assert.equal((await account('change-username', { current: 'wrong', username: 'new-cat' })).response.status, 403)
+  await auth('register', { name: '另一只猫', username: 'taken-cat', password: current })
+  assert.equal((await account('change-username', { current, username: 'Taken-Cat' })).response.status, 409)
+  assert.deepEqual((await account('change-username', { current, username: ' New-Cat ' })).data, { username: 'new-cat' })
+  assert.equal((await profile()).data.username, 'new-cat')
+  assert.equal((await auth('login', { username: 'old-cat', password: current })).response.status, 401)
+
+  assert.equal((await account('bind-email', { email, current: 'wrong' })).response.status, 403)
+  assert.equal((await account('bind-email', { email, current })).response.status, 200)
+  const unknown = await auth('request-password-reset', { email: 'unknown@example.test' })
+  assert.deepEqual(unknown.data, { ok: true })
+  assert.deepEqual((await auth('request-password-reset', { email })).data, unknown.data)
+  await account('request-email-verification', {})
+  assert.equal(verification?.email, email)
+  assert.equal((await account('verify-email', { token: verification?.token })).response.status, 200)
+
+  const ws = await openSocket(t, host.origin, cookie)
+  const disconnected = once(ws.ws, 'close')
+  assert.deepEqual((await auth('request-password-reset', { email: ' RECOVERY@example.test ' })).data, unknown.data)
+  const reset = await fixtureCode.promise
+  assert.equal(reset.email, email)
+  assert.notEqual(reset.token, verification?.token)
+  const outcome = await Promise.all([
+    auth('reset-password', { ...reset, replacement }),
+    auth('reset-password', { ...reset, replacement }),
+  ])
+  assert.deepEqual(outcome.map(result => result.response.status).sort(), [200, 400])
+  assert.equal((await disconnected)[0], 4003)
+  assert.equal((await profile()).response.status, 401)
+  assert.equal((await auth('login', { username: 'new-cat', password: current })).response.status, 401)
+  const signedIn = await auth<{ user: User }>('login', { username: 'new-cat', password: replacement })
+  assert.equal(signedIn.data.user.id, created.data.user.id)
+  assert.equal(signedIn.data.user.name, '猫咪')
+})
+
+test('discards password reset codes after inbox rebinding, password change and expiry', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'moewdoodle-recovery-'))
+  const database = join(folder, 'web.sqlite')
+  const store = new Store(database)
+  t.after(async () => {
+    store.close()
+    await rm(folder, { recursive: true, force: true })
+  })
+  const email = 'original@example.test'
+  const initialPassword = 'fixture-password'
+  const { id } = await store.createUser('猫咪', 'original-cat', initialPassword)
+  assert(store.bindEmail(id, email))
+  assert(store.setEmailVerification(id, true))
+  const beforeRebind = store.startPasswordReset(email)
+  assert(beforeRebind)
+  assert(store.bindEmail(id, 'updated@example.test'))
+  assert(store.bindEmail(id, email))
+  assert(store.setEmailVerification(id, true))
+  assert.equal(await store.resetPassword(email, beforeRebind.token, 'fixture-new-password'), undefined)
+
+  const beforeChange = store.startPasswordReset(email)
+  assert(beforeChange)
+  assert(await store.changePassword(id, initialPassword, 'fixture-changed-password'))
+  assert.equal(await store.resetPassword(email, beforeChange.token, 'fixture-new-password'), undefined)
+
+  const expired = store.startPasswordReset(email)
+  assert(expired)
+  const db = new DatabaseSync(database)
+  try {
+    db.prepare('UPDATE password_resets SET expires = 0 WHERE account = ?').run(id)
+  } finally {
+    db.close()
+  }
+  assert.equal(await store.resetPassword(email, expired.token, 'fixture-new-password'), undefined)
+  assert.equal((await store.login('original-cat', 'fixture-changed-password'))?.id, id)
 })
 
 test('awards 2 points for half-match and completes to 5 points for full or near-match', async t => {

@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 const repository = 'raincatlucida/moedoodle'
 const github = `https://github.com/${repository}/releases`
 const endpoint = `https://api.github.com/repos/${repository}/releases/latest`
-const versionPattern = /^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/
+const versionPattern = /^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})(-fix)?$/
 const maxArchive = 128 * 1024 * 1024
 const currentVersion = (createRequire(import.meta.url)('../../package.json') as { version: string }).version
 
@@ -14,7 +14,7 @@ function newerVersion(candidate: string, current: string) {
   for (let i = 1; i <= 3; i++) {
     if (next[i] !== before[i]) return Number(next[i]) > Number(before[i])
   }
-  return false
+  return Boolean(before[4] && !next[4])
 }
 
 function dockerRelease(data: unknown, current: string) {

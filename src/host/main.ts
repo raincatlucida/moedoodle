@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from 'node:fs'
 import { createHost, provisionAdmin } from './app.js'
+import { accountMailOptions } from './account-mail.js'
 import { loadPersonalAiMasterKey } from './plugins/ai/master-key.js'
 
 function localAdminSetup(bindAddress: string) {
@@ -38,6 +39,7 @@ if (process.argv[2] === 'import-legacy') {
   const bindAddress = process.env.HOST || '127.0.0.1'
   let updateMarker = process.env.MOEW_UPDATE_HOLD_FILE
   const host = createHost({
+    ...accountMailOptions(),
     database, site: 'dist/site', publicOrigin: process.env.PUBLIC_ORIGIN || undefined, trustProxyHops,
     setupToken: process.env.ADMIN_SETUP_TOKEN, localAdminSetup: localAdminSetup(bindAddress),
     personalAiMasterKey: loadPersonalAiMasterKey(database),

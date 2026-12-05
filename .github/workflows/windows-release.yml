@@ -122,7 +122,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
@@ -132,7 +132,7 @@ jobs:
       - run: npm run build
       - run: node --import tsx --test tests/e2e/*.test.ts
       - run: python3 scripts/make-docker-release.py release-output
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: moedoodle-${{ github.ref_name }}-win
           path: release-output
@@ -140,6 +140,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --latest \
             "release-output/moedoodle-$GITHUB_REF_NAME.zip" \
             "release-output/moedoodle-$GITHUB_REF_NAME-win.zip"
