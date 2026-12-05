@@ -34,8 +34,12 @@ test('push-to-talk joins with a silent track and never reopens a manually muted 
   await client.join('artist')
   assert.deepEqual(attached, [false])
   assert.equal(client.getState().transmitting, false)
-  assert.deepEqual(commands, [{ type: 'voice-join' }, { type: 'voice-mute', muted: true }])
+  assert.deepEqual(commands, [{ type: 'voice-join', muted: true }])
+  assert.equal(client.getState().muted, true)
 
+  client.setTalkHeld(true)
+  assert.equal(audio.enabled, false)
+  client.setMuted(false)
   client.setTalkHeld(true)
   assert.equal(audio.enabled, true)
   assert.equal(client.getState().transmitting, true)
@@ -49,19 +53,86 @@ test('push-to-talk joins with a silent track and never reopens a manually muted 
   client.setTalkHeld(true)
   client.setMuted(false)
   assert.equal(audio.enabled, false, 'an old hold must not reopen a muted track')
-  assert.deepEqual(commands.slice(2), [
+  assert.deepEqual(commands.slice(1), [
     { type: 'voice-mute', muted: false }, { type: 'voice-mute', muted: true },
     { type: 'voice-mute', muted: false }, { type: 'voice-mute', muted: true },
   ])
 
   client.setMode('continuous')
-  assert.equal(audio.enabled, true)
+  assert.equal(client.canUseContinuous(), false)
+  assert.equal(audio.enabled, false)
   client.setMode('push-to-talk')
   assert.equal(audio.enabled, false)
   client.leave()
   assert.equal(audio.stopped, true)
   assert.equal(client.getState().mode, 'push-to-talk')
   assert.equal(client.getState().transmitting, false)
+})
+
+test('continuous voice monitors the microphone while sending silence until its configured threshold is reached', async t => {
+  const input = { enabled: true, stop() {} }
+  const output = { enabled: true, stop() {} }
+  const inputStream = { getAudioTracks: () => [input], getTracks: () => [input] }
+  const outputStream = { getAudioTracks: () => [output], getTracks: () => [output] }
+  let sample = 128
+  let now = 0
+  let sampleVoice = () => { throw new Error('Voice analyser did not start') }
+  stubGlobal(t, 'navigator', { mediaDevices: { getUserMedia: async () => inputStream } })
+  stubGlobal(t, 'RTCPeerConnection', class {
+    addTrack(track: typeof output) { assert.equal(track, output); assert.equal(track.enabled, false) }
+    close() {}
+  })
+  stubGlobal(t, 'performance', { now: () => now })
+  stubGlobal(t, 'setInterval', (task: () => void) => { sampleVoice = task; return 1 })
+  stubGlobal(t, 'clearInterval', () => undefined)
+  stubGlobal(t, 'AudioContext', class {
+    state = 'running'
+    createMediaStreamSource(stream: typeof inputStream) {
+      assert.equal(stream, inputStream)
+      return { connect() {}, disconnect() {} }
+    }
+    createAnalyser() {
+      return {
+        connect() {}, disconnect() {},
+        getByteTimeDomainData: (buffer: Uint8Array) => buffer.fill(input.enabled ? sample : 128),
+      }
+    }
+    createMediaStreamDestination() { return { stream: outputStream } }
+    async close() {}
+  })
+  const commands: VoiceClientCommand[] = []
+  const client = new RoomVoiceClient({ send: command => { commands.push(command) } })
+  t.after(() => client.destroy())
+  client.updateMembers([{ id: 'friend', name: '好友', speaking: false, muted: false }])
+  await client.join('artist')
+  assert.equal(client.canUseContinuous(), true)
+  assert.equal(input.enabled, false)
+  client.setThreshold(10)
+  client.setMuted(false)
+  assert.equal(input.enabled, true)
+  assert.equal(output.enabled, false)
+  sample = 138
+  sampleVoice()
+  assert.equal(output.enabled, false)
+  sample = 145
+  sampleVoice()
+  assert.equal(output.enabled, true)
+  assert.deepEqual(commands.slice(-2), [{ type: 'voice-mute', muted: false }, { type: 'voice-speaking', speaking: true }])
+  sample = 128
+  now = 200
+  sampleVoice()
+  assert.equal(output.enabled, true)
+  now = 351
+  sampleVoice()
+  assert.equal(output.enabled, false)
+  sample = 145
+  sampleVoice()
+  assert.equal(output.enabled, true)
+  client.setMuted(true)
+  assert.equal(output.enabled, false)
+  assert.equal(input.enabled, false)
+  sampleVoice()
+  assert.equal(output.enabled, false)
 })
 
 class Target extends EventTarget {
@@ -129,4 +200,33 @@ test('hold gestures release on key up, pointer cancellation, editable focus, and
   dispatch(document, 'keydown', key)
   controls.release()
   assert.deepEqual(holds.slice(8), [true, false])
+})
+
+test('the combined voice button cycles on short click and consumes click after long pointer hold', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const window = new EventTarget()
+  const document = Object.assign(new EventTarget(), { hidden: false })
+  stubGlobal(t, 'window', window)
+  stubGlobal(t, 'document', document)
+  stubGlobal(t, 'HTMLElement', Target)
+  const button = new Target()
+  const holds: boolean[] = []
+  const control = bindVoiceHold({
+    button: button as unknown as HTMLButtonElement,
+    available: () => true,
+    setHeld: held => holds.push(held),
+    buttonHoldDelay: 250,
+  })
+  const press = { pointerId: 1, button: 0 }
+  const click = { detail: 1 } as MouseEvent
+  dispatch(button, 'pointerdown', press)
+  t.mock.timers.tick(100)
+  dispatch(window, 'pointerup', press)
+  assert.equal(control.consumeHoldClick(click), false)
+  assert.deepEqual(holds, [])
+  dispatch(button, 'pointerdown', press)
+  t.mock.timers.tick(250)
+  dispatch(window, 'pointerup', press)
+  assert.equal(control.consumeHoldClick(click), true)
+  assert.deepEqual(holds, [true, false])
 })

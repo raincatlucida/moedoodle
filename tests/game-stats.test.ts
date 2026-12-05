@@ -168,17 +168,18 @@ test('minigame statistics count live starts, handle departures and clock correct
   assert.equal(games.summary(undefined)[1].starts, 0)
 })
 
-test('retained replays are backfilled once with unknown personal completion and survive replay trimming', t => {
+test('retained replays are backfilled once with unknown personal completion and statistics survive replay expiry', t => {
   const { db, games, replays, actor } = storage(t)
-  replays.save('old', 'duet', '之前的双人默契画', ['alice', 'bob'], { endedEarly: false, steps: [] }, 100, 20)
-  replays.save('before', 'duet', '之前的提前结束', ['bob', 'guest'], { endedEarly: true, steps: [] }, 90, 20)
+  replays.save('old', 'duet', '之前的双人默契画', ['alice', 'bob'], { endedEarly: false, steps: [] }, 100)
+  replays.save('before', 'duet', '之前的提前结束', ['bob', 'guest'], { endedEarly: true, steps: [] }, 90)
   games.start('live', 'duet', ['alice', 'bob'], 200)
   games.finish('live', false, 2200)
-  replays.save('live', 'duet', '新局', ['alice', 'bob'], { endedEarly: false, steps: [] }, 2200, 20)
+  replays.save('live', 'duet', '新局', ['alice', 'bob'], { endedEarly: false, steps: [] }, 2200)
   games.backfill()
   games.backfill()
   assert.equal(db.prepare("SELECT pluginVersion FROM stats_games WHERE id = 'old'").get()?.pluginVersion, null)
-  replays.trim(1)
+  assert.equal(replays.prune(100), 2)
+  assert.equal(replays.get('alice', 'live')?.title, '新局')
 
   const all = games.summary(undefined).find(row => row.mode === 'duet')!
   assert.deepEqual(all, {
@@ -197,7 +198,7 @@ test('retained replays are backfilled once with unknown personal completion and 
 test('a replay that was written before a statistics settlement failure repairs a live match on startup', t => {
   const { games, replays, actor } = storage(t)
   games.start('pending', 'relay', ['alice', 'bob'], 100)
-  replays.save('pending', 'relay', '已保存回放', ['alice', 'bob'], { endedEarly: false, steps: [] }, 3100, 20)
+  replays.save('pending', 'relay', '已保存回放', ['alice', 'bob'], { endedEarly: false, steps: [] }, 3100)
   games.backfill()
   games.interruptOpen()
   const relay = games.summary(undefined, actor('alice'))[0]

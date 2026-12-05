@@ -12,8 +12,9 @@ import { cleanupScopes, reviewBatchOperations } from '../shared/admin-data.js'
 import { gameControlMcpPath } from '../shared/game-control.js'
 import { minigameModes } from '../shared/minigames.js'
 import { drawingStatsBatchLimit, localDrawingSources, statsAccountHeader, statsRanges } from '../shared/stats.js'
-import { galleryPeriods, type AccountBannedResponse, type GalleryPeriod, type User } from '../shared/protocol.js'
-import { adminActionSchema, adminCategory, commandSchema, completedMarks, editRoomConfig, normalizeWord, penSchema, presetInput, profileUpdateSchema, reviewSubmitSchema, roomId, roomOptions, validatePrivateWords, wordEntry } from '../shared/validation.js'
+import { galleryPeriods, type AccountBannedResponse, type User } from '../shared/protocol.js'
+import { minimumReviewMarks, reviewAccountHeader, reviewImageLimit, reviewPeriodStart } from '../shared/review-posts.js'
+import { adminActionSchema, adminCategory, commandSchema, completedMarks, editRoomConfig, normalizeWord, penSchema, presetInput, profileUpdateSchema, reviewPostFields, reviewSubmitSchema, roomId, roomOptions, validatePrivateWords, wordEntry } from '../shared/validation.js'
 import { AudioPluginError } from './plugins/audio/archive.js'
 import { registerAudioRoutes } from './plugins/audio/routes.js'
 import { categoryFilter, createDraftRoutes } from './draft-routes.js'
@@ -22,16 +23,20 @@ import { registerGamePluginRoutes } from './plugins/games/installed/routes.js'
 import { pluginSandboxCsp, pluginSandboxHtml } from './plugins/tool/sandbox.js'
 import { registerPluginCenter } from './plugins/admin-center.js'
 import { registerAiRoutes } from './plugins/ai/routes.js'
+import { registerPersonalAiRoutes } from './plugins/ai/personal-routes.js'
+import { PluginError } from './plugin-archive.js'
 import { registerGameControl } from './plugins/games/control.js'
 import { registerGameMcp } from './plugins/games/mcp.js'
 import { isRoomGamePluginCommand, Rooms, send, type Room } from './rooms.js'
 import { createReleaseCheck } from './release-update.js'
-import { AccountBannedError, InactiveActivityError, Store } from './store.js'
+import { normalizeReviewImage } from './review-images.js'
+import { AccountBannedError, FavoriteReviewError, InactiveActivityError, Store } from './store.js'
 import { ToolPluginError } from './plugins/tool/archive.js'
 import { registerToolPluginRoutes } from './plugins/tool/routes.js'
 
 interface HostOptions {
   database: string
+  personalAiMasterKey?: string
   site: string
   publicOrigin?: string
   trustProxyHops?: number
@@ -64,16 +69,6 @@ const drawingActivitySchema = z.object({
   description: z.string().trim().max(300).default(''),
   active: z.boolean().default(true),
 })
-
-function galleryPeriodStart(period: GalleryPeriod, now = Date.now()) {
-  if (period === 'all') return undefined
-  // 列表采用北京时间，确保容器和浏览器所在时区不会改变筛选结果。
-  const offset = 8 * 60 * 60 * 1000
-  const date = new Date(now + offset)
-  const daysSinceMonday = (date.getUTCDay() + 6) % 7
-  const day = period === 'month' ? 1 : date.getUTCDate() - (period === 'week' ? daysSinceMonday : 0)
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), day) - offset
-}
 
 function sessionToken(request: Pick<Request, 'headers'>) {
   return request.headers.cookie?.match(/(?:^|;\s*)moew_session=([a-zA-Z0-9_-]{43})(?:;|$)/)?.[1]
@@ -399,9 +394,11 @@ export function createHost(options: HostOptions) {
   if (publicUrl && (!['http:', 'https:'].includes(publicUrl.protocol) || publicUrl.href !== publicUrl.origin + '/')) {
     throw new Error('PUBLIC_ORIGIN 必须是一个 HTTP(S) 源，例如 https://draw.example.com')
   }
-  const store = new Store(options.database)
+  const store = new Store(options.database, options.personalAiMasterKey)
   try { store.stats.games.interruptOpen() }
   catch (error) { store.close(); throw error }
+  try { store.pruneExpired() }
+  catch (error) { console.error('清理过期会话和游客失败', error) }
   const rooms = new Rooms(store)
   const app = express()
   const server = createServer(app)
@@ -444,7 +441,7 @@ export function createHost(options: HostOptions) {
     response.set({
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'no-referrer',
-      'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'",
+      'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; frame-src 'self' https://music.163.com; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'",
     })
     next()
   })
@@ -486,6 +483,7 @@ export function createHost(options: HostOptions) {
   const basicJson = express.json({ limit: '16kb' })
   const roomJson = express.json({ limit: '192kb' })
   const reviewJson = express.json({ limit: '2mb' })
+  const reviewImageJson = express.json({ limit: '7mb' })
   app.use('/api', (request, response, next) => {
     if (request.method === 'POST' && /^\/admin\/(?:audio\/plugins|game-plugins|plugin-center|plugins)\/?$/i.test(request.path)) {
       next()
@@ -506,11 +504,15 @@ export function createHost(options: HostOptions) {
       reviewJson(request, response, next)
       return
     }
-    if (request.method === 'POST' && request.path === '/reviews/submit') {
+    const reviewSubmission = request.method === 'POST' && /^\/reviews\/submit(-image)?\/?$/i.exec(request.path)
+    if (reviewSubmission) {
       const author = user(request)
       if (!author) { response.status(401).json({ error: '请先登录再投稿' }); return }
+      const expected = request.get(reviewAccountHeader)
+      if (expected !== undefined && expected !== author.id) { response.status(409).json({ error: '登录账号已变化，请重新打开投稿' }); return }
       if (!limit.allow('review-submit:' + author.id, 15)) { response.status(429).json({ error: '投稿过于频繁' }); return }
-      reviewJson(request, response, next)
+      const parse = reviewSubmission[1] ? reviewImageJson : reviewJson
+      parse(request, response, next)
       return
     }
     const acceptsWordBank =
@@ -898,13 +900,13 @@ export function createHost(options: HostOptions) {
   })
 
   app.get('/api/home', (_, response) => {
-    const { showRooms, showFeatured, maxLocalReviews } = store.serviceSettings()
+    const { showRooms, showFeatured, maxLocalReviews, historyRetentionDays } = store.serviceSettings()
     response.json({
       announcement: store.announcement(), categories: store.categories(),
       rooms: showRooms ? rooms.publicSummaries() : [],
       featured: showFeatured ? store.reviews(undefined, Number.MAX_SAFE_INTEGER, true) : [],
       activities: store.homeActivities(),
-      maxLocalReviews,
+      maxLocalReviews, historyRetentionDays,
     })
   })
   app.get('/api/activities', (_, response) => { response.json({ activities: store.activities(true) }) })
@@ -915,7 +917,12 @@ export function createHost(options: HostOptions) {
     const q = z.string().trim().max(60).optional().parse(nonEmptyQuery(request.query.q))
     const offset = z.coerce.number().int().min(0).max(10_000).default(0).parse(nonEmptyQuery(request.query.offset))
     const limitCount = z.coerce.number().int().min(1).max(60).default(24).parse(nonEmptyQuery(request.query.limit))
-    response.json(store.minigameReplays.list(account.id, { mode: mode === 'all' ? undefined : mode, q, offset, limit: limitCount }))
+    const favorite = z.enum(['all', 'only']).default('all').parse(nonEmptyQuery(request.query.favorite))
+    const period = datePeriod.parse(nonEmptyQuery(request.query.period))
+    response.json(store.minigameReplays.list(account.id, {
+      mode: mode === 'all' ? undefined : mode, q, offset, limit: limitCount,
+      favoriteOnly: favorite === 'only', createdSince: reviewPeriodStart(period),
+    }))
   })
   app.get('/api/minigame-replays/:id', (request, response) => {
     const account = user(request)
@@ -924,15 +931,28 @@ export function createHost(options: HostOptions) {
     if (!replay) { response.status(404).json({ error: '回放不存在或已清理' }); return }
     response.json({ replay })
   })
+  app.patch('/api/minigame-replays/:id/favorite', (request, response) => {
+    const account = user(request)
+    if (!account) { response.status(401).json({ error: '请先登录再收藏历史' }); return }
+    const expected = request.get(reviewAccountHeader)
+    if (expected !== undefined && expected !== account.id) { response.status(409).json({ error: '登录账号已变化' }); return }
+    if (!limit.allow('review-favorite:' + account.id, 60)) { response.status(429).json({ error: '收藏操作过于频繁' }); return }
+    const id = z.uuid().parse(request.params.id)
+    const { favorite } = z.strictObject({ favorite: z.boolean() }).parse(request.body)
+    const updated = store.minigameReplays.setFavorite(account.id, id, favorite)
+    if (updated === undefined) { response.status(404).json({ error: '未找到可收藏的小游戏回放' }); return }
+    response.json({ favorite: updated })
+  })
   app.get('/api/reviews', (request, response) => {
     const before = numericId.default(Number.MAX_SAFE_INTEGER).parse(nonEmptyQuery(request.query.before))
     const offset = z.coerce.number().int().min(0).max(10_000).default(0).parse(nonEmptyQuery(request.query.offset))
     const limitCount = z.coerce.number().int().min(1).max(60).default(24).parse(nonEmptyQuery(request.query.limit))
     const viewer = user(request)
-    const featured = request.query.featured === '1'
-    const mine = request.query.mine === '1'
-    if (mine && !viewer) { response.status(401).json({ error: '请先登录' }); return }
-    const sort = z.enum(['latest', 'likes', 'views']).default('latest').parse(nonEmptyQuery(request.query.sort))
+    const history = request.query.history === '1'
+    const featured = !history && request.query.featured === '1'
+    const mine = !history && request.query.mine === '1'
+    if ((history || mine) && !viewer) { response.status(401).json({ error: '请先登录' }); return }
+    const sort = z.enum(['latest', 'likes', 'views', 'published', 'recommended']).default('latest').parse(nonEmptyQuery(request.query.sort))
     const tag = nonEmptyQuery(request.query.tag)
     const q = z.string().trim().max(60).optional().parse(nonEmptyQuery(request.query.q))
     const searchFields = z.literal('title-answer').optional().parse(nonEmptyQuery(request.query.searchFields))
@@ -943,6 +963,8 @@ export function createHost(options: HostOptions) {
     const authorId = z.uuid().optional().parse(nonEmptyQuery(request.query.authorId))
     const activityId = numericId.optional().parse(nonEmptyQuery(request.query.activityId))
     const period = datePeriod.parse(nonEmptyQuery(request.query.period))
+    const usePublicationDate = featured && request.query.periodBasis === 'published'
+    const since = reviewPeriodStart(period)
     response.json(store.reviewsPage(viewer?.id, before, featured, {
       sort,
       tag,
@@ -950,8 +972,11 @@ export function createHost(options: HostOptions) {
       searchFields,
       authorId,
       activityId,
-      createdSince: galleryPeriodStart(period),
+      ...(usePublicationDate ? { publishedSince: since } : { createdSince: since }),
       mine,
+      history,
+      favoriteOnly: history && z.enum(['all', 'only']).default('all').parse(nonEmptyQuery(request.query.favorite)) === 'only',
+      mode: history ? reviewSubmitSchema.shape.mode.unwrap().optional().parse(nonEmptyQuery(request.query.mode)) : undefined,
       mineStatus,
       categoryId,
       viewerId: viewer?.id,
@@ -962,11 +987,17 @@ export function createHost(options: HostOptions) {
   app.post('/api/reviews', (request, response) => {
     const account = user(request)
     if (!account) { response.status(401).json({ error: '请先登录再上传复盘' }); return }
-    const { title, answer, marks } = z.object({
+    const { title, answer, marks, automatic } = z.object({
       title: z.string().trim().min(1).max(40),
       answer: z.string().trim().min(1).max(30).nullable().default(null),
       marks: completedMarks.refine(items => new Set(items.map(item => item.id)).size === items.length),
+      automatic: z.boolean().default(false),
     }).parse(request.body)
+    if (marks.length < minimumReviewMarks) {
+      if (automatic) response.json({ review: null })
+      else response.status(400).json({ error: `至少完成 ${minimumReviewMarks} 笔后才能保存复盘` })
+      return
+    }
     const review = store.saveReview(title, answer, marks.map(mark => ({ ...mark, owner: account.id })), [account.id], {
       mode: 'solo', author: account.name, authorId: account.id,
     })
@@ -975,10 +1006,16 @@ export function createHost(options: HostOptions) {
   app.post('/api/reviews/submit', (request, response) => {
     const account = user(request)
     if (!account) { response.status(401).json({ error: '请先登录再投稿' }); return }
-    const { title, reason, answer, marks, tags, mode, activityId } = reviewSubmitSchema.parse(request.body)
+    const expected = request.get(reviewAccountHeader)
+    if (expected !== undefined && expected !== account.id) { response.status(409).json({ error: '登录账号已变化，请重新打开投稿' }); return }
+    const { title, reason, answer, marks, tags, mode, activityId, body } = reviewSubmitSchema.parse(request.body)
+    if (marks.length < minimumReviewMarks) {
+      response.status(400).json({ error: `至少完成 ${minimumReviewMarks} 笔后才能投稿` })
+      return
+    }
     try {
       const review = store.saveReview(title, answer, marks.map(mark => ({ ...mark, owner: account.id })), [account.id], {
-        mode, author: account.name, authorId: account.id, submissionReason: reason, submitted: 1, tags: [...new Set(tags)], activityId,
+        mode, author: account.name, authorId: account.id, submissionReason: reason, submitted: 1, tags: [...new Set(tags)], activityId, body,
       })
       response.status(201).json({ review })
     } catch (error) {
@@ -986,6 +1023,36 @@ export function createHost(options: HostOptions) {
       response.status(409).json({ error: error.message })
     }
   })
+  const reviewImageSubmit = reviewPostFields.extend({
+    image: z.string().min(4).max(Math.ceil(reviewImageLimit / 3) * 4).regex(/^[A-Za-z0-9+/]+={0,2}$/),
+  }).strict()
+  let activeReviewUploads = 0
+  app.post('/api/reviews/submit-image', asyncRoute(async (request, response) => {
+    const account = user(request)
+    if (!account) { response.status(401).json({ error: '请先登录再投稿' }); return }
+    const expected = request.get(reviewAccountHeader)
+    if (expected !== undefined && expected !== account.id) { response.status(409).json({ error: '登录账号已变化，请重新打开投稿' }); return }
+    const { title, reason, answer, tags, activityId, body, image } = reviewImageSubmit.parse(request.body)
+    if (activeReviewUploads >= 2) { response.status(429).json({ error: '图片投稿较多，请稍后重试' }); return }
+    activeReviewUploads++
+    try {
+      const decoded = await normalizeReviewImage(Buffer.from(image, 'base64')).catch((error: Error) => {
+        response.status(400).json({ error: error.message })
+      })
+      if (!decoded || response.destroyed) return
+      if (user(request)?.id !== account.id) { response.status(401).json({ error: '请重新登录后投稿' }); return }
+      const review = store.saveReview(title, answer, [], [account.id], {
+        mode: 'solo', author: account.name, authorId: account.id, submissionReason: reason, submitted: 1,
+        tags: [...new Set(tags)], activityId, body, image: decoded,
+      })
+      response.status(201).json({ review })
+    } catch (error) {
+      if (!(error instanceof InactiveActivityError)) throw error
+      response.status(409).json({ error: error.message })
+    } finally {
+      activeReviewUploads--
+    }
+  }))
   app.delete('/api/reviews/:id', (request, response) => {
     const account = user(request)
     if (!account) { response.status(401).json({ error: '请先登录' }); return }
@@ -995,6 +1062,7 @@ export function createHost(options: HostOptions) {
     response.json({ ok: true })
   })
   app.get('/api/reviews/:id', (request, response) => {
+    response.set('Cache-Control', 'no-store')
     const id = numericId.parse(request.params.id)
     const review = store.review(id, user(request))
     if (!review) { response.status(404).json({ error: '复盘不存在' }); return }
@@ -1003,6 +1071,25 @@ export function createHost(options: HostOptions) {
       review.views += 1
     }
     response.json({ review })
+  })
+  app.get('/api/reviews/:id/image', (request, response) => {
+    response.set('Cache-Control', 'no-store')
+    const id = numericId.parse(request.params.id)
+    const image = store.reviewImage(id, request.query.size === 'thumbnail', user(request))
+    if (!image) { response.status(404).json({ error: '图片不存在' }); return }
+    response.type('image/webp').send(Buffer.from(image))
+  })
+  app.patch('/api/reviews/:id/favorite', (request, response) => {
+    const account = user(request)
+    if (!account) { response.status(401).json({ error: '请先登录再收藏历史' }); return }
+    const expected = request.get(reviewAccountHeader)
+    if (expected !== undefined && expected !== account.id) { response.status(409).json({ error: '登录账号已变化' }); return }
+    if (!limit.allow('review-favorite:' + account.id, 60)) { response.status(429).json({ error: '收藏操作过于频繁' }); return }
+    const id = numericId.parse(request.params.id)
+    const { favorite } = z.strictObject({ favorite: z.boolean() }).parse(request.body)
+    const updated = store.setReviewFavorite(id, account.id, favorite)
+    if (updated === undefined) { response.status(404).json({ error: '未找到可收藏的历史' }); return }
+    response.json({ favorite: updated })
   })
   app.post('/api/reviews/:id/like', (request, response) => {
     const account = user(request)
@@ -1083,6 +1170,27 @@ export function createHost(options: HostOptions) {
     plugins: store.aiPlugins, account: request => user(request)?.id, asyncRoute,
     allow: actor => limit.allow('ai-sketch:' + actor, 8),
   })
+  const personalAi = registerPersonalAiRoutes(app, {
+    store: store.personalAi,
+    account: request => user(request)?.id,
+    personalAccount: request => {
+      const account = user(request)
+      return account?.role !== 'guest' ? account?.id : undefined
+    },
+    admin: adminOwner,
+    roomSession: (request, actor, id) => {
+      const room = rooms.active.get(id)
+      if (!room) return
+      const token = sessionToken(request)
+      for (const [socket, client] of clients) {
+        if (client.room === room && client.user.id === actor && client.token === token && room.aiDrawingContext(actor, socket)) {
+          return { room, socket }
+        }
+      }
+    },
+    allow: (actor, operation) => limit.allow('ai-personal:' + operation + ':' + actor, operation === 'generate' ? 8 : 20),
+    asyncRoute,
+  })
   registerPluginCenter(app, {
     store,
     owner: adminOwner,
@@ -1151,11 +1259,15 @@ export function createHost(options: HostOptions) {
   })
   app.get('/api/admin/settings', (_, response) => { response.json(store.serviceSettings()) })
   app.post('/api/admin/settings', (request, response) => {
+    const current = store.serviceSettings()
     const settings = z.object({
       maxRooms: z.number().int().min(1).max(200),
-      maxCloudReviews: z.number().int().min(1).max(1000),
-      maxSoloCloudReviews: z.number().int().min(1).max(500).default(store.serviceSettings().maxSoloCloudReviews),
-      maxLocalReviews: z.number().int().min(1).max(50),
+      maxCloudReviews: z.number().int().min(1).max(1000).default(current.maxCloudReviews),
+      maxSoloCloudReviews: z.number().int().min(1).max(500).default(current.maxSoloCloudReviews),
+      maxLocalReviews: z.number().int().min(1).max(50).default(current.maxLocalReviews),
+      historyRetentionDays: z.number().int().min(1).max(3650).default(current.historyRetentionDays),
+      guestCleanupEnabled: z.boolean().default(current.guestCleanupEnabled),
+      guestRetentionDays: z.number().int().min(1).max(3650).default(current.guestRetentionDays),
       showRooms: z.boolean(), showFeatured: z.boolean(),
     }).parse(request.body)
     store.audit(user(request)!.id, 'service-settings', null)
@@ -1242,7 +1354,7 @@ export function createHost(options: HostOptions) {
     const memberId = z.string().trim().max(120).regex(/^[^,]+$/).optional().parse(nonEmptyQuery(request.query.memberId))
     const period = datePeriod.parse(nonEmptyQuery(request.query.period))
     response.json(store.adminAudit({
-      limit: limitCount, offset, q, memberId, action: action === 'all' ? undefined : action, createdSince: galleryPeriodStart(period),
+      limit: limitCount, offset, q, memberId, action: action === 'all' ? undefined : action, createdSince: reviewPeriodStart(period),
     }))
   })
   app.get('/api/admin/matches', (request, response) => {
@@ -1250,7 +1362,7 @@ export function createHost(options: HostOptions) {
     const offset = adminOffset.parse(nonEmptyQuery(request.query.offset))
     const q = z.string().trim().max(60).optional().parse(nonEmptyQuery(request.query.q))
     const period = datePeriod.parse(nonEmptyQuery(request.query.period))
-    response.json(store.matchLogs({ limit: limitCount, offset, q, createdSince: galleryPeriodStart(period) }))
+    response.json(store.matchLogs({ limit: limitCount, offset, q, createdSince: reviewPeriodStart(period) }))
   })
   app.get('/api/admin/reviews', (request, response) => {
     const status = z.enum(['all', 'pending', 'featured']).default('all').parse(nonEmptyQuery(request.query.status))
@@ -1262,7 +1374,7 @@ export function createHost(options: HostOptions) {
     const mode = reviewSubmitSchema.shape.mode.unwrap().optional().parse(modeFilter === 'all' ? undefined : modeFilter)
     const period = datePeriod.parse(nonEmptyQuery(request.query.period))
     response.json(store.adminReviews({
-      status, q, activityId, mode, createdSince: galleryPeriodStart(period), limit: limitCount, offset,
+      status, q, activityId, mode, createdSince: reviewPeriodStart(period), limit: limitCount, offset,
     }))
   })
   app.post('/api/admin/reviews/batch-preview', (request, response) => {
@@ -1339,7 +1451,13 @@ export function createHost(options: HostOptions) {
     switch (action.type) {
       case 'announcement': store.setAnnouncement(action.value); break
       case 'broadcast': for (const room of rooms.active.values()) room.announce(action.value); break
-      case 'review-remove': store.deleteReview(action.id); break
+      case 'review-remove':
+        try { store.deleteReview(action.id) } catch (error) {
+          if (!(error instanceof FavoriteReviewError)) throw error
+          response.status(409).json({ error: error.message })
+          return
+        }
+        break
       case 'feature': store.featureReview(action.id, action.enabled); break
       case 'review-reject': store.rejectReviews(rejectIds!); break
       case 'word-add':
@@ -1409,7 +1527,7 @@ export function createHost(options: HostOptions) {
   }))
   app.use((_, response) => { response.status(404).type('text').send('页面不存在') })
   app.use((error: unknown, _request: Request, response: Response, _next: express.NextFunction) => {
-    if (error instanceof DraftStoreError || error instanceof AudioPluginError || error instanceof ToolPluginError) {
+    if (error instanceof DraftStoreError || error instanceof AudioPluginError || error instanceof ToolPluginError || error instanceof PluginError) {
       response.status(error.status).json({ error: error.message, code: error.code })
       return
     }
@@ -1443,6 +1561,7 @@ export function createHost(options: HostOptions) {
       connection.on('error', () => connection.terminate())
       connection.on('pong', () => { client.alive = true })
       connection.on('close', () => {
+        personalAi.disconnect(account.id, connection)
         client.room?.disconnect(account.id, connection)
         clients.delete(connection)
       })
@@ -1453,20 +1572,23 @@ export function createHost(options: HostOptions) {
         if (now >= windowEnd) { windowEnd = now + 1000; messageCount = 0 }
         if (++messageCount > 90 || binary) { connection.close(1008, 'message limit'); return }
         let gamePluginCommand = false
+        let aiCommand = false
         try {
           const command = commandSchema.parse(JSON.parse(raw.toString()))
           if (command.type === 'join') {
             if (client.room) throw new Error('连接已加入房间')
             if (!store.isSessionActive(client.token)) throw new Error('登录状态已失效，请重新进入画室')
+            if (command.resume && command.resume !== account.id) throw new Error('账号已切换，请重新加入画室')
             if (!limit.allow(`join:${account.id}`, 15)) throw new Error('请稍候再加入房间')
             const room = rooms.active.get(command.room)
             if (!room) throw new Error('画室不存在或已经关闭')
-            room.join(client.user, command.password, connection)
+            room.join(client.user, command.password, connection, Boolean(command.resume))
             client.room = room
           } else {
             gamePluginCommand = isRoomGamePluginCommand(command)
+            aiCommand = command.type === 'ai-apply'
             if (!client.room) throw new Error('请先加入画室')
-            if ((gamePluginCommand || command.type === 'host-mute' || command.type === 'host-kick' || command.type === 'host-round-action' ||
+            if ((gamePluginCommand || aiCommand || command.type === 'host-mute' || command.type === 'host-kick' || command.type === 'host-round-action' ||
               command.type === 'wordbank') && !store.isSessionActive(client.token)) {
               throw new Error('登录状态已失效，请重新进入画室')
             }
@@ -1476,12 +1598,15 @@ export function createHost(options: HostOptions) {
             if (command.type === 'room-game-plugin-invite' && !limit.allow(`room-game-plugin-invite:${account.id}`, 12)) {
               throw new Error('小游戏邀请过于频繁，请稍后再试')
             }
-            client.room.command(account.id, connection, command)
+            if (command.type === 'ai-apply') {
+              personalAi.apply(account.id, client.room, connection, command.previewId)
+              send(connection, { type: 'ai-applied', previewId: command.previewId })
+            } else client.room.command(account.id, connection, command)
           }
         } catch (error) {
           const message = error instanceof z.ZodError || error instanceof SyntaxError
             ? '联机消息格式不正确' : error instanceof Error ? error.message : '操作失败'
-          send(connection, { type: 'error', message, ...(gamePluginCommand && { scope: 'room-game-plugin' }) })
+          send(connection, { type: 'error', message, scope: aiCommand ? 'ai' : gamePluginCommand ? 'room-game-plugin' : undefined })
         }
       })
     })
@@ -1499,7 +1624,14 @@ export function createHost(options: HostOptions) {
   const sessionCleanup = setInterval(() => {
     const now = Date.now()
     store.stats.flushOnline()
-    store.pruneExpired(now)
+    const protectedGuests = new Set(rooms.guestAccountIds())
+    for (const [socket, client] of clients) {
+      if (client.user.role === 'guest' && socket.readyState === WebSocket.OPEN) protectedGuests.add(client.user.id)
+    }
+    try { store.pruneExpired(now, 500, protectedGuests) }
+    catch (error) { console.error('清理过期会话和游客失败', error) }
+    try { store.pruneReviewHistory(now) }
+    catch (error) { console.error('清理过期复盘失败', error) }
     try { store.stats.drawing.pruneReceipts(now) }
     catch (error) { console.error('清理过期笔画统计回执失败', error) }
     try { store.stats.games.expireSolo(now) }

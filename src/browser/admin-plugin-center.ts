@@ -1,12 +1,14 @@
-import { audioArchiveLimit } from '../shared/audio.js'
+import { audioArchiveLimit, neteaseRecommendedTrackId } from '../shared/audio.js'
 import { toolPluginArchiveLimit } from '../shared/plugins.js'
 import {
   pluginCenterAccountHeader, pluginCenterKinds,
   type PluginCenterActivity, type PluginCenterCatalog, type PluginCenterEntry, type PluginCenterKind,
 } from '../shared/plugin-center.js'
 import { api, button, dialog, el, form, input, makeButton, select } from './api.js'
+import { setupAdminSharedAi } from './admin-shared-ai.js'
 
 const endpoint = 'admin/plugin-center'
+const aiProvidersEndpoint = 'admin/ai-providers'
 const kindLabels = { game: '游戏', audio: '音频', tool: '工具', appearance: '外观', ai: 'AI' } satisfies Record<PluginCenterKind, string>
 const actions = { install: '安装', upgrade: '升级', enable: '启用', disable: '停用', remove: '移除' } satisfies Record<PluginCenterActivity['action'], string>
 const originLabels = { bundled: '内置', installed: '已安装' }
@@ -33,24 +35,44 @@ async function uploadZip(file: File, kind: PluginCenterKind, upgrade: boolean, h
 
 export async function renderAdminPluginCenter(signal: AbortSignal, ownerId: string) {
   const headers = { [pluginCenterAccountHeader]: ownerId }
+  setupAdminSharedAi(signal, headers)
   const section = el('admin-plugin-center')
   const uploadForm = form('admin-plugin-upload')
   const uploadKind = select('admin-plugin-upload-kind')
   const submitUpload = button('admin-plugin-upload-submit')
   const archive = input('admin-plugin-file')
   const replace = input('admin-plugin-replace')
+  const githubForm = form('admin-plugin-github')
+  const githubKind = select('admin-plugin-github-kind')
+  const githubTarget = select('admin-plugin-github-target')
+  const githubRepo = input('admin-plugin-github-repo')
+  const githubAsset = input('admin-plugin-github-asset')
+  const githubSubmit = button('admin-plugin-github-submit')
   const filter = select('admin-plugin-filter')
   const refresh = button('admin-plugin-refresh')
   const status = el('admin-plugin-status')
   const list = el('admin-plugin-list')
   const audioForm = form('admin-plugin-audio')
   const tracks = select('admin-plugin-track')
+  const neteaseDetails = el<HTMLDetailsElement>('admin-plugin-netease')
+  const neteaseForm = form('admin-plugin-netease-form')
+  const neteaseEnabled = input('admin-netease-enabled')
+  const neteaseSong = input('admin-netease-song')
+  const neteaseTitle = input('admin-netease-title')
+  const neteaseRecommend = input('admin-netease-recommend')
   const appearanceForm = form('admin-plugin-appearance')
   const themes = select('admin-plugin-theme')
   const audit = el<HTMLDetailsElement>('admin-plugin-audit')
   const auditList = el('admin-plugin-audit-list')
   const removal = dialog('admin-plugin-remove')
+  const aiProviders = el<HTMLDetailsElement>('admin-ai-providers')
+  const aiProviderForm = form('admin-ai-providers-form')
+  const aiProviderUrls = el<HTMLTextAreaElement>('admin-ai-provider-urls')
+  const aiProviderSave = button('admin-ai-providers-save')
+  const aiProviderStatus = el('admin-ai-providers-status')
+  const aiProviderRetry = button('admin-ai-providers-retry')
   const toggles = new Map<string, HTMLButtonElement>()
+  const githubUpdates = new Map<string, HTMLButtonElement>()
   const cards = new Map<string, { row: HTMLLIElement; content: string }>()
   const emptyCard = document.createElement('li')
   emptyCard.className = 'admin-plugin-empty'
@@ -61,11 +83,15 @@ export async function renderAdminPluginCenter(signal: AbortSignal, ownerId: stri
   let removing: PluginCenterEntry | undefined
   let pending = false
   let trackSignature = ''
+  let neteaseSignature = ''
   let themeSignature = ''
   let auditSignature = ''
+  let githubTargetsSignature = ''
+  let aiProviderPending = false
 
   function options() { return pluginCenterKinds.map(kind => new Option(kindLabels[kind], kind)) }
   uploadKind.replaceChildren(...options())
+  githubKind.replaceChildren(...options())
   filter.replaceChildren(new Option('全部类别', ''), ...options())
 
   function request(path = endpoint, method = 'GET', body?: unknown) {
@@ -75,8 +101,38 @@ export async function renderAdminPluginCenter(signal: AbortSignal, ownerId: stri
   function syncControls() {
     list.setAttribute('aria-busy', String(pending))
     for (const control of section.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>('input, select, button')) {
-      const disabled = pending || (!catalog && control !== refresh)
+      if (control.closest('#admin-ai-shared')) continue
+      const disabled = control === aiProviderSave || control === aiProviderRetry
+        ? aiProviderPending
+        : pending || (!catalog && control !== refresh)
       if (control.disabled !== disabled) control.disabled = disabled
+    }
+  }
+
+  async function updateAiProviders(baseUrls?: string[]) {
+    if (aiProviderPending || signal.aborted) return
+    aiProviderPending = true
+    aiProviderUrls.disabled = true
+    aiProviderStatus.textContent = baseUrls ? '正在保存允许地址…' : '正在加载允许地址…'
+    aiProviderRetry.hidden = true
+    syncControls()
+    try {
+      const result = await api<{ baseUrls: string[] }>(aiProvidersEndpoint,
+        baseUrls ? 'PUT' : 'GET', baseUrls ? { baseUrls } : undefined, signal, headers)
+      if (signal.aborted) return
+      aiProviderUrls.value = result.baseUrls.join('\n')
+      aiProviderForm.hidden = false
+      aiProviderStatus.textContent = baseUrls ? '允许地址已保存。' : ''
+    } catch (error) {
+      if (signal.aborted) return
+      aiProviderStatus.textContent = error instanceof Error ? error.message : '加载允许地址失败，请重试。'
+      aiProviderRetry.hidden = !aiProviderForm.hidden
+    } finally {
+      aiProviderPending = false
+      if (!signal.aborted) {
+        aiProviderUrls.disabled = false
+        syncControls()
+      }
     }
   }
 
@@ -123,6 +179,23 @@ export async function renderAdminPluginCenter(signal: AbortSignal, ownerId: stri
     controls.append(toggle)
     toggles.set(key, toggle)
     if (plugin.origin === 'installed') {
+      if (plugin.releaseSource) {
+        const source = document.createElement('p')
+        source.className = 'admin-plugin-card-meta'
+        source.textContent = `GitHub · ${plugin.releaseSource.repository} · ${plugin.releaseSource.tag}`
+        row.append(source)
+        const update = makeButton('从 GitHub 更新', () => {
+          void run(() => request(endpoint + '/' + key + '/github', 'POST', {}), result => {
+            const latest = result.plugins.find(item => route(item) === key)
+            return latest && latest.version !== plugin.version
+              ? `「${plugin.name}」已更新至 ${latest.version}。`
+              : `「${plugin.name}」已是最新 Release 中的版本。`
+          }, () => githubUpdates.get(key)?.focus({ preventScroll: true }))
+        }, `从 GitHub 更新「${plugin.name}」`)
+        update.className = 'quiet'
+        githubUpdates.set(key, update)
+        controls.append(update)
+      }
       const remove = makeButton('移除', () => {
         removing = plugin
         el('admin-plugin-remove-text').textContent = `移除「${plugin.name}」（${kindLabels[plugin.kind]} · ${plugin.id}）？`
@@ -145,13 +218,15 @@ export async function renderAdminPluginCenter(signal: AbortSignal, ownerId: stri
       card.row.remove()
       cards.delete(key)
       toggles.delete(key)
+      githubUpdates.delete(key)
     }
     let visible = 0
     for (const [index, plugin] of catalog.plugins.entries()) {
       const key = route(plugin)
-      const content = JSON.stringify([plugin.name, plugin.version, plugin.description, plugin.enabled, plugin.capabilities])
+      const content = JSON.stringify([plugin.name, plugin.version, plugin.description, plugin.enabled, plugin.capabilities, plugin.releaseSource])
       let card = cards.get(key)
       if (card?.content !== content) {
+        githubUpdates.delete(key)
         const row = renderEntry(plugin)
         card?.row.replaceWith(row)
         card = { row, content }
@@ -171,6 +246,17 @@ export async function renderAdminPluginCenter(signal: AbortSignal, ownerId: stri
       tracks.value = catalog.audio.defaultTrackId
     }
     audioForm.hidden = Boolean(kind && kind !== 'audio')
+    neteaseDetails.hidden = audioForm.hidden
+    const netease = catalog.audio.netease
+    const recommendedNetease = catalog.audio.defaultTrackId === neteaseRecommendedTrackId
+    const nextNetease = JSON.stringify([netease, recommendedNetease])
+    if (nextNetease !== neteaseSignature) {
+      neteaseSignature = nextNetease
+      neteaseEnabled.checked = netease?.enabled ?? false
+      neteaseSong.value = netease?.songId ?? ''
+      neteaseTitle.value = netease?.title ?? ''
+      neteaseRecommend.checked = recommendedNetease
+    }
     const enabledThemes = catalog.plugins.filter(plugin => plugin.kind === 'appearance' && plugin.enabled)
     const defaultTheme = catalog.appearance.defaultPluginId ?? ''
     const nextThemes = JSON.stringify([defaultTheme, enabledThemes.map(({ id, name }) => [id, name])])
@@ -180,7 +266,19 @@ export async function renderAdminPluginCenter(signal: AbortSignal, ownerId: stri
       themes.value = defaultTheme
     }
     appearanceForm.hidden = Boolean(kind && kind !== 'appearance')
+    renderGithubTargets()
     renderAudit()
+  }
+
+  function renderGithubTargets() {
+    const plugins = catalog?.plugins.filter(plugin => plugin.origin === 'installed' && plugin.kind === githubKind.value) ?? []
+    const signature = JSON.stringify(plugins.map(plugin => [plugin.id, plugin.name]))
+    if (signature === githubTargetsSignature) return
+    githubTargetsSignature = signature
+    const previous = githubTarget.value
+    githubTarget.replaceChildren(new Option('安装新插件', ''), ...plugins.map(plugin => new Option(plugin.name, plugin.id)))
+    githubTarget.value = plugins.some(plugin => plugin.id === previous) ? previous : ''
+    githubSubmit.textContent = githubTarget.value ? '关联来源并更新插件' : '安装最新 Release'
   }
 
   function renderAudit() {
@@ -209,7 +307,7 @@ export async function renderAdminPluginCenter(signal: AbortSignal, ownerId: stri
     }))
   }
 
-  async function run(operation: () => Promise<PluginCenterCatalog>, message: string, restoreFocus?: () => void) {
+  async function run(operation: () => Promise<PluginCenterCatalog>, message: string | ((result: PluginCenterCatalog) => string), restoreFocus?: () => void) {
     if (pending || signal.aborted) return
     pending = true
     status.textContent = '正在处理…'
@@ -219,7 +317,7 @@ export async function renderAdminPluginCenter(signal: AbortSignal, ownerId: stri
       if (signal.aborted) return
       catalog = result
       render()
-      status.textContent = message
+      status.textContent = typeof message === 'string' ? message : message(result)
     } catch (error) {
       if (signal.aborted) return
       status.textContent = error instanceof Error ? error.message : '操作失败，请重试'
@@ -240,7 +338,47 @@ export async function renderAdminPluginCenter(signal: AbortSignal, ownerId: stri
     render()
   }, { signal })
   audit.addEventListener('toggle', renderAudit, { signal })
+  aiProviders.addEventListener('toggle', () => {
+    if (aiProviders.open && aiProviderForm.hidden) void updateAiProviders()
+  }, { signal })
+  aiProviderRetry.addEventListener('click', () => { void updateAiProviders() }, { signal })
+  aiProviderForm.addEventListener('submit', event => {
+    event.preventDefault()
+    const urls = aiProviderUrls.value.split('\n').map(url => url.trim()).filter(Boolean)
+    void updateAiProviders(urls)
+  }, { signal })
   replace.addEventListener('change', updateUploadAction, { signal })
+  githubKind.addEventListener('change', () => {
+    githubTarget.value = ''
+    githubRepo.value = githubAsset.value = ''
+    renderGithubTargets()
+  }, { signal })
+  githubTarget.addEventListener('change', () => {
+    const source = catalog?.plugins.find(plugin => plugin.kind === githubKind.value && plugin.id === githubTarget.value
+      && plugin.origin === 'installed')?.releaseSource
+    githubRepo.value = source?.repository ?? ''
+    githubAsset.value = source?.assetName ?? ''
+    githubSubmit.textContent = githubTarget.value ? '关联来源并更新插件' : '安装最新 Release'
+  }, { signal })
+  githubForm.addEventListener('submit', event => {
+    event.preventDefault()
+    const kind = githubKind.value as PluginCenterKind
+    const pluginId = githubTarget.value || undefined
+    const before = catalog?.plugins.find(plugin => plugin.kind === kind && plugin.origin === 'installed' && plugin.id === pluginId)
+    const repository = githubRepo.value.trim()
+    const assetName = githubAsset.value.trim()
+    void run(async () => {
+      const result = await request(endpoint + '/github', 'POST', { kind, repository, assetName, pluginId })
+      if (!signal.aborted && filter.value) filter.value = kind
+      return result
+    }, result => {
+      if (!before) return '插件已从 GitHub 安装，可在列表中启用。'
+      const latest = result.plugins.find(plugin => route(plugin) === route(before))
+      return latest && latest.version !== before.version
+        ? `「${before.name}」已更新至 ${latest.version}。`
+        : `已保存「${before.name}」的 GitHub 来源，当前版本无需更新。`
+    })
+  }, { signal })
   uploadForm.addEventListener('submit', event => {
     event.preventDefault()
     const file = archive.files?.[0]
@@ -262,6 +400,16 @@ export async function renderAdminPluginCenter(signal: AbortSignal, ownerId: stri
     event.preventDefault()
     void run(() => request(endpoint + '/audio-default', 'PATCH', { trackId: tracks.value }), '全站推荐曲目已保存。')
   }, { signal })
+  neteaseForm.addEventListener('submit', event => {
+    event.preventDefault()
+    const settings = {
+      enabled: neteaseEnabled.checked,
+      songId: neteaseSong.value.trim(),
+      title: neteaseTitle.value.trim(),
+      recommend: neteaseEnabled.checked && neteaseRecommend.checked,
+    }
+    void run(() => request(endpoint + '/netease', 'PUT', settings), '网易云音乐设置已保存。')
+  }, { signal })
   appearanceForm.addEventListener('submit', event => {
     event.preventDefault()
     void run(() => request(endpoint + '/appearance-default', 'PATCH', { pluginId: themes.value || null }), '全站推荐配色已保存。')
@@ -278,6 +426,8 @@ export async function renderAdminPluginCenter(signal: AbortSignal, ownerId: stri
   signal.addEventListener('abort', () => {
     if (removal.open) removal.close()
     uploadForm.reset()
+    githubForm.reset()
+    githubTarget.replaceChildren(new Option('安装新插件', ''))
     updateUploadAction()
     list.replaceChildren()
     auditList.replaceChildren()
@@ -285,7 +435,14 @@ export async function renderAdminPluginCenter(signal: AbortSignal, ownerId: stri
     audit.hidden = true
     tracks.replaceChildren()
     audioForm.hidden = true
+    neteaseForm.reset()
+    neteaseDetails.open = false
     appearanceForm.hidden = true
+    aiProviders.open = false
+    aiProviderForm.hidden = true
+    aiProviderUrls.value = ''
+    aiProviderStatus.textContent = ''
+    aiProviderRetry.hidden = true
     status.textContent = ''
   }, { once: true })
   await load()

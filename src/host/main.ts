@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from 'node:fs'
 import { createHost, provisionAdmin } from './app.js'
+import { loadPersonalAiMasterKey } from './plugins/ai/master-key.js'
 
 function localAdminSetup(bindAddress: string) {
   if (['127.0.0.1', '::1', 'localhost'].includes(bindAddress)) return 'loopback' as const
@@ -39,6 +40,7 @@ if (process.argv[2] === 'import-legacy') {
   const host = createHost({
     database, site: 'dist/site', publicOrigin: process.env.PUBLIC_ORIGIN || undefined, trustProxyHops,
     setupToken: process.env.ADMIN_SETUP_TOKEN, localAdminSetup: localAdminSetup(bindAddress),
+    personalAiMasterKey: loadPersonalAiMasterKey(database),
     updatePending: () => {
       if (!updateMarker) return false
       try { statSync(updateMarker) }

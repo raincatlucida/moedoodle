@@ -40,10 +40,26 @@ interface PeerEntry {
 
 const defaultIceServers: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }]
 const maxPendingCandidates = 128
-const speakStartThreshold = 0.025
-const speakStopThreshold = 0.012
+export const defaultVoiceThreshold = 2.5
+export const voiceThresholdMin = 0.5
+export const voiceThresholdMax = 25
 const speakHoldoffMs = 350
-const speakSampleIntervalMs = 100
+const speakSampleIntervalMs = 50
+
+export function normalizeVoiceThreshold(value: number) {
+  return Number.isFinite(value) ? Math.max(voiceThresholdMin, Math.min(voiceThresholdMax, value)) : defaultVoiceThreshold
+}
+
+export function readVoiceLevel(analyser: AnalyserNode, samples: Uint8Array<ArrayBuffer>) {
+  analyser.getByteTimeDomainData(samples)
+  let sum = 0
+  for (const sample of samples) sum += ((sample - 128) / 128) ** 2
+  return samples.length ? Math.sqrt(sum / samples.length) * 100 : 0
+}
+
+export function getVoiceAudioContext() {
+  return globalThis.AudioContext ?? (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+}
 
 function toVoiceError(error: unknown, fallback: string): Error {
   if (error instanceof Error) {
@@ -68,6 +84,7 @@ export class RoomVoiceClient {
   private readonly peers = new Map<string, PeerEntry>()
   private members: VoiceMember[] = []
   private localStream: MediaStream | null = null
+  private outgoingStream: MediaStream | null = null
   private audioContext: AudioContext | null = null
   private audioSource: MediaStreamAudioSourceNode | null = null
   private analyser: AnalyserNode | null = null
@@ -77,8 +94,10 @@ export class RoomVoiceClient {
   private joined = false
   private joining = false
   private muted = false
+  private threshold = defaultVoiceThreshold
   private mode: VoiceMode
   private holdActive = false
+  private gateOpen = false
   private speaking = false
   private destroyed = false
   private joinGeneration = 0
@@ -113,7 +132,7 @@ export class RoomVoiceClient {
     const generation = ++this.joinGeneration
     this.joining = true
     this.selfId = selfId
-    this.muted = false
+    this.muted = true
     this.holdActive = false
     this.speaking = false
     this.emitState()
@@ -142,16 +161,11 @@ export class RoomVoiceClient {
       }
 
       this.localStream = stream
-      for (const track of stream.getAudioTracks()) {
-        track.enabled = !this.transmissionMuted()
-      }
       this.joining = false
       this.joined = true
       this.startSpeakingMonitor(stream)
-      this.safeSend({ type: 'voice-join' })
-      if (this.transmissionMuted()) {
-        this.safeSend({ type: 'voice-mute', muted: true })
-      }
+      this.syncTracks()
+      this.safeSend({ type: 'voice-join', muted: true })
       this.reconcilePeers()
       this.emitState()
     } catch (rawError) {
@@ -195,15 +209,26 @@ export class RoomVoiceClient {
     if (this.muted === muted) return
     const previouslyMuted = this.transmissionMuted()
     this.muted = muted
-    if (muted) this.holdActive = false
+    if (muted) this.resetGate()
     this.syncTransmission(previouslyMuted)
+  }
+
+  setThreshold(value: number): void {
+    const previouslyMuted = this.transmissionMuted()
+    this.threshold = normalizeVoiceThreshold(value)
+    if (this.mode === 'continuous') this.resetGate()
+    this.syncTransmission(previouslyMuted)
+  }
+
+  canUseContinuous(): boolean {
+    return this.joined && this.outgoingStream !== null && this.audioContext?.state === 'running'
   }
 
   setMode(mode: VoiceMode): void {
     if (this.mode === mode) return
     const previouslyMuted = this.transmissionMuted()
     this.mode = mode
-    this.holdActive = false
+    this.resetGate()
     this.syncTransmission(previouslyMuted)
   }
 
@@ -215,16 +240,28 @@ export class RoomVoiceClient {
   }
 
   private transmissionMuted() {
-    return this.muted || (this.mode === 'push-to-talk' && !this.holdActive)
+    return this.muted || (this.mode === 'push-to-talk' ? !this.holdActive : !this.gateOpen)
+  }
+
+  private resetGate() {
+    this.holdActive = false
+    this.gateOpen = false
+    this.lastLoudAt = 0
+  }
+
+  private syncTracks() {
+    const outgoing = this.outgoingStream ?? this.localStream
+    if (this.outgoingStream) {
+      for (const track of this.localStream?.getAudioTracks() ?? []) {
+        track.enabled = !this.muted && (this.mode === 'continuous' || this.holdActive)
+      }
+    }
+    for (const track of outgoing?.getAudioTracks() ?? []) track.enabled = !this.transmissionMuted()
   }
 
   private syncTransmission(previouslyMuted: boolean): void {
     const muted = this.transmissionMuted()
-    if (this.localStream && previouslyMuted !== muted) {
-      for (const track of this.localStream.getAudioTracks()) {
-        track.enabled = !muted
-      }
-    }
+    this.syncTracks()
     if (muted && this.speaking) {
       this.speaking = false
       if (this.joined) {
@@ -235,12 +272,6 @@ export class RoomVoiceClient {
       this.safeSend({ type: 'voice-mute', muted })
     }
     this.emitState()
-  }
-
-  toggleMuted(): boolean {
-    const next = !this.muted
-    this.setMuted(next)
-    return next
   }
 
   updateMembers(members: VoiceMember[]): void {
@@ -423,9 +454,10 @@ export class RoomVoiceClient {
       }
     }
 
-    if (this.localStream) {
-      for (const track of this.localStream.getAudioTracks()) {
-        pc.addTrack(track, this.localStream)
+    const outgoing = this.outgoingStream ?? this.localStream
+    if (outgoing) {
+      for (const track of outgoing.getAudioTracks()) {
+        pc.addTrack(track, outgoing)
       }
     }
 
@@ -563,62 +595,46 @@ export class RoomVoiceClient {
 
   private startSpeakingMonitor(stream: MediaStream): void {
     this.stopSpeakingMonitor()
-    const win = globalThis as {
-      AudioContext?: typeof AudioContext
-      webkitAudioContext?: typeof AudioContext
-    }
-    const AudioCtx = win.AudioContext ?? win.webkitAudioContext
+    const AudioCtx = getVoiceAudioContext()
     if (typeof AudioCtx !== 'function') return
 
     try {
       const ctx = new AudioCtx()
+      this.audioContext = ctx
       if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
         void Promise.resolve(ctx.resume()).catch(() => undefined)
       }
       const source = ctx.createMediaStreamSource(stream)
-      const analyser = ctx.createAnalyser()
-      analyser.fftSize = 512
-      analyser.smoothingTimeConstant = 0.4
-      source.connect(analyser)
-
-      this.audioContext = ctx
       this.audioSource = source
+      const analyser = ctx.createAnalyser()
       this.analyser = analyser
-      this.lastLoudAt = 0
-
-      const samples = new Uint8Array(analyser.frequencyBinCount)
-      const setTimer = globalThis.setInterval
-      this.speakTimer = setTimer(() => {
-        if (this.destroyed || !this.joined || !this.analyser) return
-        if (this.transmissionMuted()) {
-          if (this.speaking) {
-            this.speaking = false
-            this.safeSend({ type: 'voice-speaking', speaking: false })
-            this.emitState()
-          }
-          return
+      analyser.fftSize = 512
+      source.connect(analyser)
+      // Keep microphone analysis separate from the outgoing track so a closed gate can detect new speech.
+      const destination = ctx.createMediaStreamDestination()
+      analyser.connect(destination)
+      this.outgoingStream = destination.stream
+      ctx.onstatechange = () => {
+        if (ctx.state === 'running' || !this.joined || this.audioContext !== ctx || this.mode !== 'continuous') return
+        this.setMuted(true)
+        this.reportError(new Error('麦克风自动触发已暂停，请重新选择语音模式'))
+      }
+      const samples = new Uint8Array(analyser.fftSize)
+      this.speakTimer = globalThis.setInterval(() => {
+        if (!this.joined || this.muted || ctx.state !== 'running' || this.mode === 'push-to-talk' && !this.holdActive) return
+        const level = readVoiceLevel(analyser, samples)
+        const now = performance.now()
+        const active = this.mode === 'continuous' ? this.gateOpen : this.speaking
+        if (level >= (active ? this.threshold * .65 : this.threshold)) this.lastLoudAt = now
+        const detected = level >= this.threshold || active && now - this.lastLoudAt < speakHoldoffMs
+        if (this.mode === 'continuous' && detected !== this.gateOpen) {
+          const previouslyMuted = this.transmissionMuted()
+          this.gateOpen = detected
+          this.syncTransmission(previouslyMuted)
         }
-
-        this.analyser.getByteTimeDomainData(samples)
-        let sum = 0
-        for (let i = 0; i < samples.length; i++) {
-          const normalized = (samples[i] - 128) / 128
-          sum += normalized * normalized
-        }
-        const rms = samples.length ? Math.sqrt(sum / samples.length) : 0
-        const now = Date.now()
-
-        let nextSpeaking = this.speaking
-        if (rms >= speakStartThreshold) {
-          this.lastLoudAt = now
-          nextSpeaking = true
-        } else if (this.speaking && rms <= speakStopThreshold && now - this.lastLoudAt >= speakHoldoffMs) {
-          nextSpeaking = false
-        }
-
-        if (nextSpeaking !== this.speaking) {
-          this.speaking = nextSpeaking
-          this.safeSend({ type: 'voice-speaking', speaking: nextSpeaking })
+        if (detected !== this.speaking) {
+          this.speaking = detected
+          this.safeSend({ type: 'voice-speaking', speaking: detected })
           this.emitState()
         }
       }, speakSampleIntervalMs)
@@ -628,6 +644,11 @@ export class RoomVoiceClient {
   }
 
   private stopSpeakingMonitor(): void {
+    this.resetGate()
+    if (this.outgoingStream) {
+      this.stopStream(this.outgoingStream)
+      this.outgoingStream = null
+    }
     if (this.speakTimer !== null) {
       globalThis.clearInterval(this.speakTimer)
       this.speakTimer = null
@@ -649,6 +670,7 @@ export class RoomVoiceClient {
       this.analyser = null
     }
     if (this.audioContext) {
+      this.audioContext.onstatechange = null
       try {
         void Promise.resolve(this.audioContext.close()).catch(() => undefined)
       } catch {

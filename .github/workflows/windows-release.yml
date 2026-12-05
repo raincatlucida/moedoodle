@@ -73,6 +73,10 @@ jobs:
               $body = @{username='package-smoke'; password='fixture-only-password'; name='Package smoke'} | ConvertTo-Json
               $account = Invoke-RestMethod "$origin/api/auth/setup-admin" -Method Post -ContentType 'application/json' -Headers @{Origin=$origin} -Body $body
               if ($account.user.role -ne 'admin') { throw 'Admin creation failed' }
+              $keyFile = Join-Path $app 'data/moewdoodle-web.sqlite.ai-key'
+              if (!(Test-Path $keyFile) -or (Get-Content $keyFile -Raw).Trim() -notmatch '^[0-9a-f]{64}$') {
+                  throw 'AI master key was not generated'
+              }
           } finally {
               Stop-Fixture $worker
           }
@@ -108,3 +112,34 @@ jobs:
           path: release-output/${{ steps.package.outputs.name }}.zip
           compression-level: 0
           if-no-files-found: error
+  publish:
+    if: github.ref_type == 'tag'
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run build
+      - run: node --import tsx --test tests/e2e/*.test.ts
+      - run: python3 scripts/make-docker-release.py release-output
+      - uses: actions/download-artifact@v4
+        with:
+          name: moedoodle-${{ github.ref_name }}-win
+          path: release-output
+      - name: Publish verified packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            "release-output/moedoodle-$GITHUB_REF_NAME.zip" \
+            "release-output/moedoodle-$GITHUB_REF_NAME-win.zip"

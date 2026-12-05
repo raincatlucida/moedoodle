@@ -24,3 +24,17 @@ export interface AiPluginConfig {
 export interface AiPluginSummary extends Pick<AiPluginManifest, 'id' | 'name' | 'version' | 'description'>, AiPluginConfig {
   enabled: boolean
 }
+
+export const defaultPersonalAiBaseUrl = 'https://api.openai.com/v1'
+export const personalAiKinds = ['sketch', 'art'] as const
+export const personalAiSizes = ['small', 'medium', 'large'] as const
+export type PersonalAiKind = (typeof personalAiKinds)[number]
+export type PersonalAiSize = (typeof personalAiSizes)[number]
+
+export interface PersonalAiSettings {
+  baseUrl: string
+  model: string
+  kind: PersonalAiKind
+  size: PersonalAiSize
+  hasKey: boolean
+}

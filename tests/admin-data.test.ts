@@ -193,7 +193,7 @@ test('cleanup verifies a fresh scoped preview and rolls back deletions when the 
   await member.register('cleanup_member', 'TestCleanup123!')
   const addReview = async (title: string, mode: 'solo' | 'guess' = 'solo') => {
     const submitted = await member.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title, mode, reason: '用于测试清理范围', answer: null, marks: makeMarks(1),
+      title, mode, reason: '用于测试清理范围', answer: null, marks: makeMarks(5),
     })
     assert.equal(submitted.status, 201)
     return submitted.data.review.id
@@ -276,7 +276,7 @@ test('admin review batch previews bind action and selection and reject stale mod
   await member.register('review_member', 'TestReviewBatch123!')
   const submit = async (title: string) => {
     const result = await member.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title, answer: null, reason: '批量审核测试', marks: makeMarks(1),
+      title, answer: null, reason: '批量审核测试', marks: makeMarks(5),
     })
     assert.equal(result.status, 201)
     return result.data.review.id
@@ -338,7 +338,7 @@ test('admin review deletion previews linked records and rolls back the batch whe
   const owner = await member.register('review_delete_owner', 'TestReviewDelete123!')
   const submit = async (title: string) => {
     const result = await member.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title, answer: null, reason: '批量删除测试', marks: makeMarks(1),
+      title, answer: null, reason: '批量删除测试', marks: makeMarks(5),
     })
     assert.equal(result.status, 201)
     return result.data.review.id

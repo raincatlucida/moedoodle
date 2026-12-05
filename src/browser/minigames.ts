@@ -1,5 +1,6 @@
 import { bundledGamePlugins, isMinigame, minigameModes, type BundledGamePluginCatalog, type MinigameMode, type MinigameReplay, type MinigameReplayStep, type MinigameReplaySummary, type MinigameScore } from '../shared/minigames.js'
 import { modeLabels, type Command, type RoomState } from '../shared/protocol.js'
+import { reviewAccountHeader } from '../shared/review-posts.js'
 import { api, bind, button, dialog, el, form, input, makeButton, select, showError, submit } from './api.js'
 import { renderMarksToCanvas } from './board-render.js'
 
@@ -44,7 +45,7 @@ const stepStatus: Record<MinigameReplayStep['status'], string> = {
 }
 
 function stamp(date: number) {
-  return new Date(date).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short' })
+  return new Date(date).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Shanghai' })
 }
 
 function scoreRows(scores: MinigameScore[]) {
@@ -159,6 +160,8 @@ export function setupMinigameUi(options: MinigameUiOptions) {
   let connected = false
   let offset = 0
   let historyRequest: AbortController | undefined
+  const favoriteControls = new Map<string, HTMLButtonElement>()
+  const changingFavorite = new Set<string>()
   let detailRequest: AbortController | undefined
   let available: Set<MinigameMode> | undefined
   let catalogRequest: Promise<void> | undefined
@@ -167,10 +170,12 @@ export function setupMinigameUi(options: MinigameUiOptions) {
   const list = el('minigame-history-list')
   const listStatus = el('minigame-history-status')
   const filter = select('minigame-history-mode')
+  const periodFilter = select('review-period')
+  const favoriteFilter = input('review-favorites')
   const modal = dialog('minigame-replay-dialog')
   const guessForm = form('minigame-guess-form')
   const dateMode = (summary: MinigameReplaySummary) =>
-    `${modeLabels[summary.mode]} · ${stamp(summary.createdAt)} · ${summary.stepCount} 步${summary.endedEarly ? ' · 提前结束' : ''}`
+    `${modeLabels[summary.mode]} · ${stamp(summary.createdAt)} · ${summary.stepCount} 步${summary.endedEarly ? ' · 提前结束' : ''}${summary.favorite ? ' · 已收藏置顶' : ''}`
 
   for (const mode of minigameModes) {
     const entry = makeButton('', () => options.openRoom(mode))
@@ -306,15 +311,59 @@ export function setupMinigameUi(options: MinigameUiOptions) {
   function hideHistory() {
     historyRequest?.abort()
     historyRequest = undefined
+    favoriteControls.clear()
+    list.setAttribute('aria-busy', 'false')
     el('minigame-history').hidden = true
     filter.hidden = true
   }
 
+  function isHistoryOpen() {
+    return options.viewingHistory() && select('review-source').value === 'minigames'
+  }
+
+  function renderHistoryRow(summary: MinigameReplaySummary, owner: string) {
+    const row = document.createElement('li')
+    const title = document.createElement('strong')
+    title.textContent = summary.title
+    const detail = document.createElement('small')
+    detail.textContent = dateMode(summary)
+    const info = document.createElement('div')
+    info.append(title, detail)
+    const actions = document.createElement('div')
+    actions.className = 'actions'
+    const playback = makeButton('播放', () => { void openReplay(summary.id) }, `播放 ${summary.title}`)
+    const label = summary.favorite ? '取消收藏' : '收藏并置顶'
+    const favorite = makeButton(label, () => {
+      if (options.accountId() !== owner || changingFavorite.has(summary.id)) return
+      const focused = document.activeElement === favorite
+      changingFavorite.add(summary.id)
+      favorite.disabled = true
+      void api(`minigame-replays/${encodeURIComponent(summary.id)}/favorite`, 'PATCH', {
+        favorite: !summary.favorite,
+      }, undefined, { [reviewAccountHeader]: owner }).then(() => {
+        if (options.accountId() === owner && isHistoryOpen()) return loadHistory()
+      }).catch(error => {
+        if (options.accountId() === owner && isHistoryOpen()) showError(error)
+      }).finally(() => {
+        changingFavorite.delete(summary.id)
+        if (options.accountId() !== owner || !isHistoryOpen()) return
+        const control = favoriteControls.get(summary.id)
+        if (control) control.disabled = false
+        if (focused) (control ?? input('review-search')).focus({ preventScroll: true })
+      })
+    }, `${label} · ${summary.title}`)
+    favorite.setAttribute('aria-pressed', String(Boolean(summary.favorite)))
+    favorite.title = '收藏的回放会置顶并保留'
+    favorite.disabled = changingFavorite.has(summary.id)
+    favoriteControls.set(summary.id, favorite)
+    actions.append(playback, favorite)
+    row.append(info, actions)
+    return row
+  }
+
   async function loadHistory(reset = true) {
-    if (!options.viewingHistory() || select('review-source').value !== 'minigames') return
+    if (!isHistoryOpen() || (!reset && historyRequest)) return
     historyRequest?.abort()
-    const request = new AbortController()
-    historyRequest = request
     const owner = options.accountId()
     const more = button('minigame-history-more')
     const retry = button('minigame-history-retry')
@@ -323,42 +372,44 @@ export function setupMinigameUi(options: MinigameUiOptions) {
     more.hidden = true
     retry.hidden = true
     if (reset) {
+      favoriteControls.clear()
       list.replaceChildren()
       offset = 0
     }
-    if (!owner) { listStatus.textContent = '登录后可查看参与过的小游戏'; return }
+    if (!owner) {
+      historyRequest = undefined
+      list.setAttribute('aria-busy', 'false')
+      listStatus.textContent = '登录后可查看参与过的小游戏'
+      return
+    }
+    const request = new AbortController()
+    historyRequest = request
     listStatus.textContent = '正在读取小游戏回放…'
     list.setAttribute('aria-busy', 'true')
     const q = input('review-search').value.trim()
-    const query = new URLSearchParams({ offset: String(offset), limit: '24' })
+    const period = periodFilter.value || 'all'
+    const favorite = favoriteFilter.checked ? 'only' : 'all'
+    const query = new URLSearchParams({ offset: String(offset), limit: '24', period, favorite })
     if (q) query.set('q', q)
     if (filter.value) query.set('mode', filter.value)
     try {
       const response = await api<{ replays: MinigameReplaySummary[]; total: number; hasMore: boolean }>('minigame-replays?' + query, 'GET', undefined, request.signal)
       if (request.signal.aborted || options.accountId() !== owner) return
-      const rows = response.replays.map(summary => {
-        const row = document.createElement('li')
-        const title = document.createElement('strong')
-        title.textContent = summary.title
-        const detail = document.createElement('small')
-        detail.textContent = dateMode(summary)
-        const info = document.createElement('div')
-        info.append(title, detail)
-        const playback = makeButton('播放', () => { void openReplay(summary.id) }, `播放 ${summary.title}`)
-        row.append(info, playback)
-        return row
-      })
+      const rows = response.replays.filter(summary => !favoriteControls.has(summary.id)).map(summary => renderHistoryRow(summary, owner))
       list.append(...rows)
-      offset += rows.length
-      listStatus.textContent = response.total ? `已加载 ${offset} / ${response.total}`
-        : q || filter.value ? '没有符合筛选的小游戏回放' : '还没有小游戏回放'
-      more.hidden = !response.hasMore
+      offset += response.replays.length
+      listStatus.textContent = response.total ? `已加载 ${list.childElementCount} / ${response.total}`
+        : q || filter.value || period !== 'all' || favorite === 'only' ? '没有符合筛选的小游戏回放' : '还没有小游戏回放'
+      more.hidden = !response.hasMore || !response.replays.length
     } catch {
       if (request.signal.aborted) return
       listStatus.textContent = '小游戏回放加载失败，请重试'
       retry.hidden = false
     } finally {
-      if (!request.signal.aborted) list.setAttribute('aria-busy', 'false')
+      if (historyRequest === request) {
+        historyRequest = undefined
+        list.setAttribute('aria-busy', 'false')
+      }
     }
   }
 

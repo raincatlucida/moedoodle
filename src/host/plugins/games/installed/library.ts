@@ -101,7 +101,7 @@ export class GamePluginLibrary {
     if (row) return { plugin: summary(row), game: JSON.parse(String(row.definition)) as GamePluginDefinition }
   }
 
-  install(actor: string, manifest: GamePluginManifest, game: GamePluginDefinition, replace = false): GamePluginCatalog {
+  install(actor: string, manifest: GamePluginManifest, game: GamePluginDefinition, replace = false, onInstalled?: () => void): GamePluginCatalog {
     this.transact(() => {
       const existing = this.db.prepare('SELECT manifest FROM game_plugins WHERE id = ?').get(manifest.id)
       if (replace && !existing) throw new PluginError(404, 'plugin_missing', '没有可升级的同 ID 游戏插件')
@@ -123,6 +123,7 @@ export class GamePluginLibrary {
           revision=excluded.revision, round_count=excluded.round_count, seconds_per_question=excluded.seconds_per_question
       `).run(manifest.id, json, definition, revision, game.rounds.length, game.secondsPerQuestion)
       this.audit(actor, replace ? 'game-plugin-upgrade' : 'game-plugin-install', manifest.id)
+      onInstalled?.()
     })
     if (replace) this.onInvitationInvalidated?.(manifest.id)
     return this.catalog(false)

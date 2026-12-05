@@ -42,7 +42,7 @@ export class AppearancePluginStore {
     return { plugins, defaultPluginId }
   }
 
-  install(actor: string, manifest: AppearancePluginManifest, palette: AppearancePalette, replace = false): AppearancePluginCatalog {
+  install(actor: string, manifest: AppearancePluginManifest, palette: AppearancePalette, replace = false, onInstalled?: () => void): AppearancePluginCatalog {
     this.transact(() => {
       const existing = this.db.prepare('SELECT manifest FROM appearance_plugins WHERE id = ?').get(manifest.id)
       if (replace && !existing) throw new PluginError(404, 'plugin_missing', '没有可升级的同 ID 外观插件')
@@ -58,6 +58,7 @@ export class AppearancePluginStore {
         ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest, palette=excluded.palette
       `).run(manifest.id, JSON.stringify(manifest), JSON.stringify(palette))
       this.audit(actor, replace ? 'appearance-plugin-upgrade' : 'appearance-plugin-install', manifest.id)
+      onInstalled?.()
     })
     return this.catalog(false)
   }

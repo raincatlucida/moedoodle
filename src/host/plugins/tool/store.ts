@@ -31,7 +31,7 @@ export class ToolPluginStore {
     if (row) return { plugin: summary(row), source: String(row.source) }
   }
 
-  install(actor: string, manifest: ToolPluginManifest, source: string, replace = false) {
+  install(actor: string, manifest: ToolPluginManifest, source: string, replace = false, onInstalled?: () => void) {
     this.transact(() => {
       const existing = this.db.prepare('SELECT manifest, enabled FROM tool_plugins WHERE id = ?').get(manifest.id)
       if (replace && !existing) throw new ToolPluginError(404, 'plugin_missing', '没有可升级的同 ID 工具插件')
@@ -52,6 +52,7 @@ export class ToolPluginStore {
           revision=excluded.revision, enabled=excluded.enabled
       `).run(manifest.id, json, source, randomUUID(), Number(enabled))
       this.audit(actor, replace ? 'tool-plugin-upgrade' : 'tool-plugin-install', manifest.id)
+      onInstalled?.()
     })
     return this.catalog(false)
   }

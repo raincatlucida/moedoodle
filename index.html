@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="/src/browser/studio-rounds.css">
   <link rel="stylesheet" href="/src/browser/studio-immersion.css">
   <link rel="stylesheet" href="/src/browser/voice-transmission.css">
+  <link rel="stylesheet" href="/src/browser/cat-posts.css">
   <link rel="stylesheet" href="/src/browser/minigames.css">
   <link rel="stylesheet" href="/src/browser/game-plugins.css">
   <link rel="stylesheet" href="/src/browser/ai-sketch.css">
@@ -50,27 +51,28 @@
         <div class="lobby-hero-card">
           <p class="eyebrow">Raincat Studio</p>
           <h1>喵朵朵</h1>
-          <p class="hero-subtitle">邀请好友开房，或试试单人绘画</p>
+          <p class="hero-subtitle">喊上好友，一起画一张吧。</p>
           <div class="hero-grid-actions">
+            <p id="lobby-resume-status" class="notice" role="status" hidden>正在等待网络恢复，连接后会重新加入原画室。</p>
             <button id="create-link" class="entry-card primary">
               <strong>创建画室</strong>
-              <span>邀请好友开房对局或共画</span>
+              <span>喊好友来猜画、共画</span>
+            </button>
+            <button id="home-gallery" class="entry-card featured-entry">
+              <strong>猫窝</strong>
+              <span>逛逛大家的画</span>
             </button>
             <button id="practice-link" type="button" class="entry-card">
               <strong>自由试画</strong>
-              <span>随时落笔创作与保存笔迹</span>
+              <span>随手画一点</span>
             </button>
             <button id="solo-link" type="button" class="entry-card">
               <strong>单人抽题</strong>
-              <span>限时随机出题快速练习</span>
+              <span>抽一题，练练手</span>
             </button>
             <button id="join-link" class="entry-card">
               <strong>加入好友</strong>
               <span>输入 6 位画室号直达房间</span>
-            </button>
-            <button id="home-gallery" class="entry-card">
-              <strong>画廊</strong>
-              <span>欣赏管理员精选的优秀画作</span>
             </button>
             <button id="home-history" class="entry-card">
               <strong>历史</strong>
@@ -81,8 +83,8 @@
               <span>继续编辑云端草稿</span>
             </button>
             <button id="lobby-ai-sketch" type="button" class="entry-card" aria-haspopup="dialog" aria-controls="ai-sketch-dialog">
-              <strong>AI 草图</strong>
-              <span>输入主题生成可编辑笔迹</span>
+              <strong>AI 绘画</strong>
+              <span>生成草图和可编辑的完整画作</span>
             </button>
           </div>
           <button id="lobby-music-play" type="button" class="quiet compact-btn" hidden>播放背景音乐</button>
@@ -160,9 +162,13 @@
       </dialog>
       <dialog id="ai-sketch-dialog" class="miuix-dialog" aria-labelledby="ai-sketch-title">
         <div class="section-head">
-          <h2 id="ai-sketch-title" tabindex="-1">AI 草图</h2>
+          <h2 id="ai-sketch-title" tabindex="-1">AI 绘画</h2>
           <button data-close="ai-sketch-dialog" type="button" class="quiet">关闭</button>
         </div>
+        <div class="actions">
+          <button id="lobby-personal-ai" type="button" class="primary" aria-haspopup="dialog" aria-controls="personal-ai-dialog">联网 AI 绘画</button>
+        </div>
+        <h3>已开放的草图插件</h3>
         <p id="ai-sketch-status" role="status"></p>
         <button id="ai-sketch-retry" type="button" class="quiet" hidden>刷新插件</button>
         <form id="ai-sketch-form" class="dialog-form" hidden>
@@ -215,6 +221,7 @@
                 <span id="island-notice" role="status" hidden></span>
                 <span id="draft-sync-status" role="status" hidden></span>
                 <span id="draft-local-status" role="status" hidden></span>
+                <span id="solo-save-status" role="status" hidden></span>
               </span>
               <span id="chat-voice-pill" class="chat-voice-pill" hidden></span>
               <span id="island-vote-count" class="island-vote-count" hidden></span>
@@ -272,18 +279,14 @@
               <div class="voice-bar-head">
                 <span id="voice-status" class="voice-status" aria-live="polite">语音未加入</span>
                 <div class="voice-controls">
-                  <button id="voice-join" type="button" class="quiet compact-btn">加入语音</button>
-                  <button id="voice-mute" type="button" class="quiet compact-btn" aria-pressed="false" hidden>静音</button>
-                  <button id="voice-leave" type="button" class="quiet compact-btn" hidden>退出语音</button>
+                  <button id="voice-mode-button" type="button" class="voice-mode-button quiet" aria-label="闭麦 · 点击加入语音" title="闭麦 · 点击加入语音">
+                    <span id="voice-mode-icon" aria-hidden="true">🔇</span>
+                  </button>
+                  <details id="voice-options" class="voice-options" hidden>
+                    <summary aria-label="语音选项" title="语音选项">⋯</summary>
+                    <button id="voice-leave" type="button" class="quiet compact-btn">退出语音</button>
+                  </details>
                 </div>
-              </div>
-              <div class="voice-transmission">
-                <label for="voice-mode">发言模式</label>
-                <select id="voice-mode">
-                  <option value="continuous">持续发言</option>
-                  <option value="push-to-talk">按键发言</option>
-                </select>
-                <button id="voice-hold" type="button" class="quiet compact-btn" aria-keyshortcuts="V" aria-pressed="false" hidden>按住发言（V）</button>
               </div>
               <ul id="voice-members" class="voice-members" aria-label="语音频道成员"></ul>
             </div>
@@ -350,7 +353,7 @@
           <button id="studio-music-play" type="button" class="quiet studio-icon-button" title="播放背景音乐" aria-label="播放背景音乐" hidden>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 11-2v13M9 5v13"/><ellipse cx="6" cy="18" rx="3" ry="2.5"/><ellipse cx="17" cy="16" rx="3" ry="2.5"/></svg>
           </button>
-          <button id="studio-plugins" type="button" class="quiet studio-icon-button" aria-label="工具插件" title="工具插件" aria-haspopup="dialog" aria-controls="plugins-dialog">
+          <button id="studio-plugins" type="button" class="quiet studio-icon-button" aria-label="插件" title="插件" aria-haspopup="dialog" aria-controls="plugins-dialog">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h3v3a2 2 0 1 0 4 0V3h5v5h-3a2 2 0 1 0 0 4h3v5h-5v-2a2 2 0 1 0-4 0v2H6v-5h2a2 2 0 1 0 0-4H6V3Z"/></svg>
           </button>
           <button id="studio-layout-btn" type="button" class="quiet studio-icon-button" title="编辑画室布局" aria-label="编辑画室布局" aria-haspopup="dialog" aria-controls="studio-layout-editor">
@@ -496,6 +499,9 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h5V4m6 0v5h5m0 6h-5v5m-6 0v-5H4"/></svg>
         <span>退出全屏</span>
       </button>
+      <button id="studio-immersive-music-play" type="button" class="quiet studio-icon-button studio-immersion-exit" aria-label="播放背景音乐" hidden>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 18V5l12-2v13M9 18a3 2 0 1 1-3-2 3 2 0 0 1 3 2Zm12-2a3 2 0 1 1-3-2 3 2 0 0 1 3 2Z"/></svg>
+      </button>
       <section id="studio-shortcut-panel" class="panel studio-shortcut-panel" aria-labelledby="studio-shortcut-title" hidden>
         <div class="section-head">
           <h2 id="studio-shortcut-title"></h2>
@@ -508,28 +514,35 @@
     <section id="gallery" class="page miuix-page" hidden>
       <div class="miuix-header">
         <button id="gallery-back" class="miuix-back" type="button">‹ 返回</button>
-        <h1>精选画廊</h1>
-        <label class="gallery-sort-wrap">
-          <span>排序</span>
-          <select id="gallery-sort">
-            <option value="latest">最新发布</option>
-            <option value="likes">点赞最多</option>
-            <option value="views">浏览最多</option>
+        <h1>猫窝</h1>
+      </div>
+      <nav class="cat-post-tabs" aria-label="浏览猫窝">
+        <button type="button" data-cat-post-tab="recommended" aria-pressed="true">推荐</button>
+        <button type="button" data-cat-post-tab="latest" aria-pressed="false">最新</button>
+        <button type="button" data-cat-post-tab="filters" aria-pressed="false">筛选</button>
+      </nav>
+      <div id="gallery-filters" hidden>
+        <div class="gallery-toolbar">
+          <label class="gallery-sort-wrap">
+            <span>排序</span>
+            <select id="gallery-sort">
+              <option value="latest">最新发布</option>
+              <option value="likes">点赞最多</option>
+              <option value="views">浏览最多</option>
+            </select>
+          </label>
+          <input id="gallery-search" type="search" maxlength="60" autocomplete="off" placeholder="搜索标题、题目或画师…" aria-label="搜索精选画作">
+          <select id="gallery-period" aria-label="按发布时间筛选" title="按北京时间筛选，本周从周一开始">
+            <option value="all">全部时间</option>
+            <option value="today">今日</option>
+            <option value="week">本周</option>
+            <option value="month">本月</option>
           </select>
-        </label>
+          <select id="gallery-activity" aria-label="按活动筛选"><option value="">全部活动</option></select>
+          <button id="gallery-clear-filters" type="button" class="quiet compact-btn" hidden>清除筛选</button>
+        </div>
+        <div id="gallery-tags" class="gallery-tags" role="group" aria-label="猫窝标签筛选"></div>
       </div>
-      <div class="gallery-toolbar">
-        <input id="gallery-search" type="search" maxlength="60" autocomplete="off" placeholder="搜索标题、题目或画师…" aria-label="搜索精选画作">
-        <select id="gallery-period" aria-label="按时间筛选" title="按北京时间筛选，本周从周一开始">
-          <option value="all">全部时间</option>
-          <option value="today">今日</option>
-          <option value="week">本周</option>
-          <option value="month">本月</option>
-        </select>
-        <select id="gallery-activity" aria-label="按活动筛选"><option value="">全部活动</option></select>
-        <button id="gallery-clear-filters" type="button" class="quiet compact-btn" hidden>清除筛选</button>
-      </div>
-      <div id="gallery-tags" class="gallery-tags" role="group" aria-label="画廊标签筛选"></div>
       <div id="gallery-list" class="gallery-grid"></div>
       <div class="gallery-footer">
         <p id="gallery-count" class="muted" role="status"></p>
@@ -653,7 +666,9 @@
       </div>
       <div class="player-filters">
         <input id="review-search" type="search" maxlength="60" autocomplete="off" placeholder="搜索标题或题目…" aria-label="搜索历史记录">
-        <select id="review-source" autocomplete="off" aria-label="历史记录来源"><option value="all">绘画记录</option><option value="local">本机记录</option><option value="featured">云端精选</option><option value="minigames">我的小游戏</option></select>
+        <select id="review-source" autocomplete="off" aria-label="历史记录来源"><option value="all">全部绘画记录</option><option value="local">本机记录</option><option value="cloud">我的云端记录</option><option value="featured">云端精选</option><option value="minigames">我的小游戏</option></select>
+        <select id="review-period" aria-label="历史记录时间"><option value="all">全部时间</option><option value="today">今天</option><option value="week">本周</option><option value="month">本月</option></select>
+        <label id="review-favorites-field" class="checkbox-row"><input id="review-favorites" type="checkbox">只看收藏</label>
         <select id="minigame-history-mode" aria-label="小游戏玩法" hidden><option value="">全部玩法</option></select>
         <button id="review-clear" type="button" class="quiet compact-btn" hidden>清除筛选</button>
       </div>
@@ -745,7 +760,7 @@
           <h2 id="settings-audio-heading" class="miuix-group-title">声音与音乐</h2>
           <div class="miuix-card">
             <label class="miuix-row">
-              <span><strong>音效反馈</strong><small>回合切换、猜中与提示音</small></span>
+              <span><strong>音效反馈</strong><small>倒计时、弹窗、触碰与对局提示音</small></span>
               <input id="settings-sound" class="miuix-switch" type="checkbox">
             </label>
             <label class="miuix-row">
@@ -767,6 +782,10 @@
               <span><strong>音乐曲目</strong></span>
               <select id="settings-music-track"><option value="">跟随推荐曲目</option></select>
             </label>
+            <form id="settings-netease-form" class="dialog-form" hidden>
+              <label>我的网易云音乐<input id="settings-netease-song" maxlength="400" placeholder="歌曲链接或 ID" autocomplete="off"></label>
+              <button id="settings-netease-save" type="submit" class="miuix-btn secondary">选为我的背景音乐</button>
+            </form>
             <label class="miuix-row">
               <span><strong>音乐音量</strong></span>
               <input id="settings-music-volume" type="range" min="0" max="100" value="30">
@@ -775,6 +794,60 @@
               <button id="settings-music-preview" type="button" class="miuix-btn secondary">试听音乐</button>
             </div>
             <p id="settings-audio-status" class="feedback-line" role="status"></p>
+          </div>
+        </section>
+        <section class="miuix-group" aria-labelledby="settings-plugins-heading">
+          <h2 id="settings-plugins-heading" class="miuix-group-title">插件</h2>
+          <div class="miuix-card plugin-settings-tree">
+            <details id="personal-plugins-settings">
+              <summary>个人插件</summary>
+              <details id="personal-ai-settings">
+                <summary>AI 绘画</summary>
+                <p id="personal-ai-settings-status" role="status"></p>
+                <button id="personal-ai-settings-retry" type="button" class="quiet" hidden>重新加载</button>
+                <form id="personal-ai-settings-form" class="miuix-form" hidden>
+                  <label>API 服务地址<select id="personal-ai-base-url" required></select></label>
+                  <label>模型<input id="personal-ai-model" required maxlength="120" autocomplete="off" spellcheck="false" placeholder="填写服务提供的模型名称"></label>
+                  <label>API Key<input id="personal-ai-key" type="password" maxlength="1024" autocomplete="new-password" spellcheck="false" aria-describedby="personal-ai-key-state personal-ai-key-usage"></label>
+                  <small id="personal-ai-key-state"></small>
+                  <small id="personal-ai-key-usage">密钥由本站服务器加密保存，生成时用于向所选服务验证身份。</small>
+                  <label>画板占比
+                    <select id="personal-ai-size"><option value="small">小</option><option value="medium">中</option><option value="large">大</option></select>
+                  </label>
+                  <label>默认生成类型
+                    <select id="personal-ai-kind"><option value="sketch">草图</option><option value="art">完整画作</option></select>
+                  </label>
+                  <div class="actions">
+                    <button id="personal-ai-settings-save" type="submit" class="primary">保存 AI 设置</button>
+                    <button id="personal-ai-key-remove" type="button" class="quiet" hidden>删除 API Key</button>
+                  </div>
+                </form>
+              </details>
+              <details>
+                <summary>声音与音乐偏好</summary>
+                <button id="plugin-audio-settings" type="button" class="quiet">选择已开放的音效包和曲目</button>
+              </details>
+            </details>
+            <details>
+              <summary>全站插件</summary>
+              <p>管理员负责安装、升级、启停与移除全站插件（包括音乐插件），设置推荐内容和允许的 AI 服务地址。玩家可使用目录里已开放的插件。</p>
+              <button id="plugin-admin-settings" type="button" class="quiet" hidden>打开插件中心</button>
+            </details>
+          </div>
+        </section>
+        <section class="miuix-group" aria-labelledby="settings-voice-heading">
+          <h2 id="settings-voice-heading" class="miuix-group-title">语音聊天</h2>
+          <div class="miuix-card">
+            <label class="miuix-row">
+              <span><strong>触发讲话阈值</strong><small>持续讲话模式在麦克风电平达到阈值后传声</small></span>
+              <input id="settings-voice-threshold" type="range" min="0.5" max="25" step="0.5" value="2.5">
+              <output id="settings-voice-threshold-value" for="settings-voice-threshold">2.5%</output>
+            </label>
+            <div class="miuix-row miuix-static-row voice-level-row">
+              <button id="settings-voice-test" type="button" class="miuix-btn secondary" aria-pressed="false">测试麦克风</button>
+              <meter id="settings-voice-meter" min="0" max="25" value="0" aria-label="麦克风实时电平"></meter>
+            </div>
+            <p id="settings-voice-status" class="feedback-line" role="status"></p>
           </div>
         </section>
         <section class="miuix-group" aria-label="作画与交互">
@@ -898,12 +971,50 @@
                 <button id="admin-plugin-refresh" type="button" aria-controls="admin-plugin-list">刷新目录</button>
               </div>
             </div>
+            <details id="admin-ai-providers" class="admin-plugin-examples">
+              <summary>允许的 AI 服务地址</summary>
+              <p>个人和共享配置均可选择这些兼容服务。OpenAI 官方地址始终可用。</p>
+              <form id="admin-ai-providers-form" class="dialog-form" hidden>
+                <label>允许的 HTTPS API 基础地址（每行一个）<textarea id="admin-ai-provider-urls" rows="4" maxlength="4096" spellcheck="false" placeholder="https://api.example.com/v1"></textarea></label>
+                <button id="admin-ai-providers-save" type="submit" class="primary">保存允许地址</button>
+              </form>
+              <p id="admin-ai-providers-status" role="status"></p>
+              <button id="admin-ai-providers-retry" type="button" class="quiet" hidden>重新加载</button>
+            </details>
+            <details id="admin-ai-shared" class="admin-plugin-examples">
+              <summary>共享 AI 服务</summary>
+              <p>玩家可以使用站点提供的服务，无需填写自己的 API Key。调用由共享服务账号承担。</p>
+              <form id="admin-ai-shared-form" class="dialog-form" hidden>
+                <label class="checkbox-row"><input id="admin-ai-shared-enabled" type="checkbox">开放给玩家</label>
+                <label>API 服务地址<select id="admin-ai-shared-url" required></select></label>
+                <label>模型<input id="admin-ai-shared-model" maxlength="120" autocomplete="off" spellcheck="false"></label>
+                <label>共享 API Key<input id="admin-ai-shared-key" type="password" maxlength="1024" autocomplete="new-password" spellcheck="false" aria-describedby="admin-ai-shared-key-state"></label>
+                <small id="admin-ai-shared-key-state"></small>
+                <label>全站每日调用上限<input id="admin-ai-shared-limit" type="number" min="1" max="1000" step="1" value="50" required></label>
+                <div class="actions">
+                  <button id="admin-ai-shared-save" type="submit" class="primary">保存共享服务</button>
+                  <button id="admin-ai-shared-remove" type="button" class="quiet" hidden>删除密钥并停用</button>
+                </div>
+              </form>
+              <button id="admin-ai-shared-retry" type="button" class="quiet">重新加载</button>
+              <p id="admin-ai-shared-status" role="status"></p>
+            </details>
             <form id="admin-plugin-upload" class="compact-form">
               <label>安装类别<select id="admin-plugin-upload-kind"></select></label>
               <label>插件 ZIP<input id="admin-plugin-file" type="file" accept=".zip,application/zip" required></label>
               <label class="admin-plugin-upgrade"><span><input id="admin-plugin-replace" type="checkbox"> 升级同 ID 插件</span></label>
               <button id="admin-plugin-upload-submit" type="submit" class="primary">安装插件</button>
             </form>
+            <details class="admin-plugin-examples">
+              <summary>从 GitHub Release 安装插件</summary>
+              <form id="admin-plugin-github" class="dialog-form">
+                <label>插件类别<select id="admin-plugin-github-kind"></select></label>
+                <label>目标插件<select id="admin-plugin-github-target"><option value="">安装新插件</option></select></label>
+                <label>公开仓库<input id="admin-plugin-github-repo" maxlength="140" placeholder="owner/repository" required spellcheck="false"></label>
+                <label>Release 附件名<input id="admin-plugin-github-asset" maxlength="160" placeholder="my-plugin.zip" required spellcheck="false"></label>
+                <button id="admin-plugin-github-submit" type="submit" class="primary">安装最新 Release</button>
+              </form>
+            </details>
             <details class="admin-plugin-examples">
               <summary>下载示例包</summary>
               <div class="actions">
@@ -921,6 +1032,16 @@
               <label>全站推荐曲目<select id="admin-plugin-track"></select></label>
               <button type="submit">保存推荐曲目</button>
             </form>
+            <details id="admin-plugin-netease" class="admin-plugin-examples">
+              <summary>网易云音乐设置</summary>
+              <form id="admin-plugin-netease-form" class="dialog-form">
+                <label class="checkbox-row"><input id="admin-netease-enabled" type="checkbox">启用网易云音乐</label>
+                <label>全站歌曲<input id="admin-netease-song" maxlength="400" placeholder="网易云歌曲链接或 ID"></label>
+                <label>曲目名称<input id="admin-netease-title" maxlength="80" placeholder="可选"></label>
+                <label class="checkbox-row"><input id="admin-netease-recommend" type="checkbox">设为全站推荐曲目</label>
+                <button type="submit">保存网易云音乐设置</button>
+              </form>
+            </details>
             <form id="admin-plugin-appearance" class="compact-form" hidden>
               <label>全站推荐配色<select id="admin-plugin-theme"></select></label>
               <button type="submit">保存推荐配色</button>
@@ -940,9 +1061,9 @@
           </section>
           <form id="service-form" class="compact-form" hidden>
             <label>最大并发房间数<input name="maxRooms" type="number" min="1" max="200" required></label>
-            <label>非精选云端多人复盘上限<input name="maxCloudReviews" type="number" min="1" max="1000" required></label>
-            <label>非精选云端单人复盘上限<input name="maxSoloCloudReviews" type="number" min="1" max="500" required></label>
-            <label>本机复盘上限<input name="maxLocalReviews" type="number" min="1" max="50" required></label>
+            <label>未收藏历史保留天数<input name="historyRetentionDays" type="number" min="1" max="3650" required></label>
+            <label><span><input name="guestCleanupEnabled" type="checkbox"> 自动清理长期未使用的游客账号</span></label>
+            <label>游客账号保留天数<input name="guestRetentionDays" type="number" min="1" max="3650" required></label>
             <label><span><input name="showRooms" type="checkbox"> 首页展示公开房间</span></label>
             <label><span><input name="showFeatured" type="checkbox"> 首页展示精选画作</span></label>
             <button type="submit">保存服务配置</button>
@@ -992,15 +1113,59 @@
       </div>
     </section>
   </main>
+  <aside id="netease-music-panel" class="netease-music-panel" aria-label="网易云音乐播放器" hidden>
+    <div class="section-head">
+      <a id="netease-music-link" target="_blank" rel="noopener noreferrer">在网易云音乐打开</a>
+      <button id="netease-music-close" type="button" class="quiet compact-btn">关闭音乐</button>
+    </div>
+    <iframe id="netease-music-frame" title="网易云音乐外链播放器" sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer"></iframe>
+  </aside>
   <output id="feedback" class="toast" aria-live="polite" hidden></output>
   <dialog id="plugins-dialog" aria-labelledby="plugins-title">
     <div class="actions">
-      <h2 id="plugins-title">工具插件</h2>
+      <h2 id="plugins-title">插件</h2>
       <button id="plugins-close" type="button" class="quiet">关闭</button>
     </div>
+    <section id="studio-personal-ai" aria-labelledby="studio-personal-ai-title" hidden>
+      <h3 id="studio-personal-ai-title">联网 AI 绘画</h3>
+      <div class="actions">
+        <button id="studio-ai-sketch" type="button" aria-haspopup="dialog" aria-controls="personal-ai-dialog">草图</button>
+        <button id="studio-ai-art" type="button" aria-haspopup="dialog" aria-controls="personal-ai-dialog">完整画作</button>
+      </div>
+    </section>
     <p id="plugins-status" role="status"></p>
     <ul id="plugins-list" class="plugin-cards" aria-label="可用的工具插件"></ul>
     <section id="plugins-panel" aria-label="插件面板" hidden></section>
+  </dialog>
+
+  <dialog id="personal-ai-dialog" class="miuix-dialog" aria-labelledby="personal-ai-title">
+    <div class="section-head">
+      <h2 id="personal-ai-title" tabindex="-1">AI 绘画</h2>
+      <button type="button" data-close="personal-ai-dialog" class="quiet">关闭</button>
+    </div>
+    <p id="personal-ai-status" role="status"></p>
+    <div class="actions">
+      <button id="personal-ai-configure" type="button" class="quiet" hidden>打开 AI 设置</button>
+      <button id="personal-ai-retry" type="button" class="quiet" hidden>重新加载</button>
+    </div>
+    <form id="personal-ai-form" class="dialog-form" hidden>
+      <label id="personal-ai-source-field" hidden>AI 服务
+        <select id="personal-ai-source"><option value="personal">个人服务</option><option value="shared">站点共享服务</option></select>
+      </label>
+      <label>作品类型<select id="personal-ai-drawing-kind"><option value="sketch">草图</option><option value="art">完整画作</option></select></label>
+      <label>绘画主题<textarea id="personal-ai-prompt" maxlength="120" rows="2" required></textarea></label>
+      <label>附加提示词（可选）<textarea id="personal-ai-hint" maxlength="500" rows="2"></textarea></label>
+      <label class="checkbox-row personal-ai-consent">
+        <input id="personal-ai-consent" type="checkbox" required aria-describedby="personal-ai-disclosure">
+        同意发送本次绘画信息
+      </label>
+      <p id="personal-ai-disclosure"></p>
+      <button id="personal-ai-generate" type="submit" class="primary">生成预览</button>
+    </form>
+    <section id="personal-ai-preview" aria-label="仅自己可见的 AI 画作预览" hidden>
+      <canvas id="personal-ai-canvas" width="480" height="360" role="img" aria-label="生成的 AI 画作预览"></canvas>
+      <button id="personal-ai-apply" class="primary" type="button">放入画板</button>
+    </section>
   </dialog>
 
   <dialog id="studio-layout-editor" class="studio-layout-editor" aria-labelledby="studio-layout-heading" aria-describedby="studio-layout-help">
@@ -1182,15 +1347,29 @@
       <button type="submit" class="primary">提交建议</button>
     </form>
   </dialog>
-  <dialog id="submit-dialog" class="miuix-dialog">
-    <div class="section-head"><h2>投稿到画廊</h2><button data-close="submit-dialog" class="quiet" aria-label="关闭">✕</button></div>
+  <dialog id="cat-post-dialog" class="miuix-dialog" aria-labelledby="cat-post-title">
+    <div class="section-head"><h2 id="cat-post-title"></h2><button type="button" data-close="cat-post-dialog" class="quiet" aria-label="关闭作品">✕</button></div>
+    <div id="cat-post-content"></div>
+  </dialog>
+  <dialog id="submit-dialog" class="miuix-dialog" aria-labelledby="submit-dialog-title">
+    <div class="section-head"><h2 id="submit-dialog-title">投稿到猫窝</h2><button type="button" data-close="submit-dialog" class="quiet" aria-label="关闭">✕</button></div>
     <form id="submit-form" class="dialog-form">
-      <div class="miuix-card">
-        <label class="miuix-row"><span><strong>作品标题</strong><small>将公开展示在画廊中</small></span><input name="title" maxlength="40" required placeholder="给作品起个名字"></label>
-        <label class="miuix-row"><span><strong>投稿原因</strong><small>仅管理员审核可见，不会公开</small></span><input name="reason" maxlength="200" required placeholder="简要说明投稿理由"></label>
+      <div class="cat-post-cover">
+        <fieldset id="submit-source" hidden>
+          <legend>作品来源</legend>
+          <label class="checkbox-row"><input id="submit-source-board" type="radio" name="source" value="board" checked>当前画板（至少 5 笔）</label>
+          <label class="checkbox-row"><input id="submit-source-image" type="radio" name="source" value="image">上传自己绘制的图片</label>
+        </fieldset>
+        <label id="submit-image-field" hidden>作品图片 <small>PNG、JPEG 或 WebP，小于 5 MiB</small><input id="submit-image" name="image" type="file" accept="image/png,image/jpeg,image/webp" disabled></label>
+        <canvas id="submit-board-preview" aria-label="当前画板预览" hidden></canvas>
+        <img id="submit-image-preview" alt="上传图片预览" hidden>
       </div>
+      <label>作品标题<input name="title" maxlength="40" required placeholder="给作品起个名字"></label>
+      <label>作品正文 <small>审核通过后公开，最多 2,000 字</small><textarea name="body" maxlength="2000" rows="6" placeholder="分享创作过程、灵感或绘画心得"></textarea></label>
+      <label>审核备注 <small>仅你和管理员可见</small><input name="reason" maxlength="200" required placeholder="简要说明投稿理由"></label>
       <label id="submit-activity-field" class="checkbox-row" hidden><input id="submit-activity-enabled" name="activity" type="checkbox" checked><span id="submit-activity-title"></span></label>
-      <button type="submit" class="primary miuix-submit">提交投稿</button>
+      <p id="submit-feedback" class="feedback-line" role="status"></p>
+      <button type="submit" class="primary miuix-submit">提交审核</button>
     </form>
   </dialog>
   <dialog id="activity-dialog" class="miuix-dialog" aria-labelledby="activity-dialog-heading">

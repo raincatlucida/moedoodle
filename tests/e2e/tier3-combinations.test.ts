@@ -6,6 +6,7 @@ import { filterPublicRooms, paginateRooms } from '../../src/browser/main.js'
 import type { RoomSummary } from '../../src/shared/protocol.js'
 import {
   createClient,
+  expireHistory,
   fetchServedSite,
   makeLargeMarks,
   makeMarks,
@@ -30,13 +31,10 @@ const DRAWING_TOOLS_MOD = '../../src/browser/drawing-tools.js'
 const VOICE_MOD = '../../src/browser/voice.js'
 
 describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', () => {
-  test('T3.01 (F1+F2) >16KB solo submission survives solo auto-save eviction beyond maxSoloCloudReviews', async t => {
+  test('T3.01 (F1+F2) >16KB solo submission survives history expiry', async t => {
     const env = await startE2EHost({}, t)
     const admin = createClient(env.origin)
     await admin.setupAdmin('t3_01_admin', 'AdminPass123!')
-    await admin.post('/api/admin/settings', {
-      maxRooms: 50, maxCloudReviews: 50, maxSoloCloudReviews: 2, maxLocalReviews: 10, showRooms: true, showFeatured: true,
-    })
 
     const artist = createClient(env.origin)
     const u = await artist.register('t3_01_art', 'Password123!')
@@ -50,8 +48,9 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
     assert.equal(sub.status, 201)
 
     for (let i = 0; i < 4; i++) {
-      assert.equal((await artist.post('/api/reviews', { title: `draft_${i}`, answer: null, marks: makeMarks(1) })).status, 201)
+      assert.equal((await artist.post('/api/reviews', { title: `draft_${i}`, answer: null, marks: makeMarks(5) })).status, 201)
     }
+    await expireHistory(env, admin, [sub.data.review.id])
     const check = await artist.get<{ review: ReviewDetailDto }>(`/api/reviews/${sub.data.review.id}`)
     assert.equal(check.status, 200)
     assert(check.data.review.marks.length > 10)
@@ -106,13 +105,10 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
     assert.equal(mine2.data.total, 0)
   })
 
-  test('T3.04 (F2+F7) review-rejected solo work becomes evictable by trimReviews on next solo auto-save', async t => {
+  test('T3.04 (F2+F7) an expired solo work becomes removable once rejected', async t => {
     const env = await startE2EHost({}, t)
     const admin = createClient(env.origin)
     await admin.setupAdmin('t3_04_admin', 'AdminPass123!')
-    await admin.post('/api/admin/settings', {
-      maxRooms: 50, maxCloudReviews: 50, maxSoloCloudReviews: 1, maxLocalReviews: 10, showRooms: true, showFeatured: true,
-    })
 
     const artist = createClient(env.origin)
     await artist.register('t3_04_art', 'Password123!')
@@ -120,10 +116,10 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
       title: '驳回后清理',
       reason: '待审',
       answer: null,
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     assert.equal((await admin.post('/api/admin/action', { type: 'review-reject', id: sub.data.review.id })).status, 200)
-    await artist.post('/api/reviews', { title: '新存档', answer: null, marks: makeMarks(1) })
+    await expireHistory(env, admin, [sub.data.review.id])
     assert.equal((await artist.get(`/api/reviews/${sub.data.review.id}`)).status, 404)
   })
 
@@ -137,7 +133,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
       title: '改名前代表作',
       reason: '精选',
       answer: '枫叶',
-      marks: makeMarks(2),
+      marks: makeMarks(5),
     })
     await admin.post('/api/admin/action', { type: 'feature', id: sub.data.review.id, enabled: true })
 
@@ -162,7 +158,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
     const ids: number[] = []
     for (let i = 1; i <= 4; i++) {
       const s = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-        title: `排行_${i}`, reason: 'r', answer: null, marks: makeMarks(1), tags: ['动漫'],
+        title: `排行_${i}`, reason: 'r', answer: null, marks: makeMarks(5), tags: ['动漫'],
       })
       ids.push(s.data.review.id)
     }
@@ -191,7 +187,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
     const artist = createClient(env.origin)
     await artist.register('t3_07_art', 'Password123!')
     const sub = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '撤回联动后台', reason: 'r', answer: null, marks: makeMarks(1),
+      title: '撤回联动后台', reason: 'r', answer: null, marks: makeMarks(5),
     })
 
     const before = await admin.get<{ pendingCount: number }>('/api/admin/reviews?status=pending')
@@ -219,7 +215,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
     assert.equal(renamed.state!.players[0].name, '画室主人')
 
     const sub = await hostUser.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '仅房主模式作品', reason: '展示', answer: null, marks: makeMarks(2), mode: 'host',
+      title: '仅房主模式作品', reason: '展示', answer: null, marks: makeMarks(5), mode: 'host',
     })
     assert.equal(sub.status, 201)
     assert.equal(sub.data.review.mode, 'host')
@@ -252,7 +248,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
     const artist = createClient(env.origin)
     const u = await artist.register('t3_10_art', 'Password123!')
     const sub = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '下架验证', reason: 'r', answer: null, marks: makeMarks(1),
+      title: '下架验证', reason: 'r', answer: null, marks: makeMarks(5),
     })
     await admin.post('/api/admin/action', { type: 'feature', id: sub.data.review.id, enabled: true })
     await admin.post('/api/admin/action', { type: 'review-reject', id: sub.data.review.id })
@@ -523,7 +519,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
       await artist.register('t3_22_art', 'Password123!')
       for (let i = 1; i <= 4; i++) {
         const sub = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-          title: `静态网格_${i}`, reason: 'r', answer: null, marks: makeMarks(3, { includeCrayon: true, includeFill: true }),
+          title: `静态网格_${i}`, reason: 'r', answer: null, marks: makeMarks(5, { includeCrayon: true, includeFill: true }),
         })
         await admin.post('/api/admin/action', { type: 'feature', id: sub.data.review.id, enabled: true })
       }
@@ -624,7 +620,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
       const artist = createClient(hostEnv.origin)
       const u = await artist.register('t3_25_art', 'Password123!', '深链画师')
       const sub = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-        title: '深链精选作', reason: 'r', answer: null, marks: makeMarks(2), tags: ['风景'],
+        title: '深链精选作', reason: 'r', answer: null, marks: makeMarks(5), tags: ['风景'],
       })
       await admin.post('/api/admin/action', { type: 'feature', id: sub.data.review.id, enabled: true })
 
@@ -643,7 +639,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
       const artist = createClient(hostEnv.origin)
       await artist.register('t3_26_art', 'Password123!')
       const sub = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-        title: '治理导出作', reason: 'r', answer: null, marks: makeMarks(1),
+        title: '治理导出作', reason: 'r', answer: null, marks: makeMarks(5),
       })
       await admin.post('/api/admin/action', { type: 'review-reject', id: sub.data.review.id })
 
@@ -693,7 +689,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (Backend + Browser)', (
 
     test('T3.28 (F28+F20+Voice) Chat island #chat-panel houses #voice-bar on one screen + RoomVoiceClient lifecycle', async () => {
       assert.match(bundle.html, /id="chat-island"[\s\S]*id="chat-panel"[\s\S]*id="voice-bar"/)
-      for (const id of ['voice-join', 'voice-mute', 'voice-leave', 'voice-members', 'voice-status']) {
+      for (const id of ['voice-mode-button', 'voice-options', 'voice-leave', 'voice-members', 'voice-status']) {
         assert(bundle.html.includes(`id="${id}"`), `missing #${id} in served HTML`)
       }
       assert(/[.#]voice-bar\b/.test(bundle.css) && /[.#]voice-members\b/.test(bundle.css))

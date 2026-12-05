@@ -196,6 +196,10 @@ const adminActionLabels: Record<string, string> = {
   'data-backup': '下载 SQLite 备份',
   'cleanup-reviews': '清理数据记录',
   'service-settings': '修改服务配置',
+  'plugin-release-source': '关联 GitHub 插件来源',
+  'ai-providers-update': '修改兼容 AI 服务地址',
+  'ai-shared-update': '修改共享 AI 服务',
+  'audio-netease-settings': '修改网易云音乐设置',
   'suggestion-remove': '忽略词条建议',
   'email-verify': '修改邮箱验证状态',
 }
@@ -2187,9 +2191,9 @@ export function setupAdmin(host: AdminHost) {
   submit('service-form', async fields => {
     await api('admin/settings', 'POST', {
       maxRooms: Number(fields.get('maxRooms')),
-      maxCloudReviews: Number(fields.get('maxCloudReviews')),
-      maxSoloCloudReviews: Number(fields.get('maxSoloCloudReviews')),
-      maxLocalReviews: Number(fields.get('maxLocalReviews')),
+      historyRetentionDays: Number(fields.get('historyRetentionDays')),
+      guestCleanupEnabled: fields.has('guestCleanupEnabled'),
+      guestRetentionDays: Number(fields.get('guestRetentionDays')),
       showRooms: fields.has('showRooms'),
       showFeatured: fields.has('showFeatured'),
     })

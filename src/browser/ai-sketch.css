@@ -1,28 +1,28 @@
-#ai-sketch-dialog {
+#ai-sketch-dialog, #personal-ai-dialog {
   inline-size: min(520px, calc(100vw - 24px));
   max-block-size: calc(100dvh - 24px);
   overscroll-behavior: contain;
   overflow-wrap: anywhere;
 }
 
-#ai-sketch-title:focus { outline: none; }
-#ai-sketch-dialog button { min-block-size: 44px; }
+#ai-sketch-title:focus, #personal-ai-title:focus { outline: none; }
+:is(#ai-sketch-dialog, #personal-ai-dialog) button { min-block-size: 44px; }
 #ai-sketch-status:not(:empty) { margin-block: 10px; }
 #ai-sketch-prompt { max-block-size: 10rem; }
 
-#ai-sketch-consent-row {
+#ai-sketch-consent-row, .personal-ai-consent {
   flex-direction: row;
   align-items: center;
   min-block-size: 44px;
 }
 
-#ai-sketch-preview {
+#ai-sketch-preview, #personal-ai-preview {
   display: grid;
   gap: 10px;
   margin-block-start: 14px;
 }
 
-#ai-sketch-canvas {
+#ai-sketch-canvas, #personal-ai-canvas {
   display: block;
   inline-size: 100%;
   block-size: auto;
@@ -30,3 +30,14 @@
   border-radius: var(--radius-medium);
   background: #fff;
 }
+
+.plugin-settings-tree { padding: 0 16px; }
+.plugin-settings-tree details { padding: 10px 0; }
+.plugin-settings-tree > details + details { border-block-start: 1px solid var(--line); }
+.plugin-settings-tree details details { margin-inline-start: 16px; }
+.plugin-settings-tree summary { cursor: pointer; padding-block: 4px; }
+.plugin-settings-tree form { margin-block: 10px; }
+.plugin-settings-tree select { max-inline-size: 100%; }
+#studio-personal-ai { margin-block-end: 12px; }
+#studio-personal-ai h3 { margin-block: 4px 8px; }
+#personal-ai-disclosure { margin: 0; color: var(--muted); white-space: pre-wrap; }

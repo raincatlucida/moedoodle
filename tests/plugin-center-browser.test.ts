@@ -77,9 +77,22 @@ test('plugin center preserves unaffected cards when a plugin switch changes', as
     origin: 'installed', version: '1.0.0', enabled: false, capabilities: ['验收能力'],
   }))
   let catalog: PluginCenterCatalog = { plugins, audio: { defaultTrackId: '', tracks: [] }, appearance: { defaultPluginId: null }, activity: [] }
-  t.mock.method(globalThis, 'fetch', (_url: string, request: RequestInit) => {
+  t.mock.method(globalThis, 'fetch', (url: string, request: RequestInit) => {
     if (request.method === 'PATCH') {
       catalog = { ...catalog, plugins: catalog.plugins.map((plugin, index) => index === 36 ? { ...plugin, enabled: true } : plugin) }
+    }
+    if (request.method === 'POST' && url.endsWith('/plugin-center/github')) {
+      assert.deepEqual(JSON.parse(String(request.body)), {
+        kind: 'audio', repository: 'owner/plugins', assetName: 'audio.zip', pluginId: 'sample-36',
+      })
+      catalog = { ...catalog, plugins: catalog.plugins.map((plugin, index) => index === 36 ? {
+        ...plugin, releaseSource: { repository: 'owner/plugins', assetName: 'audio.zip', tag: 'v1.0.0' },
+      } : plugin) }
+    }
+    if (request.method === 'POST' && url.endsWith('/audio/installed/sample-36/github')) {
+      catalog = { ...catalog, plugins: catalog.plugins.map((plugin, index) => index === 36 && plugin.releaseSource ? {
+        ...plugin, version: '1.1.0', releaseSource: { ...plugin.releaseSource, tag: 'v1.1.0' },
+      } : plugin) }
     }
     return Promise.resolve(Response.json(catalog))
   })
@@ -95,4 +108,19 @@ test('plugin center preserves unaffected cards when a plugin switch changes', as
   assert.equal(cardsCreated, 1, 'a toggle should only recreate its own card')
   assert.equal(list.children[0], unchanged)
   assert.equal(list.children[36].children.at(-1)?.children[0].textContent, '停用')
+
+  node('admin-plugin-github-kind').value = 'audio'
+  node('admin-plugin-github-kind').dispatchEvent(new Event('change'))
+  node('admin-plugin-github-target').value = 'sample-36'
+  node('admin-plugin-github-repo').value = 'owner/plugins'
+  node('admin-plugin-github-asset').value = 'audio.zip'
+  node('admin-plugin-github').dispatchEvent(new Event('submit', { cancelable: true }))
+  await setImmediate()
+  assert.equal(node('admin-plugin-status').textContent, '已保存「验收插件 36」的 GitHub 来源，当前版本无需更新。')
+  const update = list.children[36].children.at(-1)?.children.find(control => control.textContent === '从 GitHub 更新')
+  assert(update)
+  assert.equal(list.children[0], unchanged)
+  update.dispatchEvent(new Event('click'))
+  await setImmediate()
+  assert.equal(node('admin-plugin-status').textContent, '「验收插件 36」已更新至 1.1.0。')
 })

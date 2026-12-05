@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { roomTransitionCue, setupAudio } from '../src/browser/audio.js'
-import { builtInTrack, type AudioCatalog } from '../src/shared/audio.js'
+import { builtInTrack, neteasePersonalTrackId, neteasePlayerUrl, neteaseRecommendedTrackId, type AudioCatalog } from '../src/shared/audio.js'
 import type { RoomState } from '../src/shared/protocol.js'
 
 class AudioControl extends EventTarget {
@@ -9,13 +9,17 @@ class AudioControl extends EventTarget {
   hidden = false
   value = ''
   textContent = ''
+  src = ''
+  href = ''
   options: unknown[] = []
   replaceChildren(...options: unknown[]) { this.options = options }
+  setAttribute() {}
+  focus() {}
+  removeAttribute(name: string) { if (name === 'src') this.src = '' }
 }
 
 class MusicElement extends AudioControl {
   id = ''
-  src = ''
   preload = ''
   loop = false
   volume = 1
@@ -96,6 +100,35 @@ test('audio defaults to silent background music and loads the catalog when Setti
   assert.equal(fetch.mock.callCount(), 1)
   assert.equal(document.getElementById('settings-music-track').options.length, 3)
   assert.equal(document.media.attempts, 0)
+})
+
+test('NetEase opens its player only on request and remembers a personal song instead of the site recommendation', async t => {
+  const { document, preferences, catalog } = fixture(t, { 'moew-music': 'on' })
+  catalog.neteaseEnabled = true
+  catalog.tracks.push({ id: neteaseRecommendedTrackId, neteaseSongId: '123', url: neteasePlayerUrl('123'), title: '推荐', pluginId: 'netease-player' })
+  catalog.defaultTrackId = neteaseRecommendedTrackId
+  const audio = setupAudio()
+  await settle()
+  const frame = document.getElementById('netease-music-frame')
+  assert.equal(frame.src, '')
+  document.change('lobby-music-play', undefined, 'click')
+  assert.equal(frame.src, neteasePlayerUrl('123'))
+  assert.equal(document.media.attempts, 0)
+  audio.setScene('studio')
+  assert.equal(frame.src, neteasePlayerUrl('123'))
+  audio.setScene('settings')
+  assert.equal(frame.src, '')
+  document.change('settings-netease-song', 'https://y.music.163.com/m/song?id=456')
+  document.change('settings-netease-form', undefined, 'submit')
+  assert.equal(preferences.get('moew-music-track'), neteasePersonalTrackId)
+  assert.equal(preferences.get('moew-netease-song'), '456')
+  assert.equal(frame.src, '')
+  document.change('settings-music-preview', undefined, 'click')
+  assert.equal(frame.src, neteasePlayerUrl('456'))
+  document.change('netease-music-close', undefined, 'click')
+  assert.equal(frame.src, '')
+  assert.equal(document.getElementById('netease-music-panel').hidden, true)
+  await settle()
 })
 
 test('music follows user intent, continues between play views, and falls back after a catalog refresh', async t => {

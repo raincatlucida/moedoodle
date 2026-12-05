@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { convertLegacyMarks } from '../src/shared/legacy-strokes.js'
 import { brushes, type Mark } from '../src/shared/protocol.js'
-import { deleteLocalReview, exportBoard, importBoard, localReviews, saveLocalReviewSession } from '../src/browser/local-boards.js'
+import { deleteLocalReview, exportBoard, importBoard, localReviews, saveLocalReviewSession, setLocalReviewFavorite } from '../src/browser/local-boards.js'
 
 test('converts Flutter brush styles, bounded coordinates, and the trailing pressure sample', () => {
   const marks = convertLegacyMarks([
@@ -38,11 +38,45 @@ test('loads grouped Flutter browser reviews and allows deletion without modifyin
   const [review] = localReviews()
   assert.equal(review.id, 'flutter:rounds')
   assert.deepEqual(review.records?.map(record => [record.answer, record.painter]), [['太阳', '旧画师'], ['月亮', '旧画师']])
-  assert.equal(saveLocalReviewSession('新练习', review.records!), true)
+  assert.equal(saveLocalReviewSession('笔迹不足的练习', review.records!), false)
+  const completeRecords = review.records!.map(record => ({
+    ...record, marks: Array.from({ length: 5 }, () => ({ ...record.marks[0], id: crypto.randomUUID() })),
+  }))
+  assert.equal(saveLocalReviewSession('新练习', completeRecords), true)
   assert.equal(localReviews()[0].records?.length, 2)
   deleteLocalReview(review.id!)
   assert.equal(localReviews().length, 1)
   assert.equal(store.get(legacyKey), legacy)
+})
+
+test('local history favorites stay pinned, skip expiry and require unpinning before deletion', t => {
+  const now = Date.UTC(2026, 11, 5)
+  t.mock.method(Date, 'now', () => now)
+  const old = now - 60 * 86_400_000
+  const store = new Map([
+    ['moew-local-reviews', JSON.stringify([
+      { id: 'new', title: '最近的画', createdAt: now, marks: [] },
+      { title: '旧的收藏', createdAt: old, marks: [] },
+      { id: 'expired', title: '旧的普通记录', createdAt: old - 100, marks: [] },
+    ])],
+    ['moewdoodle_review_history_v1', JSON.stringify([{ id: 'undated', records: [{ marks: [] }] }])],
+  ])
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => store.set(key, value),
+  } })
+  t.after(() => {
+    if (descriptor) Object.defineProperty(globalThis, 'localStorage', descriptor)
+    else Reflect.deleteProperty(globalThis, 'localStorage')
+  })
+  const oldId = localReviews().find(item => item.title === '旧的收藏')!.id!
+  setLocalReviewFavorite(oldId, true)
+  assert.deepEqual(localReviews(30).map(item => item.id), [oldId, 'new', 'flutter:undated'])
+  assert.throws(() => deleteLocalReview(oldId), /取消收藏/)
+  assert.equal(localReviews(360).some(item => item.id === 'expired'), false)
+  setLocalReviewFavorite(oldId, false)
+  assert.deepEqual(localReviews(30).map(item => item.id), ['new', 'flutter:undated'])
 })
 
 test('imports Flutter pen JSON and rejects malformed current exports', async () => {

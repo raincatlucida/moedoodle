@@ -552,6 +552,21 @@ export function makeMarks(
   return marks
 }
 
+export async function expireHistory(host: E2EHost, admin: HttpClient, ids: number[]) {
+  const db = new DatabaseSync(host.dbPath)
+  try {
+    const age = db.prepare('UPDATE web_reviews SET createdAt = ? WHERE id = ?')
+    const twoDaysAgo = Date.now() - 2 * 86_400_000
+    for (const id of ids) age.run(twoDaysAgo, id)
+  } finally {
+    db.close()
+  }
+  const result = await admin.post('/api/admin/settings', {
+    maxRooms: 50, maxLocalReviews: 10, showRooms: true, showFeatured: true, historyRetentionDays: 1,
+  })
+  assert.equal(result.status, 200, result.text)
+}
+
 export function makeLargeMarks(
   minBytes = 24_000,
   options: { owner?: string; includeFill?: boolean; includeCrayon?: boolean } = {},

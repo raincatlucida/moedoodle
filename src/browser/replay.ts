@@ -1,4 +1,5 @@
-import type { Mark, Review, ReviewDetail, User } from '../shared/protocol.js'
+import { modeLabels, type GalleryPeriod, type Mark, type Review, type ReviewDetail, type User } from '../shared/protocol.js'
+import { minimumReviewMarks, reviewAccountHeader, reviewPeriodStart } from '../shared/review-posts.js'
 import { api, bind, button, el, feedback, input, makeButton, select, showError } from './api.js'
 import { downloadMarksPng, renderMarksToCanvas } from './board-render.js'
 import type { DrawingCanvas } from './canvas.js'
@@ -40,7 +41,8 @@ function matchesLocalReview(item: LocalReview, query: string) {
 }
 
 function compareReviewTime(left: LocalReview | Review, right: LocalReview | Review) {
-  return right.createdAt - left.createdAt || String(right.id).localeCompare(String(left.id))
+  return Number(Boolean(right.favorite)) - Number(Boolean(left.favorite))
+    || right.createdAt - left.createdAt || String(right.id).localeCompare(String(left.id))
 }
 
 export interface ReplayHost {
@@ -54,7 +56,9 @@ export interface ReplayHost {
   setRoundStatus: (text: string) => void
   restoreOnlineState: () => void
   openSubmitDialog: (payload: { answer: string | null; marks: Mark[]; title?: string }) => void
+  openImagePost?: (id: number) => Promise<void>
   getUser?: () => User | null
+  getHistoryRetentionDays?: () => number | undefined
   onRemix?: (record: { title: string; marks: Mark[]; background?: string }) => void
   onAuthorClick?: (authorId: string, authorName: string) => void
   onLikeToggle?: (reviewId: number, liked: boolean, likes: number) => void
@@ -74,13 +78,16 @@ export function createReplayController(host: ReplayHost) {
   let currentReview: ReplayReview | undefined
   let canSubmit = false
 
-  let reviewCursor: number | undefined
+  let reviewOffset = 0
+  let reviewHasMore = false
   let reviewRequest = 0
   let reviewLoading = false
   let reviewSnapshot: string | undefined
   let reviewRetryReset = true
   let localReviewRows: LocalReview[] = []
   const cloudReviewRows = new Map<number, Review>()
+  const favoriteButtons = new Map<string, HTMLButtonElement>()
+  const changingFavorite = new Set<string>()
   let likePending = false
 
   function setPlaying(playing: boolean) {
@@ -165,6 +172,12 @@ export function createReplayController(host: ReplayHost) {
       card.setAttribute('aria-current', String(idx === index))
     }
     replayMarks = record.marks
+    const submitButton = document.getElementById('replay-submit') as HTMLButtonElement | null
+    if (submitButton) {
+      const eligible = replayMarks.filter(mark => mark.complete).length >= minimumReviewMarks
+      submitButton.disabled = !canSubmit || !eligible
+      submitButton.title = eligible ? '' : `画板至少有 ${minimumReviewMarks} 笔才能投稿`
+    }
     input('replay-progress').max = String(replayMarks.length)
     reset()
   }
@@ -253,13 +266,14 @@ export function createReplayController(host: ReplayHost) {
 
   async function openCloud(
     id: number,
-    originOrOptions?: ReplayReturnTarget | { origin?: ReplayReturnTarget; submittable?: boolean },
+    originOrOptions?: ReplayReturnTarget | { origin?: ReplayReturnTarget; submittable?: boolean; countView?: boolean },
   ) {
     const explicitOrigin = typeof originOrOptions === 'string' ? originOrOptions : originOrOptions?.origin
     const options = typeof originOrOptions === 'object' ? originOrOptions : undefined
     const origin = explicitOrigin ?? (host.getView() as ReplayReturnTarget)
-    const { review } = await api<{ review: ReviewDetail }>('reviews/' + id + '?view=1')
+    const { review } = await api<{ review: ReviewDetail }>('reviews/' + id + (options?.countView === false ? '' : '?view=1'))
     if (!allowedReturnTargets.has(origin) || (!explicitOrigin && origin !== host.getView())) return
+    if (review.hasImage && host.openImagePost) { await host.openImagePost(id); return }
     const viewer = host.getUser?.() ?? null
     const nonSubmittableView = origin === 'gallery' || origin === 'lobby' || origin === 'admin' || origin === 'leaderboard'
     const isOwner = Boolean(
@@ -302,6 +316,7 @@ export function createReplayController(host: ReplayHost) {
   }
 
   function renderReviewRows() {
+    favoriteButtons.clear()
     const items = [...localReviewRows, ...cloudReviewRows.values()].sort(compareReviewTime)
     el('review-list').replaceChildren(...items.map(item => {
       const row = document.createElement('li')
@@ -310,24 +325,65 @@ export function createReplayController(host: ReplayHost) {
       const detail = document.createElement('small')
       title.textContent = item.title
       const cloud = 'featured' in item
-      const description = !cloud && item.records?.length ? item.records.length + ' 题' : item.answer ?? '共画'
-      detail.textContent = `${new Date(item.createdAt).toLocaleString()} · ${description}${cloud ? (item.featured ? ' · 精选' : '') : ' · 本机'}`
+      const mode = cloud ? item.mode : undefined
+      const fallback = cloud && item.hasImage ? '图片作品' : mode === 'solo' ? '单人绘画'
+        : mode && mode !== 'multiplayer' ? modeLabels[mode] : cloud ? '联机复盘' : '自由试画'
+      const description = !cloud && item.records?.length ? item.records.length + ' 题' : item.answer ?? fallback
+      const date = item.createdAt > 0 ? new Date(item.createdAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : '日期未知'
+      detail.textContent = `${date} · ${description} · ${cloud ? (item.featured ? '精选' : '云端') : '本机'}`
       label.append(title, detail)
       const actions = document.createElement('div')
       actions.className = 'actions'
-      actions.append(makeButton('播放', () => {
-        if (cloud) void openCloud(item.id).catch(showError)
-        else play(item)
-      }, `播放 ${item.title}`))
-      actions.append(makeButton('PDF', () => {
-        if (cloud) {
-          void downloadCloudReview(item.id, 'pdf').catch(showError)
-        } else {
-          void downloadReviewPdf(item, host.painter.getPaperColor()).catch(showError)
-        }
-      }, `导出 ${item.title} 为 PDF`))
+      if (cloud && item.hasImage) {
+        actions.append(makeButton('查看', () => { void host.openImagePost?.(item.id).catch(showError) }, `查看 ${item.title}`))
+      } else {
+        actions.append(makeButton('播放', () => {
+          if (cloud) void openCloud(item.id).catch(showError)
+          else play(item)
+        }, `播放 ${item.title}`))
+        actions.append(makeButton('PDF', () => {
+          if (cloud) {
+            void downloadCloudReview(item.id, 'pdf').catch(showError)
+          } else {
+            void downloadReviewPdf(item, host.painter.getPaperColor()).catch(showError)
+          }
+        }, `导出 ${item.title} 为 PDF`))
+      }
       const localId = !cloud ? item.id : undefined
-      if (localId) actions.append(makeButton('删除', () => {
+      if (localId || cloud && select('review-source').value !== 'featured') {
+        const favoriteKey = cloud ? `cloud:${item.id}` : `local:${localId}`
+        const text = item.favorite ? '取消收藏' : '收藏并置顶'
+        const favorite = makeButton(text, () => {
+          const owner = host.getUser?.()?.id
+          if (changingFavorite.has(favoriteKey) || cloud && !owner) return
+          const focused = document.activeElement === favorite
+          const next = !item.favorite
+          changingFavorite.add(favoriteKey)
+          favorite.disabled = true
+          void (async () => {
+            if (cloud && owner) {
+              await api(`reviews/${item.id}/favorite`, 'PATCH', { favorite: next }, undefined, { [reviewAccountHeader]: owner })
+              if (host.getUser?.()?.id !== owner) return
+            } else if (localId) {
+              const { setLocalReviewFavorite } = await import('./local-boards.js')
+              setLocalReviewFavorite(localId, next)
+            }
+            if (host.getView() === 'reviews') await loadReviews()
+            else invalidateReviews()
+          })().catch(showError).finally(() => {
+            changingFavorite.delete(favoriteKey)
+            const control = favoriteButtons.get(favoriteKey)
+            if (control) control.disabled = false
+            if (focused && host.getView() === 'reviews') (control ?? input('review-search')).focus({ preventScroll: true })
+          })
+        }, `${text} · ${item.title}`)
+        favorite.setAttribute('aria-pressed', String(Boolean(item.favorite)))
+        favorite.disabled = changingFavorite.has(favoriteKey)
+        favorite.title = '收藏的记录会置顶并保留'
+        favoriteButtons.set(favoriteKey, favorite)
+        actions.append(favorite)
+      }
+      if (localId && !item.favorite) actions.append(makeButton('删除', () => {
         if (!window.confirm('删除这一条本机复盘？')) return
         void import('./local-boards.js').then(async module => {
           module.deleteLocalReview(localId)
@@ -339,14 +395,18 @@ export function createReplayController(host: ReplayHost) {
     }))
   }
 
+  const periodFilter = select('review-period')
+  const favoriteFilter = input('review-favorites')
+
   function reviewListKey() {
-    return select('review-source').value + ':' + input('review-search').value.trim()
+    return JSON.stringify([select('review-source').value, input('review-search').value.trim(), periodFilter.value, favoriteFilter.checked])
   }
 
   function invalidateReviews() {
     reviewSnapshot = undefined
     reviewRequest += 1
-    reviewCursor = undefined
+    reviewOffset = 0
+    reviewHasMore = false
     reviewLoading = false
   }
 
@@ -358,11 +418,14 @@ export function createReplayController(host: ReplayHost) {
     const key = reviewListKey()
     const source = select('review-source').value
     const query = input('review-search').value.trim()
+    const period = (periodFilter.value || 'all') as GalleryPeriod
+    const favoriteOnly = source !== 'featured' && favoriteFilter.checked
     const list = el('review-list')
     const count = el('review-count')
     const more = button('review-more')
     const retry = button('review-retry')
     const showMinigames = source === 'minigames' && Boolean(host.minigameHistory)
+    el('review-favorites-field').hidden = source === 'featured'
     list.hidden = showMinigames
     count.hidden = showMinigames
     if (showMinigames) {
@@ -375,7 +438,7 @@ export function createReplayController(host: ReplayHost) {
     }
     host.minigameHistory?.hideHistory()
     if (!resetList && reviewSnapshot !== key) resetList = true
-    if (!resetList && (reviewLoading || !reviewCursor)) return
+    if (!resetList && (reviewLoading || !reviewHasMore)) return
     if (resetList) {
       invalidateReviews()
       localReviewRows = []
@@ -383,7 +446,8 @@ export function createReplayController(host: ReplayHost) {
       list.replaceChildren()
       more.hidden = true
     }
-    button('review-clear').hidden = !query && source === 'all'
+    const filtered = Boolean(query) || period !== 'all' || favoriteOnly
+    button('review-clear').hidden = !filtered && source === 'all'
     list.setAttribute('aria-busy', 'true')
     count.textContent = resetList ? '正在加载历史记录…' : '正在加载更多历史记录…'
     retry.hidden = true
@@ -392,31 +456,40 @@ export function createReplayController(host: ReplayHost) {
     const generation = ++reviewRequest
 
     try {
-      if (resetList && source !== 'featured') {
+      if (resetList && (source === 'all' || source === 'local')) {
         const { localReviews } = await import('./local-boards.js')
         if (generation !== reviewRequest) return
-        localReviewRows = localReviews().filter(item => matchesLocalReview(item, query))
+        const createdSince = reviewPeriodStart(period) ?? -Infinity
+        localReviewRows = localReviews(host.getHistoryRetentionDays?.()).filter(item =>
+          item.createdAt >= createdSince && (!favoriteOnly || item.favorite) && matchesLocalReview(item, query))
         renderReviewRows()
       }
       const url = new URLSearchParams()
-      if (reviewCursor) url.set('before', String(reviewCursor))
+      if (reviewOffset) url.set('offset', String(reviewOffset))
       if (source === 'featured') url.set('featured', '1')
+      else {
+        url.set('history', '1')
+        url.set('favorite', favoriteOnly ? 'only' : 'all')
+      }
+      if (period !== 'all') url.set('period', period)
       if (query) {
         url.set('q', query)
         url.set('searchFields', 'title-answer')
       }
-      const result = source === 'local' ? { reviews: [], total: 0, hasMore: false }
+      const result = source === 'local' || (source !== 'featured' && !host.getUser?.()) ? { reviews: [], total: 0, hasMore: false }
         : await api<{ reviews: Review[]; total: number; hasMore: boolean }>('reviews?' + url)
       if (generation !== reviewRequest) return
       for (const item of result.reviews) cloudReviewRows.set(item.id, item)
-      reviewCursor = result.hasMore ? result.reviews.at(-1)?.id : undefined
+      reviewOffset += result.reviews.length
+      reviewHasMore = result.hasMore && result.reviews.length > 0
       reviewSnapshot = key
       renderReviewRows()
       const loaded = localReviewRows.length + cloudReviewRows.size
       count.textContent = loaded
         ? `已加载 ${loaded} / ${localReviewRows.length + result.total}`
-        : query ? '暂无符合当前筛选条件的历史记录' : '暂无可用复盘'
-      more.hidden = !reviewCursor
+        : source === 'cloud' && !host.getUser?.() ? '登录后可查看云端记录'
+          : filtered ? '暂无符合当前筛选条件的历史记录' : '暂无可用复盘'
+      more.hidden = !reviewHasMore
     } catch {
       if (generation !== reviewRequest) return
       reviewRetryReset = resetList
@@ -442,7 +515,7 @@ export function createReplayController(host: ReplayHost) {
     if (!canSubmit) return
     const idx = Number(select('replay-round').value) || 0
     const record = replayRecords[idx]
-    if (!record || !record.marks.length) return
+    if (!record || record.marks.filter(mark => mark.complete).length < minimumReviewMarks) return
     host.openSubmitDialog({
       answer: record.answer,
       marks: record.marks,
@@ -577,10 +650,16 @@ export function createReplayController(host: ReplayHost) {
     cancelReviewSearch()
     void loadReviews()
   })
+  for (const filter of [periodFilter, favoriteFilter]) filter.addEventListener('change', () => {
+    cancelReviewSearch()
+    void loadReviews()
+  })
   bind('review-clear', () => {
     cancelReviewSearch()
     input('review-search').value = ''
     select('review-source').value = 'all'
+    periodFilter.value = 'all'
+    favoriteFilter.checked = false
     host.minigameHistory?.resetHistory()
     input('review-search').focus({ preventScroll: true })
     return loadReviews()

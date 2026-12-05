@@ -1,7 +1,15 @@
+import type { NeteaseMusicSettings } from './audio.js'
+
 export const pluginCenterKinds = ['game', 'audio', 'tool', 'appearance', 'ai'] as const
 export const pluginCenterAccountHeader = 'X-Moew-Plugin-Account'
 export type PluginCenterKind = (typeof pluginCenterKinds)[number]
 export type PluginCenterOrigin = 'bundled' | 'installed'
+
+export interface PluginReleaseSource {
+  repository: string
+  assetName: string
+  tag: string
+}
 
 export interface PluginCenterEntry {
   id: string
@@ -12,6 +20,7 @@ export interface PluginCenterEntry {
   description?: string
   enabled: boolean
   capabilities: string[]
+  releaseSource?: PluginReleaseSource
 }
 
 export interface PluginCenterActivity {
@@ -27,7 +36,7 @@ export interface PluginCenterActivity {
 
 export interface PluginCenterCatalog {
   plugins: PluginCenterEntry[]
-  audio: { defaultTrackId: string; tracks: { id: string; title: string }[] }
+  audio: { defaultTrackId: string; tracks: { id: string; title: string }[]; netease?: NeteaseMusicSettings }
   appearance: { defaultPluginId: string | null }
   activity: PluginCenterActivity[]
 }

@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import {
-  audioCues, builtInTrack, type AdminAudioCatalog, type AudioCatalog, type AudioEffectPack, type AudioPluginManifest,
+  audioCues, builtInTrack, neteasePlayerUrl, neteasePluginId, neteaseRecommendedTrackId,
+  type AdminAudioCatalog, type AudioCatalog, type AudioEffectPack, type AudioPluginManifest, type AudioTrack, type NeteaseMusicSettings,
 } from '../../../shared/audio.js'
 import { audioAssetId, AudioPluginError, type AudioAsset } from './archive.js'
 
 const installLimit = 24
 const storageLimit = 100 * 1024 * 1024
 const defaultTrackKey = 'audio.defaultTrack'
+const neteaseSettingsKey = 'audio.netease'
 const availableAsset = `
   FROM audio_assets JOIN audio_plugins ON audio_plugins.id = audio_assets.plugin
   WHERE audio_assets.plugin = ? AND audio_assets.id = ? AND audio_plugins.enabled = 1
@@ -52,8 +54,26 @@ export class AudioStore {
     return tracks.some(track => track.id === configured) ? configured : builtInTrack.id
   }
 
+  neteaseSettings(): NeteaseMusicSettings {
+    const row = this.db.prepare('SELECT value FROM web_settings WHERE key = ?').get(neteaseSettingsKey)
+    return row ? JSON.parse(String(row.value)) as NeteaseMusicSettings : { enabled: false, songId: '', title: '' }
+  }
+
+  configureNetease(actor: string, settings: NeteaseMusicSettings, recommend?: boolean) {
+    this.transact(() => {
+      if (recommend && (!settings.enabled || !settings.songId)) {
+        throw new AudioPluginError(400, 'audio_track_unavailable', '请先启用并填写全站推荐的网易云歌曲')
+      }
+      this.db.prepare('INSERT INTO web_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+        .run(neteaseSettingsKey, JSON.stringify(settings))
+      if (recommend) this.writeDefaultTrack(neteaseRecommendedTrackId)
+      else if (recommend === false || !settings.enabled || !settings.songId) this.clearPluginDefault(neteasePluginId)
+      this.audit(actor, 'audio-netease-settings', neteasePluginId)
+    })
+  }
+
   catalog(): AudioCatalog {
-    const tracks = [{ ...builtInTrack }]
+    const tracks: AudioTrack[] = [{ ...builtInTrack }]
     const effectPacks: AudioEffectPack[] = []
     for (const { manifest, revision } of this.plugins(true)) {
       for (const track of manifest.tracks ?? []) {
@@ -66,7 +86,12 @@ export class AudioStore {
       }
       if (Object.keys(effects).length) effectPacks.push({ id: manifest.id, name: manifest.name, effects })
     }
-    return { defaultTrackId: this.defaultTrack(tracks), tracks, effectPacks }
+    const { enabled, songId, title } = this.neteaseSettings()
+    if (enabled && songId) tracks.push({
+      id: neteaseRecommendedTrackId, title: title || '网易云音乐', pluginId: neteasePluginId,
+      url: neteasePlayerUrl(songId), neteaseSongId: songId,
+    })
+    return { defaultTrackId: this.defaultTrack(tracks), tracks, effectPacks, ...(enabled ? { neteaseEnabled: true } : {}) }
   }
 
   adminCatalog(): AdminAudioCatalog {
@@ -75,10 +100,11 @@ export class AudioStore {
       tracks: (manifest.tracks ?? []).map(track => ({ id: `${manifest.id}:${track.id}`, title: track.title })),
       effects: audioCues.filter(cue => manifest.effects?.[cue] !== undefined),
     }))
-    return { defaultTrackId: this.defaultTrack(plugins.filter(plugin => plugin.enabled).flatMap(plugin => plugin.tracks)), plugins }
+    return { defaultTrackId: this.catalog().defaultTrackId, plugins }
   }
 
-  install(actor: string, manifest: AudioPluginManifest, assets: AudioAsset[], replace = false) {
+  install(actor: string, manifest: AudioPluginManifest, assets: AudioAsset[], replace = false, onInstalled?: () => void) {
+    if (manifest.id === neteasePluginId) throw new AudioPluginError(409, 'audio_plugin_reserved', '此 ID 由内置网易云音乐插件使用')
     this.transact(() => {
       const existing = this.db.prepare('SELECT manifest, bytes FROM audio_plugins WHERE id = ?').get(manifest.id)
       if (replace && !existing) throw new AudioPluginError(404, 'audio_plugin_missing', '没有可升级的同 ID 音频插件')
@@ -102,6 +128,7 @@ export class AudioStore {
       const insert = this.db.prepare('INSERT INTO audio_assets (plugin, id, mime, content) VALUES (?, ?, ?, ?)')
       for (const asset of assets) insert.run(manifest.id, asset.id, asset.mime, asset.bytes)
       this.audit(actor, replace ? 'audio-plugin-upgrade' : 'audio-plugin-install', manifest.id)
+      onInstalled?.()
     })
     return this.adminCatalog()
   }
@@ -135,10 +162,15 @@ export class AudioStore {
         throw new AudioPluginError(409, 'audio_track_unavailable', '请选择一首已启用的曲目')
       }
       if (this.configuredTrack() === id) return
-      this.db.prepare('INSERT INTO web_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(defaultTrackKey, id)
+      this.writeDefaultTrack(id)
       this.audit(actor, 'audio-default-track', id)
     })
     return this.adminCatalog()
+  }
+
+  private writeDefaultTrack(id: string) {
+    this.db.prepare('INSERT INTO web_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+      .run(defaultTrackKey, id)
   }
 
   private clearPluginDefault(id: string, keep: AudioPluginManifest['tracks'] = []) {

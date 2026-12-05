@@ -65,7 +65,7 @@ body.studio-open #studio.is-immersive {
 
 button.studio-immersion-exit {
   position: fixed;
-  z-index: 28;
+  z-index: 31;
   top: calc(var(--studio-visible-top, 0px) + max(8px, env(safe-area-inset-top)));
   right: calc(100vw - var(--studio-visible-left, 0px) - var(--studio-visible-width, 100vw) + max(8px, env(safe-area-inset-right)));
   display: inline-flex;
@@ -84,6 +84,12 @@ button.studio-immersion-exit {
 }
 
 button.studio-immersion-exit:hover:not(:disabled) { background: var(--md-sys-color-surface-container-high); }
+button#studio-immersive-music-play { display: none; }
+#studio.is-immersive button#studio-immersive-music-play:not([hidden]) {
+  display: inline-flex;
+  top: calc(var(--studio-visible-top, 0px) + max(8px, env(safe-area-inset-top)) + 44px);
+  padding-inline: 0;
+}
 
 @media (max-width: 600px) {
   body.studio-open #studio.is-immersive { --immersion-exit-clearance: 62px; }

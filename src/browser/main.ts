@@ -17,17 +17,22 @@ import { createDraftSync, type DraftRecovery, type DraftSyncState } from './draf
 import type { LocalReview } from './local-boards.js'
 import { minigameRoomStatus, privateMinigameStage, setupMinigameUi } from './minigames.js'
 import { downloadCloudReview } from './review-downloads.js'
+import { postDate, postThumbnail, setupCatPosts } from './cat-posts.js'
 import { createReplayController, type ExerciseRecord, type ReplayReturnTarget } from './replay.js'
+import { clearSoloRecovery, readSoloRecovery, writeSoloRecovery, type SoloExercise as Exercise, type SoloExerciseRecord } from './solo-recovery.js'
 import { setupPublicStats, setupStatsReport } from './stats.js'
 import { setupStudioLayout } from './studio-layout.js'
 import { setupStudioShortcuts } from './studio-shortcuts.js'
 import { setupToolPlugins } from './tool-plugins.js'
 import { setupGamePlugins } from './game-plugins.js'
 import { setupAiSketch } from './ai-sketch.js'
+import { setupPersonalAi } from './personal-ai.js'
 import { setupRoomGamePlugins } from './room-game-plugins.js'
 import { RoomVoiceClient, type VoiceClientState } from './voice.js'
 import { bindVoiceHold } from './voice-hold.js'
+import { setupVoiceSettings } from './voice-settings.js'
 import { isBoardEvent } from '../shared/board.js'
+import { minimumReviewMarks, reviewAccountHeader, reviewImageLimit } from '../shared/review-posts.js'
 import { draftOwnerHeader, type DraftDetail, type DraftSummary } from '../shared/drafts.js'
 import { bundledGamePlugins, hasMinigameRuntime, isGuessRoomMode, isMinigame, type MinigameMode } from '../shared/minigames.js'
 import {
@@ -35,7 +40,7 @@ import {
   type BrushKind, type ChatLine, type Command, type DrawingActivity, type FeaturedActivity, type GalleryPeriod, type LeaderboardEntry, type Mark,
   type Player, type PublicProfile, type Review, type ReviewDetail, type ReviewMode, type RoomConfig,
   type RoomEditableConfig, type RoomEvent, type RoomPlayer, type RoomPreset, type RoomState, type RoomSummary,
-  type ReviewDownloads, type RoomVoteState, type User, type UserProfile, type VoteKind,
+  type RoomVoteState, type User, type UserProfile, type VoteKind,
 } from '../shared/protocol.js'
 
 export const hashRoutes = ['lobby', 'gallery', 'profile', 'drafts', 'reviews', 'leaderboard', 'settings', 'admin'] as const
@@ -101,11 +106,12 @@ export function escapeHtml(text: string): string {
 }
 
 export function buildGalleryQuery(opts: {
-  sort: 'latest' | 'likes' | 'views'
+  sort: 'latest' | 'likes' | 'views' | 'published' | 'recommended'
   tag: string
   q: string
   offset: number
   period?: GalleryPeriod
+  periodBasis?: 'published'
   activityId?: number | null
   limit?: number
 }): string {
@@ -113,7 +119,10 @@ export function buildGalleryQuery(opts: {
   params.set('featured', '1')
   params.set('sort', opts.sort)
   if (opts.tag && opts.tag !== '全部') params.set('tag', opts.tag)
-  if (opts.period && opts.period !== 'all') params.set('period', opts.period)
+  if (opts.period && opts.period !== 'all') {
+    params.set('period', opts.period)
+    if (opts.periodBasis) params.set('periodBasis', opts.periodBasis)
+  }
   if (opts.activityId) params.set('activityId', String(opts.activityId))
   const q = opts.q.trim()
   if (q) params.set('q', q)
@@ -396,8 +405,11 @@ function initApp() {
   const appearance = setupAppearance()
   const audio = setupAudio()
   const mainViews = ['lobby', 'studio', 'gallery', 'profile', 'drafts', 'reviews', 'leaderboard', 'admin', 'settings'] as const
-  const lastRoomKey = 'moew-active-room'
+  const lastRoomKey = 'moew-active-room-v2'
   const roomsPageSize = 6
+  if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+    void navigator.serviceWorker.register('/recovery-worker.js').catch(() => undefined)
+  }
 
   let user: User | null = null
   const accountChanges = typeof BroadcastChannel === 'function' ? new BroadcastChannel('moewdoodle-account') : undefined
@@ -405,6 +417,7 @@ function initApp() {
   let pendingLogin: (() => void) | undefined
   let state: RoomState | null = null
   let view: (typeof mainViews)[number] = 'lobby'
+  let ensureLobbyArt: (() => void) | undefined
   let settingsReturn: (typeof mainViews)[number] = 'lobby'
   let leaderboardReturn: (typeof mainViews)[number] = 'lobby'
   let studioMode: 'online' | 'practice' | 'solo' | 'replay' = 'online'
@@ -418,20 +431,9 @@ function initApp() {
   let studioCanDraw = false
   let handMode = false
   let canvasPointerActive = false
-  interface Exercise {
-    category: string
-    rounds: number
-    index: number
-    seconds: number
-    roundSeconds: number
-    phase: 'choosing' | 'drawing' | 'reveal'
-    deadline: number
-    choices: string[]
-    choiceRequest?: AbortController
-    answer: string | null
-    records: ExerciseRecord[]
-  }
   let exercise: Exercise | undefined
+  let soloSaveTimer = 0
+  let soloRecoverySaved = false
   let finishedExercise: LocalReview | undefined
   let replayingExercise = false
   let activeMatchRecords: ExerciseRecord[] = []
@@ -441,6 +443,7 @@ function initApp() {
     room: string
     playerId?: string
     password: string
+    resuming: boolean
     socket?: WebSocket
     joined: boolean
     retries: number
@@ -471,8 +474,9 @@ function initApp() {
     reducedMotion,
     animationSpeed: appearance.animationSpeed,
   })
-  let maxLocalReviews = 20
+  let historyRetentionDays: number | undefined
 
+  let galleryTab: 'recommended' | 'latest' | 'filters' = 'recommended'
   let gallerySort: 'latest' | 'likes' | 'views' = 'latest'
   let galleryPeriod: GalleryPeriod = 'all'
   let galleryActivityId: number | null = null
@@ -593,7 +597,7 @@ function initApp() {
     categoriesChanged: updateProfileCategories,
     reviewChanged: () => { profileWorksSnapshot = undefined; if (view === 'profile') void loadProfileWorks() },
   })
-  const drawingTools = setupDrawingTools(painter, canvas)
+  const drawingTools = setupDrawingTools(painter, canvas, audio.touchFeedback)
   const toolPlugins = setupToolPlugins({
     context: () => view === 'lobby' ? { scene: 'lobby', canUsePen: false }
       : view === 'studio' && studioMode !== 'replay' ? {
@@ -619,6 +623,53 @@ function initApp() {
       startDraftPractice(title, { marks })
       draftSync.noteEdit()
     },
+  })
+  let aiStudioVersion = 0
+  function personalAiContext() {
+    if (view === 'lobby') return { id: 'lobby' }
+    if (view !== 'studio' || !studioCanDraw) return
+    if (studioMode === 'online' && state?.aiRoundKey && roomConnection?.joined) {
+      const { room, aiRoundKey } = state
+      return {
+        id: `${room.id}:${aiRoundKey}`,
+        prompt: state.aiPrompt,
+        room: { roomId: room.id, roundKey: aiRoundKey },
+      }
+    }
+    if (studioMode === 'solo' && exercise?.phase === 'drawing' && exercise.answer) {
+      return { id: `solo:${aiStudioVersion}:${exercise.index}:${exercise.deadline}`, prompt: exercise.answer }
+    }
+    if (studioMode === 'practice') return { id: `practice:${aiStudioVersion}`, prompt: studioActivity?.title }
+  }
+  const personalAi = setupPersonalAi({
+    accountId: () => user?.id,
+    context: personalAiContext,
+    configure: () => {
+      el<HTMLDetailsElement>('personal-plugins-settings').open = true
+      el<HTMLDetailsElement>('personal-ai-settings').open = true
+      void openPreferences().catch(showError)
+      el('personal-ai-settings').querySelector('summary')?.focus()
+    },
+    applyLocal: (title, marks) => {
+      if (view === 'lobby') {
+        startDraftPractice(title, { marks })
+        draftSync.noteEdit()
+      } else {
+        painter.appendCompleted(marks)
+        showIslandNotice('AI 画作已放入画板')
+      }
+    },
+    applyOnline: previewId => send({ type: 'ai-apply', previewId }),
+    applied: () => showIslandNotice('AI 画作已放入画板'),
+  })
+  bind('lobby-personal-ai', () => { aiSketch.close(); requireUser(() => personalAi.open()) })
+  bind('studio-ai-sketch', () => { toolPlugins.close(); requireUser(() => personalAi.open('sketch')) })
+  bind('studio-ai-art', () => { toolPlugins.close(); requireUser(() => personalAi.open('art')) })
+  bind('plugin-audio-settings', () => select('settings-sound-pack').focus())
+  bind('plugin-admin-settings', async () => {
+    if (user?.role !== 'admin') return
+    await showAdmin()
+    document.querySelector<HTMLButtonElement>('[data-admin="plugins"]')?.click()
   })
   const roomGamePlugins = setupRoomGamePlugins({ send, copyInvite: copyInviteLink })
   const studioShortcuts = setupStudioShortcuts(drawingTools, canvas)
@@ -689,6 +740,11 @@ function initApp() {
     if (localStrokeCount.isConnected) syncLocalStrokeCount()
     syncUndoRedo()
     if (draftPracticeTitle && isPracticeOpen()) draftSync.noteEdit()
+    if (studioMode === 'solo' && exercise?.phase === 'drawing') {
+      clearTimeout(soloSaveTimer)
+      soloSaveTimer = window.setTimeout(persistSoloRecovery, 250)
+      renderSoloSaveStatus()
+    }
   })
 
   function applyFavoriteBrush(brush?: string) {
@@ -714,7 +770,6 @@ function initApp() {
     return isOnlineRoomJoined() && isPlayerMuted(getSelfPlayer(state, user?.id))
   }
 
-  const voiceModePreference = 'moew-voice-mode'
   let voiceRosterStamp: string | undefined
 
   function renderVoiceBar(vstate: VoiceClientState) {
@@ -723,10 +778,8 @@ function initApp() {
     bar.hidden = studioMode !== 'online' || stagePrivate
     bar.classList.toggle('is-joined', vstate.joined)
 
-    const joinBtn = button('voice-join')
-    const muteBtn = button('voice-mute')
-    const leaveBtn = button('voice-leave')
-    const holdBtn = button('voice-hold')
+    const modeBtn = button('voice-mode-button')
+    const voiceOptions = el('voice-options') as HTMLDetailsElement
     const statusEl = el('voice-status')
     const membersEl = el('voice-members')
 
@@ -741,31 +794,32 @@ function initApp() {
       voiceMuted: vstate.muted,
     })
 
-    joinBtn.hidden = vstate.joined
-    joinBtn.disabled = ui.voiceJoinDisabled
-    joinBtn.textContent = vstate.joining ? '连接中…' : '加入语音'
-    joinBtn.title = selfMuted ? '你已被禁言，暂时无法加入语音' : ''
-
-    muteBtn.hidden = !vstate.joined
-    muteBtn.disabled = ui.voiceMuteDisabled
-    muteBtn.textContent = ui.voiceMuteLabel
-    muteBtn.setAttribute('aria-pressed', String(vstate.muted || selfMuted))
-    muteBtn.classList.toggle('is-muted', ui.voiceMutedClass)
-
-    leaveBtn.hidden = !vstate.joined && !vstate.joining
-    const holdMode = vstate.mode === 'push-to-talk'
-    select('voice-mode').value = vstate.mode
-    holdBtn.hidden = !holdMode || !vstate.joined
-    holdBtn.disabled = !onlineReady || selfMuted || vstate.muted
-    holdBtn.setAttribute('aria-pressed', String(holdMode && vstate.transmitting && !selfMuted))
+    const holdMode = vstate.joined && !vstate.muted && !selfMuted && vstate.mode === 'push-to-talk'
+    const modeLabel = selfMuted ? '已被禁言'
+      : vstate.joining ? '正在加入语音'
+      : !vstate.joined ? '闭麦 · 点击加入语音'
+      : vstate.muted ? '闭麦 · 短按切换模式'
+      : holdMode ? '对讲 · 长按或按 V 发言，短按切换模式'
+      : '持续讲话 · 短按切换模式'
+    modeBtn.disabled = stagePrivate || (vstate.joined ? ui.voiceMuteDisabled : ui.voiceJoinDisabled)
+    modeBtn.title = modeLabel
+    modeBtn.setAttribute('aria-label', modeLabel)
+    modeBtn.classList.toggle('is-transmitting', vstate.transmitting && !selfMuted)
+    if (holdMode) modeBtn.setAttribute('aria-keyshortcuts', 'V')
+    else modeBtn.removeAttribute('aria-keyshortcuts')
+    const modeIcon = el('voice-mode-icon')
+    const icon = vstate.joining ? '…' : holdMode ? '📻' : !vstate.joined || vstate.muted || selfMuted ? '🔇' : '🎙'
+    if (modeIcon.textContent !== icon) modeIcon.textContent = icon
+    voiceOptions.hidden = !vstate.joined && !vstate.joining
+    if (voiceOptions.hidden) voiceOptions.open = false
 
     const status = vstate.joining
       ? '正在连接麦克风…'
       : vstate.joined
         ? selfMuted ? '已被禁言（麦克风已静音）'
-          : vstate.muted ? '已静音'
-            : holdMode ? vstate.transmitting ? '麦克风已打开' : '按住按钮或 V 发言'
-              : vstate.speaking ? '正在说话' : `语音通话中 · ${vstate.members.length} 人`
+          : vstate.muted ? '闭麦 · 可收听语音'
+            : holdMode ? vstate.transmitting ? '对讲 · 正在传声' : '对讲 · 长按按钮或 V 发言'
+              : vstate.speaking ? '持续讲话 · 正在传声' : '持续讲话 · 等待触发'
         : selfMuted
           ? '你已被禁言 · 语音已锁定'
           : vstate.members.length
@@ -812,13 +866,13 @@ function initApp() {
   }
 
   const voiceClient = new RoomVoiceClient({
-    mode: readPreference(voiceModePreference) === 'push-to-talk' ? 'push-to-talk' : 'continuous',
     send: cmd => send(cmd),
     onStateChange: renderVoiceBar,
     onError: error => showIslandNotice(error.message),
   })
   const voiceHold = bindVoiceHold({
-    button: button('voice-hold'),
+    button: button('voice-mode-button'),
+    buttonHoldDelay: 250,
     available: () => {
       const voice = voiceClient.getState()
       return view === 'studio' && isOnlineRoomJoined() && !privateMinigameStage(state) && !isSelfRoomMuted()
@@ -826,12 +880,14 @@ function initApp() {
     },
     setHeld: held => voiceClient.setTalkHeld(held),
   })
-  select('voice-mode').addEventListener('change', () => {
-    const mode = select('voice-mode').value === 'push-to-talk' ? 'push-to-talk' : 'continuous'
+  const voiceSettings = setupVoiceSettings(value => voiceClient.setThreshold(value))
+  function closeMicrophone() {
     voiceHold.release()
-    voiceClient.setMode(mode)
-    writePreference(voiceModePreference, mode)
-  })
+    if (voiceClient.isJoined() || voiceClient.getState().joining) voiceClient.setMuted(true)
+  }
+  window.addEventListener('blur', closeMicrophone)
+  window.addEventListener('pagehide', closeMicrophone)
+  document.addEventListener('visibilitychange', () => { if (document.hidden) closeMicrophone() })
 
   function syncSelfMuteState() {
     const vstate = voiceClient.getState()
@@ -881,6 +937,13 @@ function initApp() {
     btn.classList.toggle('is-liked', liked)
     btn.setAttribute('aria-pressed', String(liked))
   }
+
+  const catPosts = setupCatPosts({
+    authorButton: (id, name) => makeAuthorButton(id, name),
+    playback: id => replay.openCloud(id, { countView: false }),
+    remix: review => startRemix(review.title, review.marks),
+    onLike: syncGalleryLikeState,
+  })
 
   function startRemix(title: string, marks: Mark[], background?: string) {
     if (!marks.length) {
@@ -966,7 +1029,9 @@ function initApp() {
     setRoundStatus,
     restoreOnlineState: () => { if (state) updateState(state) },
     openSubmitDialog,
+    openImagePost: id => catPosts.open(id),
     getUser: () => user,
+    getHistoryRetentionDays: () => historyRetentionDays,
     onRemix: record => startRemix(record.title, record.marks, record.background),
     minigameHistory: minigames,
     onAuthorClick: (authorId, authorName) => { void openAuthorProfile(authorId, authorName).catch(showError) },
@@ -985,7 +1050,7 @@ function initApp() {
       admin ??= setupAdmin({
         getView: () => view,
         getUser: () => user,
-        openReplay: id => replay.openCloud(id, 'admin'),
+        openReplay: id => catPosts.open(id),
         reloadHome: () => loadHome(),
       })
     }
@@ -1010,6 +1075,8 @@ function initApp() {
       toolPlugins.close()
       gamePlugins.close()
       aiSketch.close()
+      catPosts.close()
+      dialog('submit-dialog').close()
       roomGamePlugins.update(undefined)
     }
     if (previousDraftOwner && previousDraftOwner !== nextDraftOwner && draftPracticeTitle) {
@@ -1018,7 +1085,9 @@ function initApp() {
       draftCloudLocked = true
     }
     user = account
+    button('plugin-admin-settings').hidden = account?.role !== 'admin'
     if (identityChanged) {
+      personalAi.refreshIdentity()
       drawingStats.accountChanged()
       draftLibrary.reset()
       recoveryPanel.reset()
@@ -1065,6 +1134,7 @@ function initApp() {
     button('settings-logout-btn').hidden = !account
     el('settings-security').hidden = !account || account.role === 'guest'
     updateAdminVisibility()
+    if (identityChanged && roomConnection && roomConnection.playerId !== account?.id) lobby()
   }
 
   function requireUser(action: () => void) {
@@ -1107,15 +1177,22 @@ function initApp() {
     if (!dialog('account-dialog').open) dialog('account-dialog').showModal()
   }
 
-  function rememberRoom(room?: string) {
+  function rememberRoom(room?: string, playerId?: string) {
     try {
-      if (room) sessionStorage.setItem(lastRoomKey, room)
+      if (room && playerId) sessionStorage.setItem(lastRoomKey, JSON.stringify({ room, playerId }))
       else sessionStorage.removeItem(lastRoomKey)
     } catch { /* 当前浏览器可能禁用会话存储。 */ }
   }
 
   function rememberedRoom() {
-    try { return sessionStorage.getItem(lastRoomKey) } catch { return null }
+    try {
+      const raw = sessionStorage.getItem(lastRoomKey)
+      if (!raw) return
+      const record = JSON.parse(raw) as { room?: unknown; playerId?: unknown }
+      if (typeof record.room === 'string' && /^[A-Z2-9]{6}$/.test(record.room) && typeof record.playerId === 'string') {
+        return { room: record.room, playerId: record.playerId }
+      }
+    } catch { /* 损坏的会话记录交由手动加入流程处理。 */ }
   }
 
   function closeConnection() {
@@ -1188,7 +1265,9 @@ function initApp() {
     const status = el('round-status')
     const showNotice = !notice.hidden
     status.hidden = !connection.hidden || showNotice
-    const summary = (!connection.hidden ? connection : showNotice ? notice : status).textContent ?? ''
+    const primary = (!connection.hidden ? connection : showNotice ? notice : status).textContent ?? ''
+    const soloSave = el('solo-save-status')
+    const summary = [primary, soloSave.hidden ? '' : soloSave.textContent].filter(Boolean).join(' · ')
     const toggle = button('chat-toggle')
     const full = el('island-full-summary')
     if (toggle.title !== summary) toggle.title = summary
@@ -1226,12 +1305,14 @@ function initApp() {
     const panel = el('chat-panel')
     const island = el('chat-island')
     const toggle = button('chat-toggle')
+    const controls = el('minigame-controls')
     if (canOpen) {
       studioLayout.closeDrawer(false)
       studioShortcuts.close()
       chatOpenedForPhase = opts.forPhase === true
       panel.hidden = false
       island.classList.add('is-open')
+      if (controls.parentElement !== panel) el('island-full-summary').after(controls)
       toggle.setAttribute('aria-expanded', 'true')
       clearUnreadChat()
       danmaku.clear()
@@ -1241,6 +1322,13 @@ function initApp() {
       chatEl.scrollTop = chatEl.scrollHeight
       if (opts.focusInput) input('chat-input').focus({ preventScroll: true })
     } else {
+      if (!panel.hidden) {
+        voiceHold.release()
+        const voiceOptions = el('voice-options') as HTMLDetailsElement
+        voiceOptions.open = false
+        el('island-danmaku').before(controls)
+        studioLayout.positionChatPanel()
+      }
       chatOpenedForPhase = false
       panel.hidden = true
       island.classList.remove('is-open')
@@ -1279,8 +1367,9 @@ function initApp() {
       el('scoreboard-title').textContent = '练习记分板'
       for (let idx = 0; idx < exercise.rounds; idx++) {
         const row = document.createElement('li')
-        const status = idx < exercise.index ? '已完成' : idx === exercise.index
-          ? { choosing: '选题中', drawing: '作画中', reveal: '已完成' }[exercise.phase] : '待开始'
+        const record = exercise.records[idx]
+        const status = record ? soloRecordStatus(record)
+          : idx === exercise.index ? (exercise.phase === 'drawing' ? '作画中' : '选题中') : '待开始'
         row.textContent = `第 ${idx + 1} 题 · ${status}`
         items.push(row)
       }
@@ -1307,9 +1396,12 @@ function initApp() {
     const changed = view !== next
     if (changed) {
       if (next !== 'studio') voiceHold.release()
+      if (view === 'settings') voiceSettings.stop()
       toolPlugins.close()
       gamePlugins.close()
       aiSketch.close()
+      personalAi.close()
+      catPosts.close()
       if (view === 'drafts' || view === 'profile') draftLibrary.clearSelection(view)
       for (const area of playerScrollContainers(view)) playerScrollPositions.set(area, area.scrollTop)
       unloadThumbnails(el(view))
@@ -1331,8 +1423,11 @@ function initApp() {
         painter.finishActiveStroke()
         captureExercise()
         exercise.choiceRequest?.abort()
-        const nonEmpty = exercise.records.filter(record => record.marks.length > 0)
-        if (nonEmpty.length) saveExercise(nonEmpty)
+      }
+      if (exercise) {
+        clearTimeout(soloSaveTimer)
+        soloSaveTimer = 0
+        clearSoloRecovery()
       }
       exercise = undefined
       el('round-reveal').hidden = true
@@ -1347,6 +1442,10 @@ function initApp() {
     }
     setNavigation(false)
     view = next
+    renderSoloSaveStatus()
+    if (next === 'lobby') ensureLobbyArt?.()
+    personalAi.setSettingsVisible(next === 'settings')
+    syncPersonalAiContext()
     syncRoomGamePlugins()
     syncAudioScene()
     document.body.classList.toggle('studio-open', next === 'studio')
@@ -1522,15 +1621,17 @@ function initApp() {
   } as const
 
   function startArt() {
-    const artUrls = import.meta.glob('../../assets/*.jpg', { query: '?url', import: 'default', eager: true }) as Record<string, string>
+    const artUrls = import.meta.glob('../../assets/*.webp', { query: '?url', import: 'default', eager: true }) as Record<string, string>
     const assets = Object.entries(artNames).flatMap(([name, credit]) => {
-      const url = artUrls['../../assets/' + name + '.jpg']
+      const url = artUrls['../../assets/' + name + '.webp']
       return url ? [{ url, credit }] : []
     })
     const art = document.querySelector('.hero-art')!
     let index = Math.floor(Math.random() * assets.length)
     let requested = 0
+    let started = false
     function swap() {
+      started = true
       const generation = ++requested
       const { url, credit } = assets[index++ % assets.length]
       const image = new Image()
@@ -1547,14 +1648,20 @@ function initApp() {
     }
     if (assets.length) {
       bind('art-credit', swap)
-      swap()
+      ensureLobbyArt = () => { if (!started && !document.hidden) swap() }
+      if (view === 'lobby' && (!location.hash || parseHashRoute(location.hash) === 'lobby')) ensureLobbyArt()
+      document.addEventListener('visibilitychange', () => { if (view === 'lobby') ensureLobbyArt?.() })
       window.setInterval(() => {
-        if (view === 'lobby' && !document.hidden && !reducedMotion()) swap()
+        if (view === 'lobby' && !document.hidden && (!started || !reducedMotion())) swap()
       }, 45_000)
     }
   }
 
+  const renderedRoomPages = new WeakMap<HTMLElement, string>()
   function renderRoomResults(list: HTMLElement, rooms: RoomSummary[]) {
+    const signature = JSON.stringify(rooms)
+    if (renderedRoomPages.get(list) === signature) return
+    renderedRoomPages.set(list, signature)
     list.replaceChildren()
     for (const room of rooms) {
       const row = document.createElement('li')
@@ -1658,6 +1765,7 @@ function initApp() {
         }, `为「${activity.title}」作画`))
       }
       actions.append(makeButton('查看活动作品', () => {
+        galleryTab = 'filters'
         galleryActivityId = activity.id
         galleryTag = '全部'
         galleryPeriod = 'all'
@@ -1674,11 +1782,11 @@ function initApp() {
         awards.className = 'activity-awards'
         for (const work of activity.awards) {
           const item = document.createElement('li')
-          const open = () => { void replay.openCloud(work.id, 'lobby').catch(showError) }
-          const thumb = cloudThumbnail(work.id, work.title, open, 240)
+          const open = () => { void catPosts.open(work.id) }
+          const thumb = work.hasImage ? postThumbnail(work.id, work.title, open) : cloudThumbnail(work.id, work.title, open, 240)
           const name = document.createElement('strong')
           name.textContent = work.award
-          item.append(thumb, name, makeButton(work.title, open, `回放「${work.title}」`), makeAuthorButton(work.authorId, work.author ?? '画师'))
+          item.append(thumb, name, makeButton(work.title, open, `查看「${work.title}」`), makeAuthorButton(work.authorId, work.author ?? '画师'))
           awards.append(item)
         }
         card.append(awardsHeading, awards)
@@ -1722,17 +1830,20 @@ function initApp() {
   }
 
   async function loadHome() {
-    const result = await api<{ announcement: string; categories: string[]; featured: Review[]; activities: FeaturedActivity[]; maxLocalReviews: number }>('home')
-    maxLocalReviews = result.maxLocalReviews
+    const result = await api<{ announcement: string; categories: string[]; featured: Review[]; activities: FeaturedActivity[]; historyRetentionDays: number }>('home')
+    if (result.historyRetentionDays !== historyRetentionDays) {
+      historyRetentionDays = result.historyRetentionDays
+      if (view === 'reviews') reloadSavedReviews()
+    }
     renderActivityShelf(result.activities)
     el('featured-shelf').hidden = !result.featured.length
     unloadThumbnails(el('featured-cards'), true)
     el('featured-cards').replaceChildren(...result.featured.slice(0, 6).map(review => {
       const item = document.createElement('li')
       item.className = 'featured-mini-card'
-      const openFeatured = () => { void replay.openCloud(review.id, 'lobby').catch(showError) }
-      const thumb = cloudThumbnail(review.id, review.title, openFeatured)
-      const btn = makeButton(review.title, openFeatured, '回放 ' + review.title)
+      const openFeatured = () => { void catPosts.open(review.id) }
+      const thumb = review.hasImage ? postThumbnail(review.id, review.title, openFeatured) : cloudThumbnail(review.id, review.title, openFeatured)
+      const btn = makeButton(review.title, openFeatured, '查看 ' + review.title)
       btn.className = 'quiet compact-btn'
       item.append(thumb, btn)
       return item
@@ -1748,11 +1859,14 @@ function initApp() {
 
   function setupStudio(mode: typeof studioMode, title: string) {
     toolPlugins.close()
+    aiStudioVersion++
+    personalAi.close()
     endDraftPractice()
     painter.setEnabled(false)
     closeConnection()
     replay.stop()
     studioMode = mode
+    renderSoloSaveStatus()
     if (view !== 'studio') studioOriginHash = location.hash || '#lobby'
     painter.setViewportFit(mode === 'replay' ? 'contain' : 'cover')
     studioActivity = undefined
@@ -1832,6 +1946,7 @@ function initApp() {
 
   function updateTools(canDraw: boolean, canClear: boolean) {
     studioCanDraw = canDraw
+    syncPersonalAiContext()
     toolPlugins.updateContext()
     drawingTools.setEnabled(canDraw)
     studioShortcuts.setEnabled(canDraw)
@@ -1842,10 +1957,15 @@ function initApp() {
     button('clear').disabled = !canClear
   }
 
-  function joinRoom(room: string, password: string) {
+  function syncPersonalAiContext() {
+    el('studio-personal-ai').hidden = !(view === 'studio' && personalAiContext())
+    personalAi.updateContext()
+  }
+
+  function joinRoom(room: string, password: string, resuming = false) {
     setupStudio('online', room)
     setInvite(room)
-    const connection: RoomConnection = { room, playerId: user?.id, password, joined: false, retries: 0, lastAudioMessage: 0 }
+    const connection: RoomConnection = { room, playerId: user?.id, password, resuming, joined: false, retries: 0, lastAudioMessage: 0 }
     roomConnection = connection
     connect(connection)
   }
@@ -1888,8 +2008,23 @@ function initApp() {
     syncSelfMuteState()
   }
 
+  function suspendRoom(connection: RoomConnection) {
+    connection.joined = false
+    voiceClient.leave()
+    voiceClient.updateMembers([])
+    painter.setEnabled(false)
+    updateTools(false, false)
+  }
+
   function connect(connection: NonNullable<typeof roomConnection>) {
     if (roomConnection !== connection) return
+    if (connection.socket?.readyState === WebSocket.OPEN || connection.socket?.readyState === WebSocket.CONNECTING) return
+    clearTimeout(connection.timer)
+    connection.timer = undefined
+    if (navigator.onLine === false) {
+      connectionStatus('网络已断开，恢复后自动重连…', true)
+      return
+    }
     connection.joined = false
     let rejected = false
     const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -1904,7 +2039,10 @@ function initApp() {
       if (!current()) return
       lines.clear()
       renderMessages()
-      socket.send(JSON.stringify({ type: 'join', room: connection.room, password: connection.password }))
+      socket.send(JSON.stringify({
+        type: 'join', room: connection.room, password: connection.password,
+        resume: connection.resuming ? connection.playerId : undefined,
+      }))
     })
     socket.addEventListener('message', message => {
       if (!current()) return
@@ -1922,8 +2060,13 @@ function initApp() {
           openJoin(connection.room)
         }
         if (event.scope === 'room-game-plugin' && roomGamePlugins.reject(event.message)) return
+        if (event.scope === 'ai' && personalAi.reject(event.message)) return
         if (dialog('round-settings-dialog').open) el('round-settings-status').textContent = event.message
         else showIslandNotice(event.message)
+        return
+      }
+      if (event.type === 'ai-applied') {
+        personalAi.accept(event.previewId)
         return
       }
       if (event.type === 'room-game-plugin') {
@@ -1955,7 +2098,9 @@ function initApp() {
         if (!connection.joined) {
           connection.joined = true
           clearTimeout(joinDeadline)
-          rememberRoom(connection.room)
+          connection.resuming = true
+          connection.password = ''
+          rememberRoom(connection.room, connection.playerId)
         }
         connection.retries = 0
         connectionStatus('')
@@ -1990,14 +2135,14 @@ function initApp() {
     socket.addEventListener('close', event => {
       clearTimeout(joinDeadline)
       if (!current() || rejected) return
-      connection.joined = false
-      voiceClient.leave()
-      voiceClient.updateMembers([])
-      painter.setEnabled(false)
-      updateTools(false, false)
+      suspendRoom(connection)
       if (event.code === 4001 || event.code === 4003) {
         lobby()
         feedback(event.code === 4001 ? '此身份已在另一页面接管画室' : '当前画室连接已结束')
+        return
+      }
+      if (navigator.onLine === false) {
+        connectionStatus('网络已断开，恢复后自动重连…', true)
         return
       }
       if (connection.retries >= 7) {
@@ -2015,6 +2160,22 @@ function initApp() {
     if (!connection || connection.joined) return
     connection.retries = 0
     connect(connection)
+  })
+  window.addEventListener('online', () => {
+    const connection = roomConnection
+    if (!connection || connection.joined) return
+    connection.retries = 0
+    connect(connection)
+  })
+  window.addEventListener('offline', () => {
+    const connection = roomConnection
+    if (!connection) return
+    clearTimeout(connection.timer)
+    const socket = connection.socket
+    connection.socket = undefined
+    socket?.close()
+    suspendRoom(connection)
+    connectionStatus('网络已断开，恢复后自动重连…', true)
   })
 
   function renderMessages() {
@@ -2066,7 +2227,7 @@ function initApp() {
     if (next.room.mode === 'guess' && next.phase === 'finished' && state?.phase !== 'finished' && activeMatchRecords.length) {
       const records = activeMatchRecords.slice()
       void import('./local-boards.js').then(module => {
-        if (module.saveLocalReviewSession(next.room.title, records, maxLocalReviews)) reloadSavedReviews()
+        if (module.saveLocalReviewSession(next.room.title, records, historyRetentionDays)) reloadSavedReviews()
       }).catch(showError)
     }
     state = next
@@ -2296,7 +2457,7 @@ function initApp() {
   }
 
   function playCountdown(stage: string, seconds: number, audible: boolean) {
-    if (seconds <= 0 || seconds > 10) return
+    if (seconds <= 0 || seconds > 5) return
     const key = `${stage}:${seconds}`
     if (lastCountdown === key) return
     lastCountdown = key
@@ -2306,6 +2467,7 @@ function initApp() {
   function updateClock(audible = true) {
     if (view !== 'studio' || studioMode === 'replay') return
     if (studioMode === 'solo' && exercise) {
+      if (exercise.phase === 'finished') { renderClock(-1); return }
       if (!exercise.deadline) { renderClock(-1); return }
       const seconds = Math.max(0, Math.ceil((exercise.deadline - Date.now()) / 1000))
       if (exercise.phase === 'drawing') playCountdown(`solo:${exercise.deadline}`, seconds, audible)
@@ -2441,10 +2603,13 @@ function initApp() {
       const acts = document.createElement('div')
       acts.className = 'actions'
       acts.append(
-        makeButton('播放', () => {
+        makeButton(work.hasImage ? '查看' : '播放', () => {
           dialog('author-dialog').close()
-          void replay.openCloud(work.id, resolveReplayOrigin()).catch(showError)
+          if (work.hasImage) void catPosts.open(work.id)
+          else void replay.openCloud(work.id, resolveReplayOrigin()).catch(showError)
         }),
+      )
+      if (!work.hasImage) acts.append(
         makeButton('继续创作', () => {
           dialog('author-dialog').close()
           void api<{ review: ReviewDetail }>('reviews/' + work.id).then(({ review }) => {
@@ -2519,13 +2684,15 @@ function initApp() {
   }
 
   function galleryListQuery(offset = 0) {
+    const filtering = galleryTab === 'filters'
     return buildGalleryQuery({
-      sort: gallerySort,
-      tag: galleryTag,
-      q: input('gallery-search').value,
+      sort: galleryTab === 'recommended' ? 'recommended' : filtering && gallerySort !== 'latest' ? gallerySort : 'published',
+      tag: filtering ? galleryTag : '全部',
+      q: filtering ? input('gallery-search').value : '',
       offset,
-      period: galleryPeriod,
-      activityId: galleryActivityId,
+      period: filtering ? galleryPeriod : 'all',
+      periodBasis: 'published',
+      activityId: filtering ? galleryActivityId : null,
       limit: 24,
     })
   }
@@ -2539,28 +2706,20 @@ function initApp() {
   function renderGalleryCard(item: Review): HTMLElement {
     const card = document.createElement('article')
     card.className = 'gallery-card'
-    const openWork = () => { void replay.openCloud(item.id, 'gallery').catch(showError) }
-    const thumb = cloudThumbnail(item.id, item.title, openWork, 480)
+    const openWork = () => { void catPosts.open(item.id) }
+    const thumb = item.hasImage ? postThumbnail(item.id, item.title, openWork) : cloudThumbnail(item.id, item.title, openWork, 480)
 
     const title = document.createElement('h3')
-    title.textContent = item.title
+    const titleButton = makeButton(item.title, openWork)
+    titleButton.className = 'quiet'
+    title.append(titleButton)
 
     const metaRow = document.createElement('div')
     metaRow.className = 'gallery-meta-row'
     const authorBtn = makeAuthorButton(item.authorId, item.author ?? '画师')
     const metaRight = document.createElement('small')
-    metaRight.textContent = `${new Date(item.createdAt).toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' })} · 👁 ${item.views ?? 0}`
-    const downloads = document.createElement('small')
-    let pngDownloads = item.pngDownloads ?? 0
-    let pdfDownloads = item.pdfDownloads ?? 0
-    const updateDownloads = (counts: ReviewDownloads) => {
-      pngDownloads = Math.max(pngDownloads, counts.pngDownloads)
-      pdfDownloads = Math.max(pdfDownloads, counts.pdfDownloads)
-      downloads.textContent = `下载 ${pngDownloads + pdfDownloads}`
-      downloads.title = `PNG ${pngDownloads} · PDF ${pdfDownloads}`
-    }
-    updateDownloads({ pngDownloads, pdfDownloads })
-    metaRow.append(authorBtn, metaRight, downloads)
+    metaRight.textContent = `${postDate(item.publishedAt ?? item.createdAt)} · ${item.views ?? 0} 次浏览`
+    metaRow.append(authorBtn, metaRight)
 
     const tagRow = document.createElement('div')
     tagRow.className = 'gallery-card-tags'
@@ -2572,6 +2731,7 @@ function initApp() {
     }
     if (item.activityId && item.activityTitle) {
       const activity = makeButton(item.activityTitle, () => {
+        galleryTab = 'filters'
         galleryActivityId = item.activityId ?? null
         void showGallery(true).catch(showError)
       }, `筛选「${item.activityTitle}」活动作品`)
@@ -2586,35 +2746,28 @@ function initApp() {
     }
 
     const likeBtn = makeButton(`${item.liked ? '♥' : '♡'} ${item.likes ?? 0}`, () => {
+      likeBtn.disabled = true
       void api<{ likes: number; liked: boolean }>(`reviews/${item.id}/like`, 'POST', {}).then(res => {
-        likeBtn.textContent = `${res.liked ? '♥' : '♡'} ${res.likes}`
-        likeBtn.classList.toggle('is-liked', res.liked)
-        likeBtn.setAttribute('aria-pressed', String(res.liked))
-      }).catch(showError)
-    })
+        syncGalleryLikeState(item.id, res.liked, res.likes)
+      }).catch(showError).finally(() => { likeBtn.disabled = false })
+    }, `为「${item.title}」点赞`)
     likeBtn.className = item.liked ? 'quiet compact-btn is-liked' : 'quiet compact-btn'
     likeBtn.setAttribute('aria-pressed', String(Boolean(item.liked)))
     galleryLikeButtons.set(item.id, likeBtn)
 
     const actions = document.createElement('div')
     actions.className = 'actions'
-    actions.append(
-      likeBtn,
-      makeButton('播放', openWork),
-      makeButton('继续创作', () => {
-        void api<{ review: ReviewDetail }>('reviews/' + item.id).then(({ review }) => {
-          startRemix(review.title, review.marks)
-        }).catch(showError)
-      }, '继续创作 ' + item.title),
-      makeButton('下载 PNG', () => {
-        void downloadCloudReview(item.id, 'png', updateDownloads).catch(showError)
-      }),
-      makeButton('PDF', () => {
-        void downloadCloudReview(item.id, 'pdf', updateDownloads).catch(showError)
-      }),
-    )
+    actions.append(likeBtn)
 
-    card.append(thumb, title, metaRow, ...(tagRow.childElementCount ? [tagRow] : []), actions)
+    card.append(thumb, title, metaRow)
+    if (item.body) {
+      const excerpt = document.createElement('p')
+      excerpt.className = 'cat-post-card-excerpt'
+      excerpt.textContent = item.body.slice(0, 240)
+      card.append(excerpt)
+    }
+    if (tagRow.childElementCount) card.append(tagRow)
+    card.append(actions)
     return card
   }
 
@@ -2624,6 +2777,10 @@ function initApp() {
     if (!reset && galleryLoading) return
     if (view !== 'gallery') show('gallery')
     setInvite()
+    el('gallery-filters').hidden = galleryTab !== 'filters'
+    for (const tab of el('gallery').querySelectorAll<HTMLButtonElement>('[data-cat-post-tab]')) {
+      tab.setAttribute('aria-pressed', String(tab.dataset.catPostTab === galleryTab))
+    }
     syncGalleryFilterButtons()
 
     for (const tag of el('gallery-tags').querySelectorAll('button')) {
@@ -2677,11 +2834,11 @@ function initApp() {
         activityEl.value = String(galleryActivityId ?? '')
       }
 
-      list.append(...reviews.map(renderGalleryCard))
+      list.append(...reviews.filter(review => !galleryLikeButtons.has(review.id)).map(renderGalleryCard))
       galleryOffset += reviews.length
       gallerySnapshot = snapshot
       count.textContent = galleryOffset
-        ? `已加载 ${galleryOffset} / ${total} 幅精选画作`
+        ? `已加载 ${list.childElementCount} / ${total} 幅画作`
         : button('gallery-clear-filters').hidden ? '暂无精选画作' : '暂无符合当前筛选条件的画作'
       more.hidden = !hasMore
     } catch {
@@ -2697,6 +2854,16 @@ function initApp() {
         list.setAttribute('aria-busy', 'false')
       }
     }
+  }
+
+  for (const tab of el('gallery').querySelectorAll<HTMLButtonElement>('[data-cat-post-tab]')) {
+    tab.addEventListener('click', () => {
+      const next = tab.dataset.catPostTab
+      if ((next !== 'recommended' && next !== 'latest' && next !== 'filters') || next === galleryTab) return
+      cancelGallerySearch()
+      galleryTab = next
+      void showGallery()
+    })
   }
 
   el('gallery-tags').append(...['全部', ...galleryTags].map(tag => makeButton(tag, () => {
@@ -2754,13 +2921,15 @@ function initApp() {
       new Date(item.createdAt).toLocaleDateString('zh-CN'),
       item.answer ? `题目：${item.answer}` : '自由绘画',
       `♥ ${item.likes ?? 0} · 👁 ${item.views ?? 0}`,
+      ...(item.favorite ? ['已收藏'] : []),
       ...(formalAccount() && item.categoryId !== undefined ? [draftLibrary.categoryName(item.categoryId)] : []),
     ].join(' · ')
     info.append(titleRow, sub)
 
     const acts = document.createElement('div')
     acts.className = 'actions'
-    acts.append(
+    if (item.hasImage) acts.append(makeButton('查看', () => { void catPosts.open(item.id) }))
+    else acts.append(
       makeButton('回放', () => { void replay.openCloud(item.id, 'profile').catch(showError) }),
       makeButton('PNG', () => {
         void downloadCloudReview(item.id, 'png').catch(showError)
@@ -2774,7 +2943,7 @@ function initApp() {
     if (formalAccount() && item.categoryId !== undefined) {
       acts.append(makeButton('移动分类', () => { void draftLibrary.editReview(item.id, item.categoryId ?? null) }, `移动「${item.title}」的分类`))
     }
-    if (!item.featured) {
+    if (!item.featured && !item.favorite) {
       acts.append(makeButton('撤回', () => {
         if (!window.confirm(`确认删除作品「${item.title}」？删除后不可恢复。`)) return
         void api('reviews/' + item.id, 'DELETE').then(() => {
@@ -3410,6 +3579,7 @@ function initApp() {
       dialog('round-settings-dialog').close()
       if (exercise.phase === 'choosing' && category !== previousCategory) void loadExerciseChoices(exercise)
       else showIslandNotice('新设置从下一题生效')
+      persistSoloRecovery()
       return
     }
     const wordSource = select('round-word-source').value as RoomConfig['wordSource']
@@ -3626,8 +3796,8 @@ function initApp() {
     try {
       const { saveLocalReview } = await import('./local-boards.js')
       if (pendingStudioExit !== exit || !leaveDialog.open || !isPracticeOpen()) return
-      if (!saveLocalReview(el('room-title').textContent || '自由试画', null, painter.snapshot(), maxLocalReviews)) {
-        throw new Error('请先画一点再保存')
+      if (!saveLocalReview(el('room-title').textContent || '自由试画', null, painter.snapshot(), historyRetentionDays)) {
+        throw new Error(`至少完成 ${minimumReviewMarks} 笔才能保存复盘`)
       }
       reloadSavedReviews()
       leaveDialog.close('leave')
@@ -3696,7 +3866,8 @@ function initApp() {
   bind('invite', async () => { await copyInviteLink() })
   bind('copy-invite', async () => { await copyInviteLink() })
 
-  bind('voice-join', () => {
+  button('voice-mode-button').addEventListener('click', event => {
+    if (voiceHold.consumeHoldClick(event)) return
     requireUser(() => {
       if (!user || !roomConnection?.joined) {
         showIslandNotice('请先加入联机画室')
@@ -3707,20 +3878,23 @@ function initApp() {
         return
       }
       if (privateMinigameStage(state)) return
-      void voiceClient.join(user.id).then(() => {
-        if (isSelfRoomMuted() && voiceClient.isJoined() && !voiceClient.isMuted()) {
-          voiceClient.setMuted(true)
-        }
-      }).catch(() => undefined)
+      const voice = voiceClient.getState()
+      if (!voice.joined) {
+        void voiceClient.join(user.id).catch(() => undefined)
+        return
+      }
+      voiceHold.release()
+      if (voice.muted && voiceClient.canUseContinuous()) {
+        voiceClient.setMode('continuous')
+        voiceClient.setMuted(false)
+      } else if (voice.muted || voice.mode === 'continuous') {
+        voiceClient.setMode('push-to-talk')
+        voiceClient.setMuted(false)
+        if (voice.muted) showIslandNotice('自动触发不可用 · 对讲模式需长按才会传声')
+      } else {
+        voiceClient.setMuted(true)
+      }
     })
-  })
-  bind('voice-mute', () => {
-    if (isSelfRoomMuted()) {
-      if (voiceClient.isJoined() && !voiceClient.isMuted()) voiceClient.setMuted(true)
-      showIslandNotice('你已被禁言，暂时无法开麦')
-      return
-    }
-    voiceClient.toggleMuted()
   })
   bind('voice-leave', () => {
     voiceClient.leave()
@@ -3831,15 +4005,76 @@ function initApp() {
     return painter.exportPng(background === 'white' || background === 'dark' ? background : 'paper')
   })
 
-  let pendingSubmission: { answer: string | null; marks: Mark[]; title?: string; mode: ReviewMode; activity?: DrawingActivity } | undefined
-  function openSubmitDialog(payload: { answer: string | null; marks: Mark[]; title?: string; mode?: ReviewMode; activity?: DrawingActivity }) {
+  type Submission = { answer: string | null; marks: Mark[]; title?: string; mode?: ReviewMode; activity?: DrawingActivity; allowImage?: boolean }
+  let pendingSubmission: Submission | undefined
+  let submissionPreviewUrl: string | undefined
+  const submissionSource = el<HTMLFieldSetElement>('submit-source')
+  const submissionImage = input('submit-image')
+  const imagePreview = el<HTMLImageElement>('submit-image-preview')
+
+  function clearSubmissionImagePreview() {
+    if (submissionPreviewUrl) URL.revokeObjectURL(submissionPreviewUrl)
+    submissionPreviewUrl = undefined
+    imagePreview.removeAttribute('src')
+    imagePreview.hidden = true
+  }
+
+  function updateSubmissionSource() {
+    const upload = !submissionSource.disabled && input('submit-source-image').checked
+    el('submit-image-field').hidden = !upload
+    el('submit-board-preview').hidden = upload || !pendingSubmission?.marks.length
+    submissionImage.disabled = !upload
+    submissionImage.required = upload
+    imagePreview.hidden = !upload || !submissionPreviewUrl
+  }
+
+  submissionSource.addEventListener('change', updateSubmissionSource)
+  submissionImage.addEventListener('change', () => {
+    clearSubmissionImagePreview()
+    const file = submissionImage.files?.[0]
+    const invalid = file && (!file.size || file.size >= reviewImageLimit)
+    submissionImage.setCustomValidity(invalid ? '图片必须小于 5 MiB' : '')
+    if (invalid) submissionImage.reportValidity()
+    else if (file) {
+      submissionPreviewUrl = URL.createObjectURL(file)
+      imagePreview.src = submissionPreviewUrl
+    }
+    updateSubmissionSource()
+  })
+  dialog('submit-dialog').addEventListener('close', () => {
+    if (dialog('submit-dialog').open) return
+    pendingSubmission = undefined
+    clearSubmissionImagePreview()
+    form('submit-form').reset()
+  })
+
+  function openSubmitDialog(payload: Submission) {
+    const marks = payload.marks.filter(mark => mark.complete)
+    const canSubmitDrawing = marks.length >= minimumReviewMarks
+    if (!canSubmitDrawing && !payload.allowImage) {
+      showIslandNotice(`画板至少有 ${minimumReviewMarks} 笔才能投稿`)
+      return
+    }
     requireUser(() => {
       pendingSubmission = {
         ...payload,
+        marks,
         mode: payload.mode ?? (state ? state.room.mode : 'solo'),
       }
       const f = form('submit-form')
       f.reset()
+      clearSubmissionImagePreview()
+      submissionImage.setCustomValidity('')
+      el('submit-feedback').textContent = ''
+      submissionSource.hidden = submissionSource.disabled = !payload.allowImage
+      input('submit-source-board').disabled = !canSubmitDrawing
+      if (!canSubmitDrawing && payload.allowImage) input('submit-source-image').checked = true
+      const preview = el<HTMLCanvasElement>('submit-board-preview')
+      preview.width = 480
+      preview.height = 360
+      const ctx = preview.getContext('2d')
+      if (ctx && canSubmitDrawing) renderMarksToCanvas(ctx, marks)
+      updateSubmissionSource()
       el('submit-activity-field').hidden = !payload.activity
       input('submit-activity-enabled').disabled = !payload.activity
       el('submit-activity-title').textContent = payload.activity ? `参加「${payload.activity.title}」主题活动` : ''
@@ -3851,61 +4086,159 @@ function initApp() {
         wrap.innerHTML = `<span class="muted">作品标签（可选，最多 5 个）</span><div class="submit-tag-list">${galleryTags.map(t => `<label class="tag-check"><input type="checkbox" name="tags" value="${t}"><span>${t}</span></label>`).join('')}</div>`
         f.insertBefore(wrap, f.querySelector('button[type="submit"]'))
       }
-      dialog('submit-dialog').showModal()
+      if (!dialog('submit-dialog').open) dialog('submit-dialog').showModal()
     })
   }
   bind('submit-gallery', () => {
     const marks = painter.snapshot()
-    if (!marks.length) { showIslandNotice('请先画一点内容再投稿'); return }
+    const allowImage = studioMode === 'practice'
     openSubmitDialog({
       answer: studioActivity?.title ?? (exercise?.answer ?? state?.prompt ?? null),
       marks,
       title: exercise?.answer ?? undefined,
       mode: studioMode === 'online' && state ? state.room.mode : 'solo',
       activity: studioActivity,
+      allowImage,
     })
   })
   submit('submit-form', async fields => {
-    if (!pendingSubmission) return
-    await api('reviews/submit', 'POST', {
-      title: fields.get('title'),
-      reason: fields.get('reason'),
-      answer: pendingSubmission.answer,
-      marks: pendingSubmission.marks,
-      tags: fields.getAll('tags').map(String),
-      mode: pendingSubmission.mode,
-      activityId: fields.has('activity') ? pendingSubmission.activity?.id : undefined,
-    })
-    pendingSubmission = undefined
-    reloadSavedReviews()
-    dialog('submit-dialog').close()
-    showIslandNotice('投稿成功，等待管理员设为精选')
+    const submission = pendingSubmission
+    const owner = user?.id
+    if (!submission || !owner) return
+    const status = el('submit-feedback')
+    const tags = fields.getAll('tags').map(String)
+    if (tags.length > 5) { status.textContent = '最多选择 5 个标签'; return }
+    status.textContent = '正在提交审核…'
+    try {
+      const metadata = {
+        title: fields.get('title'), reason: fields.get('reason'), body: fields.get('body'),
+        answer: submission.answer, tags,
+        activityId: fields.has('activity') ? submission.activity?.id : undefined,
+      }
+      const headers = { [reviewAccountHeader]: owner }
+      if (submission.allowImage && fields.get('source') === 'image') {
+        const file = fields.get('image')
+        if (!(file instanceof File) || !file.size || file.size >= reviewImageLimit) throw new Error('请选择小于 5 MiB 的图片')
+        const image = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '')
+          reader.onerror = () => reject(new Error('无法读取图片，请重新选择'))
+          reader.readAsDataURL(file)
+        })
+        if (user?.id !== owner || pendingSubmission !== submission || !dialog('submit-dialog').open) return
+        await api('reviews/submit-image', 'POST', { ...metadata, image }, undefined, headers)
+      } else {
+        if (submission.marks.length < minimumReviewMarks) throw new Error(`画板至少有 ${minimumReviewMarks} 笔才能投稿`)
+        await api('reviews/submit', 'POST', { ...metadata, marks: submission.marks, mode: submission.mode }, undefined, headers)
+      }
+      if (pendingSubmission !== submission || user?.id !== owner) return
+      pendingSubmission = undefined
+      reloadSavedReviews()
+      dialog('submit-dialog').close()
+      showIslandNotice('投稿成功，审核通过后将在猫窝公开')
+    } catch (error) {
+      if (pendingSubmission === submission) status.textContent = error instanceof Error ? error.message : '投稿失败，请重试'
+    }
   })
 
   bind('save-review', async () => {
     if (studioMode === 'online') { send({ type: 'save' }); return }
     const { saveLocalReview } = await import('./local-boards.js')
-    const saved = saveLocalReview('自由试画', null, painter.snapshot(), maxLocalReviews)
+    const saved = saveLocalReview('自由试画', null, painter.snapshot(), historyRetentionDays)
     if (saved) reloadSavedReviews()
-    showIslandNotice(saved ? '本机复盘已保存' : '先画一点再保存')
+    showIslandNotice(saved ? '本机复盘已保存' : `至少完成 ${minimumReviewMarks} 笔才能保存复盘`)
   })
 
-  function captureExercise() {
-    if (!exercise || exercise.phase !== 'drawing' || !exercise.answer) return
-    const { answer } = exercise
-    const marks = painter.snapshot()
-    exercise.records.push({ answer, marks, painter: user?.name })
-    if (user && marks.length) {
-      void api('reviews', 'POST', { title: '单人练习', answer, marks }).then(reloadSavedReviews).catch(showError)
+  function soloRecordStatus(record: SoloExerciseRecord) {
+    if (record.marks.length < minimumReviewMarks) return `未存入历史，至少需 ${minimumReviewMarks} 笔`
+    const local = { pending: '本机保存中', saved: '已存本机', failed: '本机未保存', unavailable: '本机未保存' }[record.localSave]
+    const cloud = {
+      pending: '云端保存中', saved: '已存云端', failed: '云端未保存',
+      unavailable: '未使用云端', unconfirmed: '云端保存未确认',
+    }[record.cloudSave]
+    return `${local} · ${cloud}`
+  }
+
+  function renderSoloSaveStatus() {
+    const status = el('solo-save-status')
+    const active = view === 'studio' && studioMode === 'solo' ? exercise : undefined
+    status.hidden = !active
+    if (!active) {
+      if (status.textContent) {
+        status.textContent = ''
+        syncIslandSummary()
+      }
+      return
+    }
+    const latest = active.records.at(-1)
+    const text = (active.phase === 'reveal' || active.phase === 'finished') && latest ? soloRecordStatus(latest)
+      : soloSaveTimer ? '正在保存本机练习进度'
+        : soloRecoverySaved ? '本机练习进度已保存' : '本机练习进度未保存'
+    if (status.textContent !== text) {
+      status.textContent = text
+      syncIslandSummary()
     }
   }
 
-  function saveExercise(records: ExerciseRecord[]) {
-    if (!records.length) return
-    const captured = records.slice()
-    void import('./local-boards.js').then(module => {
-      if (module.saveLocalReviewSession('单人练习 · ' + captured.length + ' 题', captured, maxLocalReviews)) reloadSavedReviews()
-    }).catch(showError)
+  function persistSoloRecovery() {
+    clearTimeout(soloSaveTimer)
+    soloSaveTimer = 0
+    if (!exercise || studioMode !== 'solo' || (view !== 'studio' && view !== 'settings')) return
+    const { deadline, choiceRequest: _choiceRequest, ...saved } = exercise
+    soloRecoverySaved = writeSoloRecovery({
+      ...saved,
+      remainingMs: deadline ? Math.max(1, deadline - Date.now()) : 0,
+      marks: exercise.phase === 'drawing' ? painter.snapshot() : [],
+    })
+    renderSoloSaveStatus()
+  }
+
+  function refreshExerciseSave(active: Exercise) {
+    if (exercise !== active || studioMode !== 'solo') return
+    persistSoloRecovery()
+    if (view === 'studio') renderLocalSidebar()
+    if (active.phase === 'reveal') {
+      const latest = active.records.at(-1)
+      if (latest) el('round-reveal-detail').textContent = `完成笔画 ${latest.marks.length} 笔 · ${soloRecordStatus(latest)}`
+    }
+  }
+
+  async function saveSoloHistory(active: Exercise) {
+    if (!active.records.some(record => record.localSave === 'pending')) return
+    try {
+      const { saveLocalReviewSession } = await import('./local-boards.js')
+      const eligible = active.records.filter(record => record.marks.length >= minimumReviewMarks)
+      const records = eligible.map(({ answer, marks, painter }) => ({ answer, marks, painter }))
+      const saved = saveLocalReviewSession('单人练习 · ' + records.length + ' 题', records, historyRetentionDays, 'solo:' + active.id)
+      for (const record of eligible) if (record.localSave === 'pending') record.localSave = saved ? 'saved' : 'failed'
+      if (saved) reloadSavedReviews()
+    } catch {
+      for (const record of active.records) if (record.localSave === 'pending') record.localSave = 'failed'
+    }
+    refreshExerciseSave(active)
+  }
+
+  function captureExercise() {
+    const active = exercise
+    if (!active || active.phase !== 'drawing' || !active.answer) return
+    const { answer } = active
+    const marks = painter.snapshot()
+    const eligible = marks.length >= minimumReviewMarks
+    const cloudOwner = eligible && user?.id && (!active.owner || active.owner === user.id) ? user.id : undefined
+    const record: SoloExerciseRecord = {
+      answer, marks, painter: user?.name, localSave: eligible ? 'pending' : 'unavailable',
+      cloudSave: cloudOwner ? 'pending' : 'unavailable',
+    }
+    active.records.push(record)
+    if (eligible) void saveSoloHistory(active)
+    if (!cloudOwner) return
+    void api<{ review: Review | null }>('reviews', 'POST', { title: '单人练习', answer, marks, automatic: true },
+      AbortSignal.timeout(8000), { [reviewAccountHeader]: cloudOwner }).then(({ review }) => {
+      record.cloudSave = review ? 'saved' : 'failed'
+      if (review) reloadSavedReviews()
+    }).catch(error => {
+      record.cloudSave = error instanceof ApiResponseError ? 'failed' : 'unconfirmed'
+    }).finally(() => refreshExerciseSave(active))
   }
 
   function displayExerciseFinish() {
@@ -3943,6 +4276,11 @@ function initApp() {
     active.answer = word
     active.roundSeconds = active.seconds
     active.deadline = active.roundSeconds ? Date.now() + active.roundSeconds * 1000 : 0
+    renderExerciseDrawing(active)
+    persistSoloRecovery()
+  }
+
+  function renderExerciseDrawing(active: Exercise, audible = true) {
     el('round-overlay').hidden = true
     el('round-choices').hidden = true
     el('round-choices').replaceChildren()
@@ -3951,10 +4289,26 @@ function initApp() {
     button('mobile-solo-next').hidden = false
     painter.setEnabled(true)
     updateTools(true, true)
-    setRoundStatus(`第 ${active.index + 1}/${active.rounds} 题 · ${word}`)
+    setRoundStatus(`第 ${active.index + 1}/${active.rounds} 题 · ${active.answer}`)
     if (chatOpenedForPhase && !studioLayout.getChatPinned()) setChatOpen(false)
     renderLocalSidebar()
-    updateClock()
+    updateClock(audible)
+  }
+
+  function renderExerciseChoices(active: Exercise, loading: boolean) {
+    setRoundStatus(`第 ${active.index + 1}/${active.rounds} 题 · 请选择题目`)
+    el('round-overlay').hidden = false
+    el('phase-heading').textContent = '选题'
+    el('phase-description').textContent = loading ? '正在准备候选题…' : '选择一题，5 秒后自动更换候选'
+    el('phase-players').replaceChildren()
+    button('phase-start').hidden = true
+    button('phase-review').hidden = true
+    const choices = el('round-choices')
+    choices.hidden = false
+    choices.replaceChildren(...(loading ? [] : active.choices.map(word => makeButton(word, () => chooseExerciseWord(active, word)))))
+    if (!isChatOpen() && !studioLayout.isEditingLayout()) setChatOpen(true, { forPhase: true })
+    renderClock(-1)
+    renderLocalSidebar()
   }
 
   async function loadExerciseChoices(active: Exercise) {
@@ -3963,19 +4317,9 @@ function initApp() {
     const request = new AbortController()
     active.choiceRequest = request
     active.deadline = 0
-    setRoundStatus(`第 ${active.index + 1}/${active.rounds} 题 · 请选择题目`)
-    el('round-overlay').hidden = false
-    el('phase-heading').textContent = '选题'
-    el('phase-description').textContent = '正在准备候选题…'
-    el('phase-players').replaceChildren()
-    button('phase-start').hidden = true
-    button('phase-review').hidden = true
+    renderExerciseChoices(active, true)
+    persistSoloRecovery()
     const choices = el('round-choices')
-    choices.hidden = false
-    choices.replaceChildren()
-    if (!isChatOpen() && !studioLayout.isEditingLayout()) setChatOpen(true, { forPhase: true })
-    renderClock(-1)
-    renderLocalSidebar()
     const query = new URLSearchParams({ category: active.category, rounds: '4', choices: '1' })
     for (const word of active.choices) query.append('exclude', word)
     try {
@@ -3984,8 +4328,8 @@ function initApp() {
       if (!words.length) throw new Error('该分类暂无可用题目')
       active.choices = words
       active.deadline = Date.now() + 5000
-      el('phase-description').textContent = '选择一题，5 秒后自动更换候选'
-      choices.replaceChildren(...words.map(word => makeButton(word, () => chooseExerciseWord(active, word))))
+      renderExerciseChoices(active, false)
+      persistSoloRecovery()
     } catch (error) {
       if (request.signal.aborted || exercise !== active) return
       el('phase-description').textContent = error instanceof Error ? error.message : '候选题加载失败'
@@ -4002,15 +4346,21 @@ function initApp() {
     exercise.phase = 'reveal'
     audio.play('reveal')
     exercise.deadline = Date.now() + 5000
+    renderExerciseReveal(exercise)
+    persistSoloRecovery()
+  }
+
+  function renderExerciseReveal(active: Exercise, audible = true) {
     painter.setEnabled(false)
     updateTools(false, false)
     button('solo-next').hidden = true
     button('mobile-solo-next').hidden = true
-    setRoundStatus('答案：' + exercise.answer)
-    showRoundReveal(`第 ${exercise.index + 1}/${exercise.rounds} 题`, exercise.answer,
-      '完成笔画 ' + (exercise.records.at(-1)?.marks.length ?? 0) + ' 笔')
+    setRoundStatus('答案：' + active.answer)
+    const latest = active.records.at(-1)
+    showRoundReveal(`第 ${active.index + 1}/${active.rounds} 题`, active.answer ?? '',
+      latest ? `完成笔画 ${latest.marks.length} 笔 · ${soloRecordStatus(latest)}` : '')
     renderLocalSidebar()
-    updateClock()
+    updateClock(audible)
   }
 
   function advanceExercise() {
@@ -4019,13 +4369,8 @@ function initApp() {
     el('round-reveal').hidden = true
     active.index++
     if (active.index >= active.rounds) {
-      const { records } = active
-      exercise = undefined
-      const [first] = records
-      finishedExercise = { title: '单人练习复盘', answer: first.answer, marks: first.marks, records, createdAt: Date.now() }
-      const nonEmpty = records.filter(record => record.marks.length > 0)
-      if (nonEmpty.length) saveExercise(nonEmpty)
-      displayExerciseFinish()
+      finishExercise(active)
+      persistSoloRecovery()
       return
     }
     active.phase = 'choosing'
@@ -4034,6 +4379,62 @@ function initApp() {
     syncUndoRedo(true)
     void loadExerciseChoices(active)
   }
+
+  function finishExercise(active: Exercise) {
+    active.phase = 'finished'
+    active.deadline = 0
+    const { records, startedAt } = active
+    const [first] = records
+    finishedExercise = { title: '单人练习复盘', answer: first.answer, marks: first.marks, records, createdAt: startedAt }
+    renderLocalSidebar()
+    displayExerciseFinish()
+  }
+
+  function tryRestoreSolo(owner?: string | null) {
+    if (view !== 'lobby') return false
+    const saved = readSoloRecovery()
+    if (!saved || (owner !== undefined && owner !== saved.owner)) return false
+    setupStudio('solo', '单人练习')
+    const { remainingMs, marks, ...previous } = saved
+    const active = {
+      ...previous,
+      deadline: remainingMs ? Date.now() + remainingMs : 0,
+    }
+    exercise = active
+    for (const record of active.records) if (record.cloudSave === 'pending') record.cloudSave = 'unconfirmed'
+    if (active.phase === 'drawing') {
+      painter.accept({ type: 'board', marks })
+      renderExerciseDrawing(active, false)
+    } else if (active.phase === 'reveal') {
+      painter.accept({ type: 'board', marks: active.records.at(-1)?.marks ?? [] })
+      renderExerciseReveal(active, false)
+    } else if (active.phase === 'finished') {
+      painter.accept({ type: 'board', marks: active.records.at(-1)?.marks ?? [] })
+      finishExercise(active)
+    } else if (active.choices.length && active.deadline) {
+      renderExerciseChoices(active, false)
+      updateClock(false)
+    } else void loadExerciseChoices(active)
+    persistSoloRecovery()
+    void saveSoloHistory(active)
+    return true
+  }
+
+  function tryRestoreSoloOffline() {
+    const url = new URL(location.href)
+    const route = parseHashRoute(url.hash)
+    if (url.searchParams.has('room') || parseAuthorHash(url.hash) || (route && route !== 'lobby' && route !== 'settings')) return false
+    if (!tryRestoreSolo()) return false
+    if (route === 'settings') navigateToRoute('settings')
+    return true
+  }
+
+  function flushSoloRecovery() {
+    if (studioMode === 'solo' && exercise?.phase === 'drawing') painter.finishActiveStroke()
+    persistSoloRecovery()
+  }
+  window.addEventListener('pagehide', flushSoloRecovery)
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flushSoloRecovery() })
 
   bind('solo-link', () => dialog('solo-dialog').showModal())
   bind('solo-next', nextExercise)
@@ -4044,6 +4445,7 @@ function initApp() {
     setInvite()
     setupStudio('solo', '单人练习')
     exercise = {
+      id: crypto.randomUUID(), owner: user?.id ?? null, startedAt: Date.now(),
       category: String(fields.get('category')), rounds: Number(fields.get('rounds')), index: 0,
       seconds, roundSeconds: 0, phase: 'choosing', deadline: 0, choices: [], answer: null, records: [],
     }
@@ -4185,9 +4587,11 @@ function initApp() {
       if (event.key.toLowerCase() === 'h') {
         event.preventDefault()
         setHandTool(!handMode)
+        audio.touchFeedback()
       } else if (event.key === '/') {
         event.preventDefault()
         setChatOpen(true, { focusInput: true })
+        audio.touchFeedback()
       }
     }
   })
@@ -4244,6 +4648,7 @@ function initApp() {
   })
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) preserveBackgroundDraft()
+    else updateClock(false)
     void updateWakeLock()
   })
   window.addEventListener('pagehide', preserveBackgroundDraft)
@@ -4388,16 +4793,22 @@ function initApp() {
 
   async function restoreInitialAccount() {
     const before = user
-    const result = await api<{ user: User | null }>('me')
-    if (user !== before) return false
+    const result = await api<{ user: User | null }>('me', 'GET', undefined, AbortSignal.timeout(6000))
+    if (user !== before && user?.id !== result.user?.id) return false
     updateUser(result.user)
     applyFavoriteBrush(result.user?.favoriteBrush)
     const invite = new URL(location.href).searchParams.get('room')?.trim().toUpperCase()
     if (/^[A-Z2-9]{6}$/.test(invite ?? '')) {
       const field = form('join-form').elements.namedItem('room') as HTMLInputElement
       field.value = invite!
-      if (result.user && rememberedRoom() === invite && view === 'lobby' && !roomConnection) joinRoom(invite!, '')
-      else if (view === 'lobby') openJoin(invite!)
+      const remembered = rememberedRoom()
+      if (view === 'lobby' && !roomConnection) {
+        if (remembered && remembered.room === invite && remembered.playerId === result.user?.id) joinRoom(invite!, '', true)
+        else {
+          if (remembered) rememberRoom()
+          openJoin(invite!)
+        }
+      }
       return false
     }
     const authorId = parseAuthorHash(location.hash)
@@ -4406,6 +4817,10 @@ function initApp() {
       return false
     }
     const initialRoute = parseHashRoute(location.hash)
+    if ((!initialRoute || initialRoute === 'lobby' || initialRoute === 'settings') && tryRestoreSolo(result.user?.id ?? null)) {
+      if (initialRoute === 'settings') navigateToRoute('settings')
+      return false
+    }
     if (initialRoute && initialRoute !== 'lobby') {
       navigateToRoute(initialRoute)
       return false
@@ -4413,10 +4828,44 @@ function initApp() {
     return true
   }
 
+  function recoverRoomWhenOnline(room: string) {
+    const status = el('lobby-resume-status')
+    status.hidden = false
+    let timer: number | undefined
+    let running = false
+    function finish() {
+      clearTimeout(timer)
+      window.removeEventListener('online', retry)
+      status.hidden = true
+    }
+    function retry() {
+      if (running) return
+      clearTimeout(timer)
+      if (view !== 'lobby' || roomConnection || new URL(location.href).searchParams.get('room') !== room) {
+        finish()
+        return
+      }
+      if (navigator.onLine === false) return
+      running = true
+      void restoreInitialAccount().then(finish, () => {
+        timer = window.setTimeout(retry, 2500)
+      }).finally(() => { running = false })
+    }
+    window.addEventListener('online', retry)
+    retry()
+  }
+
   const initialAccount = restoreInitialAccount().catch(error => {
+    const remembered = rememberedRoom()
+    const invite = new URL(location.href).searchParams.get('room')
+    if (remembered && remembered.room === invite) {
+      recoverRoomWhenOnline(remembered.room)
+      return false
+    }
     window.addEventListener('online', () => {
       if (!user) void restoreInitialAccount().catch(showError)
     }, { once: true })
+    if (tryRestoreSoloOffline()) return false
     throw error
   })
   void Promise.all([initialAccount, refreshAdminSetup()]).then(([plainLobby, status]) => {

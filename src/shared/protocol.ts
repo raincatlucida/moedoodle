@@ -85,6 +85,8 @@ export interface RoomState {
   canModerate?: boolean;
   drawSeconds?: number;
   deadline: number | null; prompt: string | null; canDraw: boolean;
+  aiRoundKey?: string;
+  aiPrompt?: string;
   voice: VoiceMember[];
   vote?: RoomVoteState | null;
   minigame?: MinigameView;
@@ -98,7 +100,8 @@ export type RoomEvent =
   | { type: 'guess-feedback'; feedback: 'close' | 'wrong'; matchedChars?: number; sameLength?: boolean }
   | { type: 'voice-state'; members: VoiceMember[] }
   | { type: 'voice-signal'; from: string; signal: VoiceSignal }
-  | { type: 'error'; message: string; scope?: 'room-game-plugin' }
+  | { type: 'ai-applied'; previewId: string }
+  | { type: 'error'; message: string; scope?: 'room-game-plugin' | 'ai' }
   | { type: 'closed'; message: string }
 export type ClientMessage = Command
 export type ServerMessage = RoomEvent
@@ -123,13 +126,15 @@ export interface ActivityAward {
   author: string | null
   authorId: string | null
   award: string
+  hasImage?: boolean
 }
 export type ReviewMode = 'solo' | 'multiplayer' | RoomOptions['mode']
 export interface Review extends Partial<ReviewDownloads> {
   id: number; title: string; answer: string | null; createdAt: number; featured: number;
+  body?: string | null; publishedAt?: number | null; hasImage?: boolean;
   mode?: ReviewMode; author?: string | null; authorId?: string | null; roomCode?: string | null;
   markCount?: number; previewMarks?: Mark[];
-  likes?: number; views?: number; tags?: string[]; liked?: boolean;
+  likes?: number; views?: number; tags?: string[]; liked?: boolean; favorite?: boolean;
   submitted?: number; submissionReason?: string | null;
   categoryId?: string | null;
   activityId?: number | null; activityTitle?: string | null; activityAward?: string | null;

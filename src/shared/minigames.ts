@@ -108,6 +108,7 @@ export interface MinigameReplaySummary {
   createdAt: number
   stepCount: number
   endedEarly: boolean
+  favorite?: boolean
 }
 
 export interface MinigameReplay extends MinigameReplaySummary, MinigameResult {}

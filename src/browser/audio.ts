@@ -1,6 +1,9 @@
-import { audioCues, builtInTrack, type AudioCatalog, type AudioCue, type AudioTrack } from '../shared/audio.js'
+import {
+  audioCues, builtInTrack, neteasePersonalTrackId, neteasePlayerUrl, neteasePluginId, neteaseSongId,
+  type AudioCatalog, type AudioCue, type AudioTrack,
+} from '../shared/audio.js'
 import type { RoomState } from '../shared/protocol.js'
-import { api, button, el, input, readPreference, select, writePreference } from './api.js'
+import { api, button, el, form, input, readPreference, select, writePreference } from './api.js'
 
 type AudioScene = 'lobby' | 'studio' | 'settings' | 'silent'
 
@@ -10,6 +13,8 @@ const cueNotes: Record<AudioCue, readonly (readonly [frequency: number, offset: 
   countdown: [[349.23, 0, .13]],
   correct: [[523.25, 0, .15], [659.25, .085, .17], [783.99, .17, .25]],
   hint: [[493.88, 0, .12], [587.33, .1, .17]],
+  popup: [[587.33, 0, .085], [783.99, .055, .115]],
+  touch: [[660, 0, .047]],
 }
 
 interface SoundChannel { context: AudioContext; gain: GainNode }
@@ -47,8 +52,13 @@ export function setupAudio() {
   const musicVolumeInput = input('settings-music-volume')
   const musicTrackSelect = select('settings-music-track')
   const musicPreviewButton = button('settings-music-preview')
-  const playButtons = [button('lobby-music-play'), button('studio-music-play')]
+  const playButtons = [button('lobby-music-play'), button('studio-music-play'), button('studio-immersive-music-play')]
   const status = el('settings-audio-status')
+  const neteaseForm = form('settings-netease-form')
+  const neteaseInput = input('settings-netease-song')
+  const neteasePanel = el('netease-music-panel')
+  const neteaseFrame = el<HTMLIFrameElement>('netease-music-frame')
+  const neteaseLink = el<HTMLAnchorElement>('netease-music-link')
 
   let scene: AudioScene = 'lobby'
   let interacted = false
@@ -58,6 +68,8 @@ export function setupAudio() {
   let musicEnabled = readPreference('moew-music') === 'on'
   let musicVolume = volumeValue(readPreference('moew-music-volume'), 30)
   let requestedTrack = readPreference('moew-music-track') ?? ''
+  let personalSong = neteaseSongId(readPreference('moew-netease-song') ?? '') ?? ''
+  let visibleNetease = ''
   let catalog: AudioCatalog = { defaultTrackId: builtInTrack.id, tracks: [builtInTrack], effectPacks: [] }
   let catalogStamp = ''
   let catalogRequest: Promise<void> | undefined
@@ -83,9 +95,18 @@ export function setupAudio() {
   soundVolumeInput.value = String(soundVolume)
   musicEnabledInput.checked = musicEnabled
   musicVolumeInput.value = String(musicVolume)
+  neteaseInput.value = personalSong
+  neteasePanel.hidden = true
+
+  function personalNetease(): AudioTrack | undefined {
+    if (catalog.neteaseEnabled && personalSong) return {
+      id: neteasePersonalTrackId, title: '我的网易云音乐', pluginId: neteasePluginId,
+      url: neteasePlayerUrl(personalSong), neteaseSongId: personalSong,
+    }
+  }
 
   function selectedTrack(): AudioTrack {
-    return catalog.tracks.find(track => track.id === requestedTrack)
+    return (requestedTrack === neteasePersonalTrackId ? personalNetease() : catalog.tracks.find(track => track.id === requestedTrack))
       ?? catalog.tracks.find(track => track.id === catalog.defaultTrackId)
       ?? builtInTrack
   }
@@ -95,17 +116,32 @@ export function setupAudio() {
     soundPackSelect.replaceChildren(new Option('内置音效', ''), ...availablePacks.map(pack => new Option(pack.name, pack.id)))
     soundPackSelect.value = availablePacks.some(pack => pack.id === requestedPack) ? requestedPack : ''
     const defaultTitle = catalog.tracks.find(track => track.id === catalog.defaultTrackId)?.title ?? builtInTrack.title
+    const personal = personalNetease()
+    const tracks = personal ? [...catalog.tracks, personal] : catalog.tracks
     musicTrackSelect.replaceChildren(new Option(`推荐曲目 · ${defaultTitle}`, ''),
-      ...catalog.tracks.map(track => new Option(track.title, track.id)))
-    musicTrackSelect.value = catalog.tracks.some(track => track.id === requestedTrack) ? requestedTrack : ''
+      ...tracks.map(track => new Option(track.title, track.id)))
+    musicTrackSelect.value = tracks.some(track => track.id === requestedTrack) ? requestedTrack : ''
+    neteaseForm.hidden = !catalog.neteaseEnabled
   }
 
   function renderPlayback() {
-    const needsAction = musicEnabled && (!interacted || playback === 'blocked' || playback === 'unavailable') && !document.hidden
+    const usesNetease = Boolean(selectedTrack().neteaseSongId)
+    const needsAction = musicEnabled && !document.hidden &&
+      (usesNetease ? !visibleNetease : !interacted || playback === 'blocked' || playback === 'unavailable')
     playButtons[0].hidden = scene !== 'lobby' || !needsAction
     playButtons[1].hidden = scene !== 'studio' || !needsAction
-    musicPreviewButton.textContent = previewing && musicRequested ? '停止试听' : '试听背景音乐'
-    const message = playback === 'blocked' ? '浏览器等待播放操作，请点击播放或试听。'
+    playButtons[2].hidden = playButtons[1].hidden
+    const action = usesNetease ? '打开网易云音乐' : '播放背景音乐'
+    playButtons[0].textContent = action
+    for (const control of playButtons.slice(1)) {
+      control.title = action
+      control.setAttribute('aria-label', action)
+    }
+    musicVolumeInput.disabled = usesNetease
+    musicPreviewButton.textContent = previewing && (musicRequested || visibleNetease) ? '停止试听'
+      : usesNetease ? '试听网易云音乐' : '试听背景音乐'
+    const message = usesNetease ? '在网易云播放器中点击播放和调节音量。'
+      : playback === 'blocked' ? '浏览器等待播放操作，请点击播放或试听。'
       : playback === 'unavailable' ? '暂时无法播放背景音乐，请重试。'
         : catalogFailed ? '曲库暂时无法刷新。' : ''
     if (status.textContent !== message) status.textContent = message
@@ -203,7 +239,8 @@ export function setupAudio() {
     const generation = soundGeneration
     function play() {
       if (generation !== soundGeneration || document.hidden || !soundVolume || activeCues.size >= 4 ||
-        selected.context.state !== 'running' || (preview ? scene !== 'settings' : !soundEnabled || scene !== 'studio')) return
+        selected.context.state !== 'running' ||
+        (preview ? scene !== 'settings' : !soundEnabled || scene !== 'studio' && cue !== 'popup' && cue !== 'touch')) return
       const { context, gain } = selected
       const voices: AudioScheduledSourceNode[] = []
       function connect(source: AudioScheduledSourceNode, envelope: GainNode) {
@@ -233,10 +270,11 @@ export function setupAudio() {
         const source = context.createOscillator()
         const envelope = context.createGain()
         const start = now + offset
-        source.type = cue === 'countdown' ? 'sine' : 'triangle'
+        source.type = cue === 'countdown' || cue === 'touch' ? 'sine' : 'triangle'
         source.frequency.value = frequency
         envelope.gain.setValueAtTime(.001, start)
-        envelope.gain.exponentialRampToValueAtTime(cue === 'countdown' ? .055 : .105, start + .012)
+        const peak = cue === 'touch' ? .035 : cue === 'countdown' ? .075 : .105
+        envelope.gain.exponentialRampToValueAtTime(peak, start + .012)
         envelope.gain.exponentialRampToValueAtTime(.001, start + duration)
         connect(source, envelope)
         source.start(start)
@@ -252,6 +290,13 @@ export function setupAudio() {
     musicRequested = false
     musicGeneration++
     music?.pause()
+  }
+
+  function closeNetease() {
+    if (!visibleNetease) return
+    visibleNetease = ''
+    neteaseFrame.removeAttribute('src')
+    neteasePanel.hidden = true
   }
 
   function getMusic() {
@@ -281,15 +326,34 @@ export function setupAudio() {
     renderPlayback()
   }
 
-  function syncMusic() {
+  function syncMusic(openNetease = false) {
     const wanted = !document.hidden && (scene === 'settings' && previewing || playableScene(scene) && musicEnabled)
     if (!wanted || !interacted) {
       pauseMusic()
+      closeNetease()
       playback = 'idle'
       renderPlayback()
       return
     }
-    const preferred = selectedTrack().url
+    const track = selectedTrack()
+    const songId = track.neteaseSongId && neteaseSongId(track.neteaseSongId)
+    if (songId) {
+      pauseMusic()
+      playback = 'idle'
+      if (visibleNetease !== songId) {
+        closeNetease()
+        if (openNetease) {
+          visibleNetease = songId
+          neteaseFrame.src = neteasePlayerUrl(songId)
+          neteaseLink.href = `https://music.163.com/#/song?id=${songId}`
+          neteasePanel.hidden = false
+        }
+      }
+      renderPlayback()
+      return
+    }
+    closeNetease()
+    const preferred = track.url
     const url = preferred !== failedUrl && pluginMedia(preferred) ? preferred : builtInTrack.url
     if ((musicRequested && currentUrl === url) || playback === 'blocked' || playback === 'unavailable') {
       renderPlayback()
@@ -319,14 +383,14 @@ export function setupAudio() {
     })
   }
 
-  function retryMusic() {
+  function retryMusic(openNetease = false) {
     interacted = true
     failedUrl = ''
     if (playback === 'blocked' || playback === 'unavailable') {
       playback = 'idle'
       if (music?.error) music.load()
     }
-    syncMusic()
+    syncMusic(openNetease)
   }
 
   function userInteraction(event: Event) {
@@ -378,16 +442,65 @@ export function setupAudio() {
     retryMusic()
   })
   musicPreviewButton.addEventListener('click', () => {
-    previewing = !previewing || !musicRequested
-    retryMusic()
+    previewing = !(previewing && (musicRequested || visibleNetease))
+    retryMusic(previewing)
     if (previewing) void refreshCatalog()
   })
   for (const control of playButtons) control.addEventListener('click', () => {
-    retryMusic()
+    retryMusic(true)
     void refreshCatalog()
+  })
+  neteaseForm.addEventListener('submit', event => {
+    event.preventDefault()
+    if (!catalog.neteaseEnabled) return
+    const songId = neteaseSongId(neteaseInput.value)
+    if (!songId) {
+      status.textContent = '请输入网易云音乐的单曲链接或数字 ID。'
+      return
+    }
+    personalSong = songId
+    neteaseInput.value = songId
+    requestedTrack = neteasePersonalTrackId
+    previewing = false
+    writePreference('moew-netease-song', songId)
+    writePreference('moew-music-track', requestedTrack)
+    renderOptions()
+    retryMusic()
+  })
+  button('netease-music-close').addEventListener('click', () => {
+    closeNetease()
+    previewing = false
+    renderPlayback()
+    if (scene === 'settings') musicPreviewButton.focus({ preventScroll: true })
+    else if (scene === 'lobby') playButtons[0].focus({ preventScroll: true })
+    else if (scene === 'studio') {
+      const control = document.querySelector('#studio.is-immersive') ? playButtons[2] : playButtons[1]
+      control.focus({ preventScroll: true })
+    }
   })
   document.addEventListener('click', userInteraction, { capture: true })
   document.addEventListener('keydown', userInteraction, { capture: true })
+  let lastTouch = -Infinity
+  let lastPopup = -Infinity
+  function touchFeedback() {
+    const now = performance.now()
+    if (now - lastTouch < 100 || now - lastPopup < 100) return
+    lastTouch = now
+    playCue('touch')
+  }
+  if (typeof MutationObserver === 'function') {
+    const dialogs = new MutationObserver(changes => {
+      if (!changes.some(({ target, oldValue }) => oldValue === null && target instanceof HTMLDialogElement && target.open)) return
+      lastPopup = performance.now()
+      playCue('popup')
+    })
+    dialogs.observe(document.body, { subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['open'] })
+  }
+  document.addEventListener('click', event => {
+    if (event.isTrusted && event.target instanceof Element && event.target.closest('button:not(:disabled), summary, [role="button"]:not([aria-disabled="true"])')) {
+      window.requestAnimationFrame(touchFeedback)
+    }
+  })
   function usesCatalog() {
     return scene === 'settings' || playableScene(scene) && (musicEnabled || soundEnabled && !!requestedPack)
   }
@@ -405,6 +518,7 @@ export function setupAudio() {
     previewing = false
     stopCues()
     pauseMusic()
+    closeNetease()
   })
   window.addEventListener('pageshow', event => {
     if (event.persisted) syncMusic()
@@ -416,12 +530,14 @@ export function setupAudio() {
 
   return {
     play(cue: AudioCue) { playCue(cue) },
+    touchFeedback,
     setScene(next: AudioScene) {
       if (scene === next) return
       const previous = scene
       scene = next
       stopCues()
       previewing = false
+      if (!playableScene(previous) || !playableScene(next)) closeNetease()
       if (next === 'settings' || playableScene(next) && !playableScene(previous) && (musicEnabled || requestedPack)) {
         failedUrl = ''
         void refreshCatalog()

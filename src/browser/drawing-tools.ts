@@ -153,7 +153,7 @@ function readSettings(): Settings {
   return initial
 }
 
-export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElement) {
+export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElement, touchFeedback?: () => void) {
   const color = document.getElementById('pen-color') as HTMLInputElement
   const width = document.getElementById('pen-width') as HTMLInputElement
   const widthOutput = document.getElementById('pen-width-value') as HTMLOutputElement
@@ -409,10 +409,11 @@ export function setupDrawingTools(painter: DrawingCanvas, canvas: HTMLCanvasElem
       return
     }
     const keys = { b: 'round', e: 'eraser', f: 'fill' } as const
-    if (key === 'i') { event.preventDefault(); pick.click(); return }
+    if (key === 'i') { event.preventDefault(); pick.click(); touchFeedback?.(); return }
     if (!Object.hasOwn(keys, key)) return
     event.preventDefault()
     selectBrush(keys[key as keyof typeof keys])
+    touchFeedback?.()
   })
 
   function mountShortcutTools(kind: 'brush' | 'color', container: HTMLElement) {

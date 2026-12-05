@@ -134,7 +134,7 @@ test('personal categories shared by drafts and owned works do not leak into the 
   assert.equal((await owner.get<DraftList>('/api/drafts?categoryId=uncategorized')).data.drafts.length, 0)
 
   const review = await owner.post<{ review: Review }>('/api/reviews/submit', {
-    title: '山间', answer: '山', reason: '画画', marks: makeMarks(), tags: ['风景'],
+    title: '山间', answer: '山', reason: '画画', marks: makeMarks(5), tags: ['风景'],
   })
   assert.equal(review.status, 201)
   const path = '/api/reviews/' + review.data.review.id
@@ -217,7 +217,7 @@ test('batch work classification is atomic across owned, missing and unavailable 
   await artist.register('works-batch-owner', 'Test-password!')
   await other.register('works-batch-other', 'Test-password!')
   const path = '/api/reviews/batch-category'
-  const body = { title: '作品', marks: makeMarks() }
+  const body = { title: '作品', marks: makeMarks(5) }
   const first = (await artist.post<{ review: Review }>('/api/reviews', body)).data.review.id
   const second = (await artist.post<{ review: Review }>('/api/reviews', body)).data.review.id
   const otherId = (await other.post<{ review: Review }>('/api/reviews', body)).data.review.id
@@ -251,7 +251,7 @@ test('existing SQLite data upgrades in place and cloud drafts survive a service 
   const host = await startE2EHost({}, t)
   const writer = createClient(host.origin)
   await writer.register('old-artist', 'Test-password!')
-  assert.equal((await writer.post('/api/reviews', { title: '旧画板', marks: makeMarks() })).status, 201)
+  assert.equal((await writer.post('/api/reviews', { title: '旧画板', marks: makeMarks(5) })).status, 201)
   await host.host.close()
   const db = new DatabaseSync(host.dbPath)
   try {

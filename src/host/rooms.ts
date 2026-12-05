@@ -3,7 +3,8 @@ import type { WebSocket } from 'ws'
 import type { BoardEvent } from '../shared/board.js'
 import type { RoomGamePluginMember, RoomGamePluginView } from '../shared/game-plugins.js'
 import { bundledGamePlugins, hasMinigameRuntime, isGuessRoomMode, isMinigame, type MinigamePlayer, type MinigameReplayStep, type MinigameResult } from '../shared/minigames.js'
-import type { ChatLine, Command, Player, RoomConfig, RoomEditableConfig, RoomEvent, RoomOptions, RoomState, RoomSummary, RoomVoteState, RoomWordbank, RoomWordbankSummary, RoundAction, User, VoiceMember, VoteKind } from '../shared/protocol.js'
+import type { ChatLine, Command, Mark, Player, RoomConfig, RoomEditableConfig, RoomEvent, RoomOptions, RoomState, RoomSummary, RoomVoteState, RoomWordbank, RoomWordbankSummary, RoundAction, User, VoiceMember, VoteKind } from '../shared/protocol.js'
+import { minimumReviewMarks } from '../shared/review-posts.js'
 import { normalizeWord, validatePrivateWords, type RoomGamePluginCommand } from '../shared/validation.js'
 import { RoomBoards, type BoardKey } from './boards/room-boards.js'
 import { isBoardGame, normalizeRoomGameConfig, openBoardGame, openGuessGame } from './plugins/games/bundled/index.js'
@@ -25,6 +26,7 @@ const unavailableRoundAction: Record<RoundAction, string> = {
 }
 
 type RoomCommand = Exclude<Command, { type: 'join' }>
+export interface AiDrawingContext { roundKey: string; prompt?: string; board: BoardKey }
 export function isRoomGamePluginCommand(command: RoomCommand): command is RoomGamePluginCommand {
   return command.type.startsWith('room-game-plugin-')
 }
@@ -130,6 +132,7 @@ export class Room {
   private word: Question | null = null
   private choices: Question[] = []
   private choiceSetId = 0
+  private aiBoardRevision = 0
   private readonly correctPlayers = new Map<string, Pick<Player, 'id' | 'name'>>()
   private afterReveal: RevealTransition = 'advance'
   private flowers = new Set<string>()
@@ -192,6 +195,10 @@ export class Room {
   }
 
   canModerate(user: Pick<User, 'id' | 'role'>) { return user.id === this.host || user.role === 'admin' }
+
+  *guestAccountIds() {
+    for (const member of this.members.values()) if (member.role === 'guest') yield member.id
+  }
 
   config(): RoomEditableConfig {
     return { ...this.options, hasPassword: this.password !== null }
@@ -256,6 +263,7 @@ export class Room {
     const changedMode = this.options.mode !== config.mode
     this.options = config
     if (changedMode) {
+      this.aiBoardRevision++
       this.closeGamePlugin()
       this.boards.resetMain()
     }
@@ -293,12 +301,16 @@ export class Room {
     if (this.members.size >= this.options.capacity) return { status: 409, error: '画室已满' }
   }
 
-  join(user: User, password: string, socket: WebSocket) {
+  join(user: User, password: string, socket: WebSocket, resume = false) {
+    const now = Date.now()
+    const reserved = this.members.get(user.id)
+    if (resume && (!reserved || reserved.disconnectedAt !== undefined && now - reserved.disconnectedAt >= gracePeriod)) {
+      throw new Error('重连窗口已结束，请重新加入画室')
+    }
     const failure = this.verifyJoin(user.id, password)
     if (failure) throw new Error(failure.error)
-    const now = Date.now()
     this.lastActivityAt = now
-    let member = this.members.get(user.id)
+    let member = reserved
     const rosterChanged = !member?.online || member.name !== user.name
     if (!member) {
       member = this.newMember(user)
@@ -541,6 +553,7 @@ export class Room {
       const mode = this.options.mode === 'host' ? 'together' : 'host'
       for (const participant of this.members.values()) this.boards.finish(participant.id)
       this.options = { ...this.options, mode }
+      this.aiBoardRevision++
       this.broadcastStates()
       return
     }
@@ -564,7 +577,7 @@ export class Room {
     if (command.type === 'voice-join') {
       if (this.minigamePrivacy()) throw new Error('当前阶段暂停语音')
       if (!this.voice.has(id)) {
-        this.voice.set(id, { id, name: member.name, muted: Boolean(member.muted), speaking: false })
+        this.voice.set(id, { id, name: member.name, muted: Boolean(member.muted || command.muted), speaking: false })
         this.broadcastVoiceState()
       } else {
         send(socket, { type: 'voice-state', members: this.voiceMembers() })
@@ -618,7 +631,7 @@ export class Room {
       if (this.options.mode === 'guess') throw new Error('猜画回合结束后自动保存')
       if (!isFreeDrawMode(this.options.mode)) throw new Error('本玩法结束后会自动保存')
       if (this.archive()) this.say(`${member.name} 保存了画板复盘。`)
-      else throw new Error('暂无新的已完成笔画')
+      else throw new Error(`保存复盘需要至少 ${minimumReviewMarks} 笔已完成的笔画，且画板有新内容`)
     } else if (command.type === 'clear') {
       const mode = this.options.mode
       if (isMinigame(mode) && !bundledGamePlugins[mode].canClearBoard) {
@@ -626,11 +639,15 @@ export class Room {
       }
       if (this.minigame && key !== undefined) {
         this.boards.clearPrivate(id, key)
+        this.aiBoardRevision++
+        this.broadcastStates()
         return
       }
       if (id !== this.host && id !== this.artist) throw new Error('只有房主或当前画师可以清空画布')
       if (!this.guessGame) this.archive()
       this.boards.resetMain()
+      this.aiBoardRevision++
+      this.broadcastStates()
     } else if (command.type === 'begin' || command.type === 'points' || command.type === 'end'
       || command.type === 'cancel' || command.type === 'undo' || command.type === 'redo') {
       this.boards.apply(id, key, command)
@@ -657,6 +674,34 @@ export class Room {
     if (this.options.mode === 'together') return true
     if (this.options.mode === 'host') return id === this.host
     return this.phase === 'drawing' && id === this.artist
+  }
+
+  aiDrawingContext(id: string, socket: WebSocket): AiDrawingContext | undefined {
+    const member = this.members.get(id)
+    if (member?.socket !== socket || !member.online || socket.readyState !== socket.OPEN) return
+    return this.aiDrawingContextFor(member)
+  }
+
+  private aiDrawingContextFor(member: Member): AiDrawingContext | undefined {
+    if (!this.canDraw(member.id) || (this.deadline !== null && Date.now() >= this.deadline)) return
+    const board = this.minigame?.drawingBoard(member.id)
+    if (board === null) return
+    const game = this.minigame?.view(member.id)
+    if (game && game.task !== 'draw') return
+    return {
+      roundKey: JSON.stringify([this.aiBoardRevision, this.options.mode, this.phase, this.round, this.choiceSetId, this.deadline, game?.stepId]),
+      prompt: game ? game.prompt : this.phase === 'drawing' && member.id === this.artist ? this.word?.word : undefined,
+      board,
+    }
+  }
+
+  applyAiDrawing(id: string, socket: WebSocket, expected: AiDrawingContext, marks: Mark[]) {
+    const current = this.aiDrawingContext(id, socket)
+    if (!current || current.roundKey !== expected.roundKey || current.board !== expected.board || current.prompt !== expected.prompt) {
+      throw new Error('当前绘画任务已变化，请重新生成')
+    }
+    this.boards.appendCompleted(id, current.board, marks)
+    this.lastActivityAt = Date.now()
   }
 
   gameControlState(id: string, socket: WebSocket, gameId: string): RoomGamePluginView | undefined {
@@ -844,7 +889,7 @@ export class Room {
     this.recordMinigameStats(() => { settled = this.store.stats.games.finish(id, result.endedEarly, now) })
     try {
       this.store.minigameReplays.save(id, this.options.mode, this.options.title, participants.map(player => player.id),
-        result, now, this.store.serviceSettings().maxCloudReviews)
+        result, now)
       this.replayId = id
     } catch (error) {
       console.error('小游戏回放保存失败', error)
@@ -939,6 +984,7 @@ export class Room {
       if (!payload) {
         const prompt = this.phase === 'drawing' && !isArtist ? null : this.word?.word ?? null
         const minigame = this.minigame?.view(member.id) ?? this.guessGameView(member)
+        const aiContext = this.aiDrawingContextFor(member)
         const participants = this.minigame?.participants ?? this.guessGame?.participants
         if (minigame && this.replayId && participants?.some(player => player.id === member.id)) minigame.replayId = this.replayId
         const state: RoomState = {
@@ -958,6 +1004,7 @@ export class Room {
           deadline: this.deadline,
           prompt: this.minigame ? null : prompt,
           canDraw,
+          ...(aiContext ? { aiRoundKey: aiContext.roundKey, aiPrompt: aiContext.prompt } : {}),
           canModerate,
           voice,
           vote,
@@ -1634,8 +1681,9 @@ export class Room {
   private archive(answer: string | null = null, authorName?: string) {
     try {
       const completed = this.boards.completed()
+      if (completed.length < minimumReviewMarks) return false
       const signature = completed.map(mark => mark.id).join(',')
-      if (!signature || signature === this.lastArchived) return false
+      if (signature === this.lastArchived) return false
       const authorId = this.artist ?? this.host
       const author = this.members.get(authorId)?.name ?? authorName
       this.store.saveReview(this.options.title, answer, completed, this.members.keys(), {
@@ -1732,6 +1780,10 @@ export class Rooms {
       if (summary.visibility === 'public') result.push(summary)
     }
     return result
+  }
+
+  *guestAccountIds() {
+    for (const room of this.active.values()) yield* room.guestAccountIds()
   }
 
   tick(now: number) {

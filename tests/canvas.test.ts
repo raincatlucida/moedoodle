@@ -1500,6 +1500,47 @@ test('full workspace keeps normalized board positions and pans to edges at 100%'
   assert.deepEqual(painter.snapshot()[1].points[0].slice(0, 2), [0.0125, 0.0167])
 })
 
+test('local artwork appends as one edit and preserves earlier undo history and board limits', t => {
+  installDomEnv(t)
+  const stage = new MockElement('div')
+  const canvas = new MockCanvas()
+  stage.append(canvas)
+  const painter = new DrawingCanvas(canvas as unknown as HTMLCanvasElement, () => true)
+  painter.setLocal(true)
+  painter.setEnabled(true)
+  let changes = 0
+  canvas.addEventListener('boardchange', () => { changes++ })
+
+  const stroke = (id: string, points = 2): Mark => ({
+    id, owner: 'artist', complete: true, pen: { brush: 'round', color: '#292738', width: 3 },
+    points: Array.from({ length: points }, () => [0.5, 0.5, 1]),
+  })
+  const prior = stroke('prior')
+  const artwork = [stroke('outline'), stroke('color')]
+  painter.loadBoard([prior])
+  painter.appendCompleted(artwork)
+  assert.equal(changes, 2)
+  assert.deepEqual(painter.snapshot(), [prior, ...artwork])
+  painter.undo()
+  assert.deepEqual(painter.snapshot(), [prior])
+  painter.undo()
+  assert.deepEqual(painter.snapshot(), [])
+  painter.redo()
+  painter.redo()
+  assert.deepEqual(painter.snapshot(), [prior, ...artwork])
+
+  painter.undo()
+  const beforeRefused = changes
+  assert.throws(() => painter.appendCompleted(Array.from({ length: 8 }, (_, i) => stroke(`large-${i}`, 2048))), /剩余空间不足/)
+  assert.throws(() => painter.appendCompleted(Array.from({ length: 600 }, (_, i) => stroke(`many-${i}`))), /剩余空间不足/)
+  assert.equal(changes, beforeRefused)
+  assert.deepEqual(painter.snapshot(), [prior])
+  assert.equal(painter.canRedo(), true)
+  painter.appendCompleted([stroke('replacement')])
+  assert.equal(painter.canRedo(), false)
+  assert.deepEqual(painter.snapshot().map(mark => mark.id), ['prior', 'replacement'])
+})
+
 test('Feature #18 & #10: GPU transform zoom/pan avoids per-frame redraws, maps zoomed coords accurately, and loadBoard/undo/redo work', t => {
   const env = installDomEnv(t)
   const stage = new MockElement('div')
@@ -1780,11 +1821,12 @@ test('Feature #8 & #12: replay supports profile/leaderboard origins, submit guar
     'replay-pdf', 'replay-png', 'replay-remix', 'replay-like', 'replay-author', 'replay-tags',
     'replay-progress', 'replay-speed', 'replay-grid', 'round-status', 'room-mode',
     'round-overlay', 'board-dock', 'replay-controls', 'room-sidebar', 'studio-grid', 'leave',
-    'review-more', 'review-source', 'review-search', 'review-clear', 'review-retry', 'review-list', 'review-count', 'feedback',
+    'review-more', 'review-source', 'review-search', 'review-period', 'review-favorites', 'review-favorites-field',
+    'review-clear', 'review-retry', 'review-list', 'review-count', 'feedback',
   ]
   for (const id of ids) {
-    const tag = id === 'replay-round' || id === 'replay-speed' || id === 'review-source' ? 'select'
-      : id === 'replay-progress' || id === 'review-search' ? 'input'
+    const tag = id === 'replay-round' || id === 'replay-speed' || id === 'review-source' || id === 'review-period' ? 'select'
+      : id === 'replay-progress' || id === 'review-search' || id === 'review-favorites' ? 'input'
       : 'button'
     const el = new MockElement(tag)
     el.id = id
@@ -1801,15 +1843,20 @@ test('Feature #8 & #12: replay supports profile/leaderboard origins, submit guar
   let likeStatus = 401
   const historyRequests: URLSearchParams[] = []
   let historyPageStatus = 503
+  let favorited = false
 
   Object.defineProperty(globalThis, 'fetch', {
     configurable: true,
-    value: async (url: string) => {
+    value: async (url: string, request?: RequestInit) => {
       if (url.startsWith('/api/reviews?')) {
         const query = new URL(url, 'http://localhost').searchParams
         historyRequests.push(query)
-        if (query.has('before') && historyPageStatus === 503) return Response.json({ error: '暂时不可用' }, { status: 503 })
-        const appended = query.has('before')
+        if (favorited) return Response.json({
+          reviews: [{ id: 42, title: '云端较早', answer: '彩虹', createdAt: 1500, featured: 0, favorite: true }],
+          total: 1, hasMore: false,
+        })
+        if (query.has('offset') && historyPageStatus === 503) return Response.json({ error: '暂时不可用' }, { status: 503 })
+        const appended = query.has('offset')
         return Response.json({
           reviews: [appended
             ? { id: 42, title: '云端较早', answer: '彩虹', createdAt: 1500, featured: 0 }
@@ -1817,6 +1864,11 @@ test('Feature #8 & #12: replay supports profile/leaderboard origins, submit guar
           total: 2,
           hasMore: !appended,
         })
+      }
+      if (url === '/api/reviews/42/favorite') {
+        assert.equal(request?.method, 'PATCH')
+        favorited = JSON.parse(String(request.body)).favorite
+        return Response.json({ favorite: favorited })
       }
       if (url === '/api/reviews/42/like') {
         if (likeStatus === 401) {
@@ -1930,13 +1982,13 @@ test('Feature #8 & #12: replay supports profile/leaderboard origins, submit guar
     records: [
       {
         answer: '第一题',
-        marks: [{
-          id: '00000000-0000-4000-8000-000000000501',
+        marks: Array.from({ length: 5 }, (_, index) => ({
+          id: `00000000-0000-4000-8000-00000000051${index}`,
           owner: '',
           pen: { brush: 'fill', color: '#379355', width: 1, opacity: 1 },
-          points: [[0.5, 0.5, 1]],
+          points: [[0.5, 0.5, 1]] as [number, number, number][],
           complete: true,
-        }],
+        })),
       },
       {
         answer: '第二题',
@@ -1955,7 +2007,7 @@ test('Feature #8 & #12: replay supports profile/leaderboard origins, submit guar
   assert.equal(env.elements.get('replay-author')!.hidden, true)
   env.elements.get('replay-submit')!.click()
   await Promise.resolve()
-  assert.equal(submittedPayload?.marks.length, 1)
+  assert.equal(submittedPayload?.marks.length, 5)
   const firstThumb = env.elements.get('replay-grid')!.children[0].children[0] as MockCanvas
   assert.equal(firstThumb.ctxOptionsHistory[0]?.willReadFrequently, true)
   // Fill mark in round 1 must paint green (#379355), not stay blank white!
@@ -2046,20 +2098,32 @@ test('Feature #8 & #12: replay supports profile/leaderboard origins, submit guar
   await replay.loadReviews()
   assert.equal(historyRequests[0].get('q'), '彩虹')
   assert.equal(historyRequests[0].get('searchFields'), 'title-answer')
+  assert.equal(historyRequests[0].get('history'), '1')
   assert.deepEqual(titles(), ['云端较新', '较早的多轮练习'])
   await replay.loadReviews(false)
-  assert.equal(historyRequests[1].get('before'), '43')
+  assert.equal(historyRequests[1].get('offset'), '1')
   assert.equal(env.elements.get('review-retry')!.hidden, false)
   assert.deepEqual(titles(), ['云端较新', '较早的多轮练习'])
   historyPageStatus = 200
   env.elements.get('review-retry')!.click()
   await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(historyRequests[2].get('q'), '彩虹')
-  assert.equal(historyRequests[2].get('before'), '43')
+  assert.equal(historyRequests[2].get('offset'), '1')
   assert.deepEqual(titles(), ['云端较新', '云端较早', '较早的多轮练习'])
   assert.equal(env.elements.get('review-retry')!.hidden, true)
   assert.equal(env.elements.get('review-more')!.hidden, true)
   assert.equal(env.elements.get('review-count')!.textContent, '已加载 3 / 3')
+  const olderCloudActions = env.elements.get('review-list')!.children[1].children[1].children
+  olderCloudActions.find(action => action.textContent === '收藏并置顶')!.click()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(favorited, true)
+  assert.deepEqual(titles(), ['云端较早', '较早的多轮练习'])
+  env.elements.get('review-favorites')!.checked = true
+  env.elements.get('review-period')!.value = 'month'
+  await replay.loadReviews()
+  assert.equal(historyRequests.at(-1)?.get('favorite'), 'only')
+  assert.equal(historyRequests.at(-1)?.get('period'), 'month')
+  assert.deepEqual(titles(), ['云端较早'])
 })
 
 // ---------------------------------------------------------------------------

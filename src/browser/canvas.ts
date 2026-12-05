@@ -1,4 +1,5 @@
 import type { BoardCommand, BoardEvent } from '../shared/board.js'
+import { draftMarkLimit, draftPointLimit } from '../shared/drafts.js'
 import type { Mark, Pen, Point } from '../shared/protocol.js'
 import type { DrawingStroke } from '../shared/stats.js'
 import { DARK_PAPER, downloadMarksPng, LIGHT_PAPER, renderBoardMark } from './board-render.js'
@@ -56,6 +57,7 @@ interface Pan {
 type LocalUndoEntry =
   | { type: 'mark'; mark: Mark }
   | { type: 'clear'; marks: Mark[] }
+  | { type: 'append'; marks: Mark[] }
   | { type: 'board'; before: Mark[]; after: Mark[] }
 
 function makeCanvas(scale = renderScale) {
@@ -490,6 +492,28 @@ export class DrawingCanvas {
     this.canvas.dispatchEvent(new CustomEvent('boardchange'))
   }
 
+  appendCompleted(marks: Mark[]) {
+    if (!this.enabled || !this.local) throw new Error('当前画板不可编辑')
+    if (!marks.length || marks.some(mark => !mark.complete || !mark.points.length || mark.points.length > maxPoints)) {
+      throw new Error('画作没有可用笔迹')
+    }
+    this.finishActiveStroke()
+    const totalPoints = marks.reduce((total, mark) => total + mark.points.length, 0)
+      + [...this.marks.values()].reduce((total, mark) => total + mark.points.length, 0)
+    if (this.marks.size + marks.length > draftMarkLimit || totalPoints > draftPointLimit) {
+      throw new Error('画板剩余空间不足，无法放入完整画作')
+    }
+    if (new Set(marks.map(mark => mark.id)).size !== marks.length || marks.some(mark => this.marks.has(mark.id))) {
+      throw new Error('画作含有重复笔迹，请重新生成')
+    }
+    const added = structuredClone(marks)
+    for (const mark of added) this.marks.set(mark.id, mark)
+    this.localUndo.push({ type: 'append', marks: added })
+    this.localRedo.length = 0
+    this.schedule()
+    this.canvas.dispatchEvent(new CustomEvent('boardchange'))
+  }
+
   clear() {
     if (!this.enabled) return
     this.finishGesture(true)
@@ -516,6 +540,8 @@ export class DrawingCanvas {
     if (!entry) return
     if (entry.type === 'clear') {
       for (const mark of entry.marks) this.marks.set(mark.id, structuredClone(mark))
+    } else if (entry.type === 'append') {
+      for (const mark of entry.marks) this.marks.delete(mark.id)
     } else if (entry.type === 'board') {
       this.marks.clear()
       for (const mark of entry.before) this.marks.set(mark.id, structuredClone(mark))
@@ -523,7 +549,7 @@ export class DrawingCanvas {
       this.marks.delete(entry.mark.id)
     }
     this.localRedo.push(entry)
-    this.invalidateSettled(entry.type === 'mark' ? this.marks.size : 0)
+    this.invalidateSettled(entry.type === 'mark' || entry.type === 'append' ? this.marks.size : 0)
     this.schedule()
     this.canvas.dispatchEvent(new CustomEvent('boardchange'))
   }
@@ -539,6 +565,8 @@ export class DrawingCanvas {
     if (entry.type === 'clear') {
       this.marks.clear()
       this.invalidateSettled()
+    } else if (entry.type === 'append') {
+      for (const mark of entry.marks) this.marks.set(mark.id, structuredClone(mark))
     } else if (entry.type === 'board') {
       this.marks.clear()
       for (const mark of entry.after) this.marks.set(mark.id, structuredClone(mark))

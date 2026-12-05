@@ -89,13 +89,14 @@ export type RoomGamePluginCommand = z.infer<(typeof roomGamePluginCommands)[numb
 
 export const commandSchema = z.discriminatedUnion('type', [
   ...roomGamePluginCommands,
-  z.object({ type: z.literal('join'), room: z.string().regex(/^[A-Z2-9]{6}$/), password: z.string().max(64).default('') }),
+  z.object({ type: z.literal('join'), room: z.string().regex(/^[A-Z2-9]{6}$/), password: z.string().max(64).default(''), resume: identifier.optional() }),
   z.object({ type: z.literal('begin'), id: identifier, pen: penSchema, point: pointSchema }),
   z.object({ type: z.literal('points'), id: identifier, points: z.array(pointSchema).min(1).max(64) }),
   z.object({ type: z.literal('end'), id: identifier }),
   z.object({ type: z.literal('cancel'), id: identifier }),
   z.object({ type: z.literal('undo') }),
   z.object({ type: z.literal('redo') }),
+  z.object({ type: z.literal('ai-apply'), previewId: identifier }),
   z.object({ type: z.literal('clear') }),
   z.object({ type: z.enum(['start', 'hint', 'flower', 'leave', 'save', 'toggle-host-draw']) }),
   z.object({ type: z.literal('choose'), index: z.number().int().min(0).max(3), choiceSetId: z.number().int().positive().optional() }),
@@ -112,7 +113,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('host-kick'), target: identifier }),
   z.object({ type: z.literal('host-round-action'), action: roundActionSchema }),
   roomWordbank.extend({ type: z.literal('wordbank') }),
-  z.object({ type: z.literal('voice-join') }),
+  z.object({ type: z.literal('voice-join'), muted: z.boolean().optional() }),
   z.object({ type: z.literal('voice-leave') }),
   z.object({ type: z.literal('voice-mute'), muted: z.boolean() }),
   z.object({ type: z.literal('voice-speaking'), speaking: z.boolean() }),
@@ -139,14 +140,18 @@ export const profileUpdateSchema = z.object({
   showOnline: z.boolean().optional(),
 })
 
-export const reviewSubmitSchema = z.object({
+export const reviewPostFields = z.object({
   title: z.string().trim().min(1).max(40),
   reason: z.string().trim().min(1).max(200),
+  body: z.string().trim().max(2000).optional(),
   answer: z.string().trim().min(1).max(30).nullable().default(null),
-  marks: completedMarks.refine(items => new Set(items.map(item => item.id)).size === items.length),
   tags: z.array(galleryTagSchema).max(5).default([]),
-  mode: z.enum(['solo', 'multiplayer', 'guess', 'together', 'host', ...minigameModes]).default('solo'),
   activityId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+})
+
+export const reviewSubmitSchema = reviewPostFields.extend({
+  marks: completedMarks.refine(items => new Set(items.map(item => item.id)).size === items.length),
+  mode: z.enum(['solo', 'multiplayer', 'guess', 'together', 'host', ...minigameModes]).default('solo'),
 })
 
 const adminNumericId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)

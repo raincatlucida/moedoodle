@@ -1,31 +1,38 @@
-.voice-transmission {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 6px;
-  min-inline-size: 0;
-  font-size: .74rem;
-}
-
-.voice-transmission select {
-  inline-size: auto;
-  max-inline-size: 100%;
-  min-block-size: 30px;
-  padding: 2px 4px;
-  font-size: inherit;
-}
-
-#voice-hold {
-  min-block-size: 30px;
+.voice-controls .voice-mode-button,
+.chat-island-panel.is-compact .voice-controls .voice-mode-button {
+  display: inline-grid;
+  place-items: center;
+  inline-size: 42px;
+  min-block-size: 42px;
+  padding: 0;
+  border-radius: 50%;
+  font-size: 1.1rem;
   touch-action: none;
   user-select: none;
 }
 
-#voice-hold[aria-pressed="true"] {
+.voice-mode-button.is-transmitting {
   color: var(--on-accent);
   background: var(--accent-fill);
 }
 
+.voice-options summary {
+  display: grid;
+  place-items: center;
+  min-inline-size: 32px;
+  min-block-size: 32px;
+  border-radius: 50%;
+  list-style: none;
+  cursor: pointer;
+}
+
+.voice-options summary::-webkit-details-marker { display: none; }
+.voice-options[open] { display: flex; align-items: center; gap: 4px; }
+.voice-level-row { gap: 12px; flex-wrap: wrap; }
+.voice-level-row meter { flex: 1; min-inline-size: 100px; }
+
 @media (pointer: coarse) {
-  .voice-transmission select, #voice-hold { min-block-size: 44px; }
+  .voice-controls .voice-mode-button,
+  .chat-island-panel.is-compact .voice-controls .voice-mode-button,
+  .voice-options summary { min-block-size: 44px; min-inline-size: 44px; }
 }

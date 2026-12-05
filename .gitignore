@@ -3,6 +3,8 @@
 *.iml
 *.log
 .env
+*.ai-key
+*.ai-key.*
 /node_modules/
 /dist/
 /data/

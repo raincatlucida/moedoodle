@@ -3,6 +3,7 @@ import { unlinkSync } from 'node:fs'
 import { describe, test } from 'node:test'
 import {
   createClient,
+  expireHistory,
   fetchServedSite,
   makeLargeMarks,
   makeMarks,
@@ -27,13 +28,10 @@ const LOCAL_BOARDS_MOD = '../../src/browser/local-boards.js'
 const DRAWING_TOOLS_MOD = '../../src/browser/drawing-tools.js'
 
 describe('Tier 4 — Real-World Application Scenarios', () => {
-  test('Scenario 1: Artist Onboarding -> Profile & Brush Setup -> >16KB Submit -> Pending Survival Across Solo Auto-Saves -> Withdraw & Re-submit', async t => {
+  test('Scenario 1: Artist Onboarding -> Profile & Brush Setup -> >16KB Submit -> Pending Survival Across History Expiry -> Withdraw & Re-submit', async t => {
     const env = await startE2EHost({}, t)
     const admin = createClient(env.origin)
     await admin.setupAdmin('s1_admin', 'AdminPass123!')
-    await admin.post('/api/admin/settings', {
-      maxRooms: 50, maxCloudReviews: 50, maxSoloCloudReviews: 2, maxLocalReviews: 10, showRooms: true, showFeatured: true,
-    })
 
     const artist = createClient(env.origin)
     const user = await artist.register('s1_artist', 'Password123!', '新人画师')
@@ -65,10 +63,11 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
     })
     assert.equal(firstSub.status, 201)
 
-    // 5 solo auto-saves exceed maxSoloCloudReviews=2, pending submission must survive
+    // The older pending work survives expiry while recent solo saves accumulate.
     for (let i = 1; i <= 5; i++) {
-      assert.equal((await artist.post('/api/reviews', { title: `练习_${i}`, answer: '草稿', marks: makeMarks(1) })).status, 201)
+      assert.equal((await artist.post('/api/reviews', { title: `练习_${i}`, answer: '草稿', marks: makeMarks(5) })).status, 201)
     }
+    await expireHistory(env, admin, [firstSub.data.review.id])
     assert.equal((await artist.get(`/api/reviews/${firstSub.data.review.id}`)).status, 200)
 
     // Withdraw via mine=1 + DELETE, then re-submit refined work
@@ -180,7 +179,7 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
       title: '猜画精彩回合',
       reason: '神来之笔',
       answer,
-      marks: makeMarks(2),
+      marks: makeMarks(5),
       mode: 'guess',
       tags: ['日常'],
     })
@@ -205,7 +204,7 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
     const u = await artist.register('s3_artist', 'Password123!', '投稿作者')
 
     const v1 = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '初版投稿', reason: '请审阅', answer: '帆船', marks: makeMarks(1), tags: ['风景'],
+      title: '初版投稿', reason: '请审阅', answer: '帆船', marks: makeMarks(5), tags: ['风景'],
     })
     assert.equal(v1.status, 201)
 
@@ -219,7 +218,7 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
 
     // Author updates & resubmits, admin features it
     const v2 = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '精修风景画', reason: '已完善细节', answer: '帆船', marks: makeMarks(3, { includeCrayon: true, includeFill: true }), tags: ['风景'],
+      title: '精修风景画', reason: '已完善细节', answer: '帆船', marks: makeMarks(5, { includeCrayon: true, includeFill: true }), tags: ['风景'],
     })
     assert.equal((await admin.post('/api/admin/action', { type: 'feature', id: v2.data.review.id, enabled: true })).status, 200)
 
@@ -241,7 +240,7 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
     const remixer = createClient(env.origin)
     await remixer.register('s4_remixer', 'Password123!', '临摹画师')
 
-    const origMarks = makeMarks(3, { includeCrayon: true, includeFill: true })
+    const origMarks = makeMarks(5, { includeCrayon: true, includeFill: true })
     const sub = await orig.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
       title: '临摹范本', reason: '欢迎临摹', answer: '灯塔', marks: origMarks, tags: ['风景'],
     })
@@ -253,7 +252,7 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
     const targetId = found.data.reviews[0].id
     const detail = await remixer.get<{ review: ReviewDetailDto }>(`/api/reviews/${targetId}?view=1`)
     assert.equal(detail.data.review.authorId, uOrig.id)
-    assert.equal(detail.data.review.marks.length, 3)
+    assert.equal(detail.data.review.marks.length, origMarks.length)
     const likeRes = await remixer.post<{ likes: number; liked: boolean }>(`/api/reviews/${targetId}/like`, {})
     assert.equal(likeRes.data.liked, true)
 
@@ -308,7 +307,7 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
       canvas.dispatchEvent(envShim.createPointerEvent('pointerup', { pointerType: 'touch', pointerId: 1, clientX: 220, clientY: 180 }))
 
       const snap = dc.snapshot() as MarkDto[]
-      assert.equal(snap.length, 4)
+      assert.equal(snap.length, origMarks.length + 1)
       boardsMod.exportBoard(snap)
       const jsonBlob = envShim.metrics.exportedBlobs.at(-1)!.blob
       return await boardsMod.importBoard(new File([await jsonBlob.text()], 'remix.json', { type: 'application/json' }))
@@ -337,7 +336,7 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
 
     // New work gets authorId
     const newWork = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '新版联动画作', reason: '精选', answer: '飞鸟', marks: makeMarks(1), tags: ['动漫'],
+      title: '新版联动画作', reason: '精选', answer: '飞鸟', marks: makeMarks(5), tags: ['动漫'],
     })
     await admin.post('/api/admin/action', { type: 'feature', id: newWork.data.review.id, enabled: true })
 
@@ -377,7 +376,7 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
           title: `${prefix}_${i}`,
           reason: '画廊测试',
           answer: prefix,
-          marks: makeMarks(1),
+          marks: makeMarks(5),
           tags: [tag],
         })
         assert.equal(res.status, 201)
@@ -426,7 +425,7 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
     const mUser = await member.register('s7_member', 'Password123!', '违规观察户')
 
     const sub = await member.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '待审画作Z', reason: '测试治理', answer: null, marks: makeMarks(1),
+      title: '待审画作Z', reason: '测试治理', answer: null, marks: makeMarks(5),
     })
 
     // Ban & Unban
@@ -494,7 +493,7 @@ describe('Tier 4 — Real-World Application Scenarios', () => {
       'replay-png', 'replay-remix', 'replay-like', 'replay-author', 'replay-tags', 'replay-submit',
       'gallery-search', 'gallery-load-more', 'gallery-retry', 'profile-works', 'profile-works-status',
       'review-search', 'author-dialog', 'rooms-pagination', 'join-rooms-pagination',
-      'voice-bar', 'voice-join', 'voice-mute', 'voice-leave', 'voice-members', 'voice-status',
+      'voice-bar', 'voice-mode-button', 'voice-options', 'voice-leave', 'voice-members', 'voice-status',
     ]) {
       assert(bundle.html.includes(`id="${id}"`), `missing #${id} in served HTML`)
     }

@@ -45,7 +45,7 @@ export class AiPluginStore {
     return row && { ...summary(row), revision: row.revision === null ? null : String(row.revision) }
   }
 
-  install(actor: string, manifest: AiPluginManifest, { provider, style }: AiPluginConfig, replace = false): AiPluginSummary[] {
+  install(actor: string, manifest: AiPluginManifest, { provider, style }: AiPluginConfig, replace = false, onInstalled?: () => void): AiPluginSummary[] {
     this.transact(() => {
       const existing = this.db.prepare('SELECT manifest FROM ai_plugins WHERE id = ?').get(manifest.id)
       if (replace && !existing) throw new PluginError(404, 'plugin_missing', '没有可升级的同 ID AI 插件')
@@ -65,6 +65,7 @@ export class AiPluginStore {
           enabled = CASE WHEN ai_plugins.provider = excluded.provider THEN ai_plugins.enabled ELSE 0 END
       `).run(manifest.id, JSON.stringify(manifest), provider, style, randomUUID())
       this.audit(actor, replace ? 'ai-plugin-upgrade' : 'ai-plugin-install', manifest.id)
+      onInstalled?.()
     })
     return this.catalog(false)
   }

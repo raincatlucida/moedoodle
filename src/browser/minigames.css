@@ -66,6 +66,15 @@ button.minigame-entry {
 }
 .chat-island.expand-upward .minigame-controls { top: auto; bottom: calc(100% + var(--chat-gap)); }
 #studio.is-immersive .minigame-controls { left: 0; transform: none; }
+.chat-island-panel > .minigame-controls {
+  position: static;
+  flex: 0 0 auto;
+  width: 100%;
+  max-height: 160px;
+  transform: none;
+  box-shadow: none;
+  margin-block-end: 4px;
+}
 
 .minigame-actions, .minigame-choices, .minigame-guess-form {
   display: flex;

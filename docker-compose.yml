@@ -13,6 +13,7 @@ services:
       DB_PATH: "${COMPOSE_DB_PATH:-/app/data/moewdoodle-web.sqlite}"
       MOEW_AI_OPENAI_KEY: "${MOEW_AI_OPENAI_KEY:-}"
       MOEW_AI_OPENAI_MODEL: "${MOEW_AI_OPENAI_MODEL:-}"
+      MOEW_AI_PERSONAL_MASTER_KEY: "${MOEW_AI_PERSONAL_MASTER_KEY:-}"
     volumes:
       - web_data:/app/data
     restart: unless-stopped

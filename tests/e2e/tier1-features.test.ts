@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { paginateRooms } from '../../src/browser/main.js'
 import {
   createClient,
+  expireHistory,
   fetchServedSite,
   makeLargeMarks,
   makeMarks,
@@ -61,7 +62,7 @@ describe('Tier 1 — Feature 1: /api/reviews/submit >16KB, rate limit, mode & au
         title: `模式_${mode}`,
         reason: `来自_${mode}`,
         answer: null,
-        marks: makeMarks(2),
+        marks: makeMarks(5),
         mode,
       })
       assert.equal(sub.status, 201, `submit failed for mode=${mode}: ${sub.text}`)
@@ -79,7 +80,7 @@ describe('Tier 1 — Feature 1: /api/reviews/submit >16KB, rate limit, mode & au
       title: '默认单人投稿',
       reason: '日常练习',
       answer: '苹果',
-      marks: makeMarks(2),
+      marks: makeMarks(5),
     })
     assert.equal(sub.status, 201)
     assert.equal(sub.data.review.mode, 'solo')
@@ -92,7 +93,7 @@ describe('Tier 1 — Feature 1: /api/reviews/submit >16KB, rate limit, mode & au
       title: '作者绑定画作',
       reason: '核验authorId',
       answer: '太阳',
-      marks: makeMarks(2),
+      marks: makeMarks(5),
     })
     assert.equal(sub.status, 201)
     assert.equal(sub.data.review.authorId, user.id)
@@ -109,19 +110,19 @@ describe('Tier 1 — Feature 1: /api/reviews/submit >16KB, rate limit, mode & au
         title: `高频_${i}`,
         reason: '测试限流',
         answer: null,
-        marks: makeMarks(1),
+        marks: makeMarks(5),
       })
       assert.equal(res.status, 201, `submission #${i} of 15 should succeed, got ${res.status}: ${res.text}`)
     }
   })
 })
 
-describe('Tier 1 — Feature 2: trimReviews retains pending submitted = 1 across solo auto-saves', () => {
+describe('Tier 1 — Feature 2: history retention protects pending and featured works', () => {
   let env: E2EHost
   before(async () => { env = await startE2EHost() })
   after(async () => { await env.close() })
 
-  test('F2.1 solo auto-saves past maxSoloCloudReviews do not evict submitted=1 works', async () => {
+  test('F2.1 ordinary saves keep recent history and preserve expired pending works', async () => {
     const admin = createClient(env.origin)
     await admin.setupAdmin('f2_admin', 'AdminPass123!', '管理员')
     const setRes = await admin.post('/api/admin/settings', {
@@ -140,7 +141,7 @@ describe('Tier 1 — Feature 2: trimReviews retains pending submitted = 1 across
       title: '待审画作A',
       reason: '求精选',
       answer: '草莓',
-      marks: makeMarks(2),
+      marks: makeMarks(5),
       mode: 'solo',
     })
     assert.equal(sub1.status, 201)
@@ -149,17 +150,20 @@ describe('Tier 1 — Feature 2: trimReviews retains pending submitted = 1 across
       const auto = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews', {
         title: `练习自动存档_${i}`,
         answer: '苹果',
-        marks: makeMarks(1),
+        marks: makeMarks(5),
       })
       assert.equal(auto.status, 201)
     }
 
+    await expireHistory(env, admin, [sub1.data.review.id])
     const checkPending = await artist.get<{ review: ReviewDetailDto }>(`/api/reviews/${sub1.data.review.id}`)
-    assert.equal(checkPending.status, 200, 'pending submission should NOT be evicted by solo auto-saves')
+    assert.equal(checkPending.status, 200, 'pending submission survives history expiry')
     assert.equal(checkPending.data.review.title, '待审画作A')
+    const recent = await artist.get<{ reviews: ReviewSummaryDto[] }>('/api/reviews?mine=1&status=saved')
+    assert.equal(recent.data.reviews.length, 6)
   })
 
-  test('F2.2 lowering maxSoloCloudReviews via admin settings preserves submitted=1 works', async () => {
+  test('F2.2 shortening history retention via admin settings preserves pending works', async () => {
     const admin = createClient(env.origin)
     await admin.login('f2_admin', 'AdminPass123!')
     const artist = createClient(env.origin)
@@ -169,27 +173,21 @@ describe('Tier 1 — Feature 2: trimReviews retains pending submitted = 1 across
       title: '调低上限后仍保留',
       reason: '待审核',
       answer: '月亮',
-      marks: makeMarks(2),
+      marks: makeMarks(5),
       mode: 'solo',
     })
     assert.equal(sub.status, 201)
 
-    const update = await admin.post('/api/admin/settings', {
-      maxRooms: 50,
-      maxCloudReviews: 100,
-      maxSoloCloudReviews: 1,
-      maxLocalReviews: 20,
-      showRooms: true,
-      showFeatured: true,
-    })
-    assert.equal(update.status, 200)
+    await expireHistory(env, admin, [sub.data.review.id])
 
     const check = await artist.get<{ review: ReviewDetailDto }>(`/api/reviews/${sub.data.review.id}`)
     assert.equal(check.status, 200)
     assert.equal(check.data.review.submitted, 1)
   })
 
-  test('F2.3 unsubmitted solo auto-saves above maxSoloCloudReviews are still trimmed', async () => {
+  test('F2.3 expired ordinary saves are removed while recent saves remain', async () => {
+    const admin = createClient(env.origin)
+    await admin.login('f2_admin', 'AdminPass123!')
     const artist = createClient(env.origin)
     await artist.register('f2_trimmer', 'Password123!', '自动清理测试')
     const savedIds: number[] = []
@@ -197,19 +195,20 @@ describe('Tier 1 — Feature 2: trimReviews retains pending submitted = 1 across
       const auto = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews', {
         title: `未投稿存档_${i}`,
         answer: null,
-        marks: makeMarks(1),
+        marks: makeMarks(5),
       })
       assert.equal(auto.status, 201)
       savedIds.push(auto.data.review.id)
     }
 
+    await expireHistory(env, admin, [savedIds[0]])
     const oldest = await artist.get(`/api/reviews/${savedIds[0]}`)
-    assert.equal(oldest.status, 404, 'oldest unsubmitted solo auto-save should be trimmed when maxSoloCloudReviews=1')
+    assert.equal(oldest.status, 404, 'expired unsubmitted solo save should be removed')
     const newest = await artist.get(`/api/reviews/${savedIds[3]}`)
     assert.equal(newest.status, 200)
   })
 
-  test('F2.4 featured solo works also survive solo auto-save trimming', async () => {
+  test('F2.4 featured solo works also survive history expiry', async () => {
     const admin = createClient(env.origin)
     await admin.login('f2_admin', 'AdminPass123!')
     const artist = createClient(env.origin)
@@ -219,21 +218,24 @@ describe('Tier 1 — Feature 2: trimReviews retains pending submitted = 1 across
       title: '已精选单人画作',
       reason: '精品',
       answer: '雪山',
-      marks: makeMarks(2),
+      marks: makeMarks(5),
     })
     assert.equal(sub.status, 201)
     const feat = await admin.post('/api/admin/action', { type: 'feature', id: sub.data.review.id, enabled: true })
     assert.equal(feat.status, 200)
 
     for (let i = 0; i < 3; i++) {
-      await artist.post('/api/reviews', { title: `后续存档_${i}`, answer: null, marks: makeMarks(1) })
+      await artist.post('/api/reviews', { title: `后续存档_${i}`, answer: null, marks: makeMarks(5) })
     }
+    await expireHistory(env, admin, [sub.data.review.id])
     const check = await artist.get<{ review: ReviewDetailDto }>(`/api/reviews/${sub.data.review.id}`)
     assert.equal(check.status, 200)
     assert.equal(check.data.review.featured, 1)
   })
 
-  test('F2.5 multiple pending submissions from different users all survive trimming', async () => {
+  test('F2.5 multiple pending submissions from different users survive history expiry', async () => {
+    const admin = createClient(env.origin)
+    await admin.login('f2_admin', 'AdminPass123!')
     const u1 = createClient(env.origin)
     const u2 = createClient(env.origin)
     await u1.register('f2_u1', 'Password123!', '用户一')
@@ -243,20 +245,21 @@ describe('Tier 1 — Feature 2: trimReviews retains pending submitted = 1 across
       title: '用户一投稿',
       reason: '测试',
       answer: null,
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     const s2 = await u2.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
       title: '用户二投稿',
       reason: '测试',
       answer: null,
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     assert.equal(s1.status, 201)
     assert.equal(s2.status, 201)
 
-    await u1.post('/api/reviews', { title: 'u1_autosave_a', answer: null, marks: makeMarks(1) })
-    await u2.post('/api/reviews', { title: 'u2_autosave_b', answer: null, marks: makeMarks(1) })
+    await u1.post('/api/reviews', { title: 'u1_autosave_a', answer: null, marks: makeMarks(5) })
+    await u2.post('/api/reviews', { title: 'u2_autosave_b', answer: null, marks: makeMarks(5) })
 
+    await expireHistory(env, admin, [s1.data.review.id, s2.data.review.id])
     assert.equal((await u1.get(`/api/reviews/${s1.data.review.id}`)).status, 200)
     assert.equal((await u2.get(`/api/reviews/${s2.data.review.id}`)).status, 200)
   })
@@ -295,7 +298,7 @@ describe('Tier 1 — Feature 3: web_reviews.authorId migration & GET /api/review
       title: '详情元数据画作',
       reason: '测试详情',
       answer: '樱桃',
-      marks: makeMarks(2),
+      marks: makeMarks(5),
       tags: ['水果', '日常'],
     })
     assert.equal(sub.status, 201)
@@ -322,7 +325,7 @@ describe('Tier 1 — Feature 3: web_reviews.authorId migration & GET /api/review
       title: '浏览计数画作',
       reason: '测试浏览',
       answer: null,
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     await admin.post('/api/admin/action', { type: 'feature', id: sub.data.review.id, enabled: true })
 
@@ -347,7 +350,7 @@ describe('Tier 1 — Feature 3: web_reviews.authorId migration & GET /api/review
       title: '点赞详情联动',
       reason: '测试',
       answer: null,
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     const id = sub.data.review.id
     await admin.post('/api/admin/action', { type: 'feature', id, enabled: true })
@@ -374,7 +377,7 @@ describe('Tier 1 — Feature 3: web_reviews.authorId migration & GET /api/review
       title: '重启持久化',
       reason: '测试',
       answer: null,
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     assert.equal(sub.status, 201)
 
@@ -409,7 +412,7 @@ describe('Tier 1 — Feature 4: Gallery SQL filtering (tag, q, authorId) & pagin
         title: `樱花作品_${i}`,
         reason: '测试筛选',
         answer: i % 2 === 0 ? '花瓣' : '风铃',
-        marks: makeMarks(1),
+        marks: makeMarks(5),
         tags: [i <= 10 ? '动漫' : '风景'],
       })
       assert.equal(s.status, 201)
@@ -420,7 +423,7 @@ describe('Tier 1 — Feature 4: Gallery SQL filtering (tag, q, authorId) & pagin
         title: `果园素描_${i}`,
         reason: '测试筛选',
         answer: '柠檬',
-        marks: makeMarks(1),
+        marks: makeMarks(5),
         tags: ['水果'],
       })
       assert.equal(s.status, 201)
@@ -547,19 +550,19 @@ describe('Tier 1 — Feature 5: Creator works GET /api/reviews?mine=1 & DELETE /
     const saved = await alice.post<{ review: ReviewSummaryDto }>('/api/reviews', {
       title: '云端草稿',
       answer: '云朵',
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     const pending = await alice.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
       title: '待审画作',
       reason: '等待精选',
       answer: '小猫',
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     const featured = await alice.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
       title: '精选画作',
       reason: '推荐上墙',
       answer: '星星',
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     await admin.post('/api/admin/action', { type: 'feature', id: featured.data.review.id, enabled: true })
 
@@ -590,7 +593,7 @@ describe('Tier 1 — Feature 5: Creator works GET /api/reviews?mine=1 & DELETE /
       title: '撤回测试画作',
       reason: '待撤回',
       answer: null,
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     assert.equal(sub.status, 201)
 
@@ -606,7 +609,7 @@ describe('Tier 1 — Feature 5: Creator works GET /api/reviews?mine=1 & DELETE /
     const auto = await alice.post<{ review: ReviewSummaryDto }>('/api/reviews', {
       title: '待删草稿',
       answer: null,
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     assert.equal(auto.status, 201)
     const del = await alice.del(`/api/reviews/${auto.data.review.id}`)
@@ -729,7 +732,7 @@ describe('Tier 1 — Feature 6: Profile social loop (website, rename sync, /api/
       title: '个人展示代表作',
       reason: '精选展示',
       answer: '月亮',
-      marks: makeMarks(2),
+      marks: makeMarks(5),
       tags: ['风景'],
     })
     await admin.post('/api/admin/action', { type: 'feature', id: sub.data.review.id, enabled: true })
@@ -825,13 +828,13 @@ describe('Tier 1 — Feature 7: Admin observability (audit, matches, reviews fil
       title: '待审风景画',
       reason: '山水不错',
       answer: '高山',
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     const s2 = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
       title: '精选宠物画',
       reason: '很可爱',
       answer: '小狗',
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     pendingId = s1.data.review.id
     featuredId = s2.data.review.id
@@ -1314,7 +1317,7 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
       title: '作者弹窗画作',
       reason: '展示',
       answer: null,
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     await admin.post('/api/admin/action', { type: 'feature', id: sub.data.review.id, enabled: true })
 
@@ -1883,7 +1886,7 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     await artist.register('f21_art', 'Password123!', '精选画师')
     for (let i = 1; i <= 3; i++) {
       const sub = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-        title: `网格精选_${i}`, reason: '排版测试', answer: null, marks: makeMarks(2),
+        title: `网格精选_${i}`, reason: '排版测试', answer: null, marks: makeMarks(5),
       })
       await admin.post('/api/admin/action', { type: 'feature', id: sub.data.review.id, enabled: true })
     }
@@ -1951,7 +1954,7 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     const artist = createClient(hostEnv.origin)
     await artist.register('f22_art', 'Password123!')
     const sub = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '静态缩略图作品', reason: '静态展示', answer: '月亮', marks: makeMarks(4, { includeCrayon: true, includeFill: true }),
+      title: '静态缩略图作品', reason: '静态展示', answer: '月亮', marks: makeMarks(5, { includeCrayon: true, includeFill: true }),
     })
     await admin.post('/api/admin/action', { type: 'feature', id: sub.data.review.id, enabled: true })
 
@@ -1959,7 +1962,7 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     assert.equal(home.data.featured.length, 1)
     const detail = await createClient(hostEnv.origin).get<{ review: ReviewDetailDto }>(`/api/reviews/${home.data.featured[0].id}`)
     assert.equal(detail.status, 200)
-    assert.equal(detail.data.review.marks.length, 4)
+    assert.equal(detail.data.review.marks.length, 5)
   })
 
   // --- Feature 23: Paginated lobby online rooms list («在线画室可分页») ---
@@ -2163,10 +2166,10 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
     await artist.register('f26_art', 'Password123!')
 
     const s1 = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '待审1', reason: 'r', answer: null, marks: makeMarks(1),
+      title: '待审1', reason: 'r', answer: null, marks: makeMarks(5),
     })
     const s2 = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '精选1', reason: 'r', answer: null, marks: makeMarks(1),
+      title: '精选1', reason: 'r', answer: null, marks: makeMarks(5),
     })
     await admin.post('/api/admin/action', { type: 'feature', id: s2.data.review.id, enabled: true })
 
@@ -2373,11 +2376,11 @@ describe('Tier 1 — Features 8–29: Served SPA Bundle, Runtime Modules & Serve
   })
 
   // --- Feature 28: Inline studio voice call panel inside #chat-panel (M3) ---
-  test('F28.1 served index.html places #voice-bar (#voice-join, #voice-mute, #voice-leave, #voice-members, #voice-status) inside #chat-panel', () => {
+  test('F28.1 served index.html places the single voice mode button, exit options and roster inside #chat-panel', () => {
     assert.match(bundle.html, /id="chat-panel"[\s\S]*id="voice-bar"/)
     const chatPanelIdx = bundle.html.indexOf('id="chat-panel"')
     const voiceHtml = bundle.html.slice(chatPanelIdx)
-    for (const id of ['voice-bar', 'voice-join', 'voice-mute', 'voice-leave', 'voice-members', 'voice-status']) {
+    for (const id of ['voice-bar', 'voice-mode-button', 'voice-options', 'voice-leave', 'voice-members', 'voice-status']) {
       assert(voiceHtml.includes(`id="${id}"`), `missing #${id} inside #chat-panel`)
     }
   })

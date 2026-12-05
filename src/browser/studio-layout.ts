@@ -542,7 +542,7 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
   }
 
   function canAnimateIsland() {
-    return studioActive && !replayActive && !draft && !chatIsland.hidden && chatIsland.dataset.sized !== 'true'
+    return studioActive && !replayActive && !draft && !chatIsland.hidden && chatPanel.hidden && chatIsland.dataset.sized !== 'true'
       && chatIsland.dataset.fit !== 'narrow'
       && !reduceMotion.matches && !document.documentElement.classList.contains('reduced-motion')
       && typeof chatIslandBar.animate === 'function'
@@ -622,7 +622,7 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
     const available = computeChatPanelMaxHeight(pillRect, vp.height, upward, vp.height, gap * 2 + edgeInset)
     // 控制区在胶囊外浮动；始终给聊天面板预留一部分可用空间。
     const controlsCap = Math.min(160, available - Math.min(72, Math.floor(available / 3)))
-    const controlsRect = minigameControls.hidden ? null : minigameControls.getBoundingClientRect()
+    const controlsRect = minigameControls.hidden || !chatPanel.hidden ? null : minigameControls.getBoundingClientRect()
     const controlsHeight = controlsRect ? Math.min(Math.ceil(controlsRect.height), controlsCap) : 0
     const actionClearance = controlsHeight ? controlsHeight + gap : 0
     const controlsShiftX = floating && controlsRect && !fitsIsland
@@ -631,20 +631,22 @@ export function setupStudioLayout(options: StudioLayoutOptions = {}): StudioLayo
     chatIsland.style.setProperty('--minigame-controls-shift-x', `${controlsShiftX}px`)
     chatIsland.style.setProperty('--minigame-controls-max-h', `${controlsCap}px`)
     chatIsland.style.setProperty('--chat-action-clearance', `${actionClearance}px`)
-    const panelAnchor = upward ? { ...pillRect, top: pillRect.top - actionClearance }
-      : { ...pillRect, bottom: pillRect.bottom + actionClearance }
     if (immersive || floating) studio.style.removeProperty('--studio-island-clearance')
     else studio.style.setProperty('--studio-island-clearance', `${Math.ceil(measured.bottom) + (upward ? 0 : actionClearance) + 8}px`)
 
     const safeWidth = Math.max(1, vp.width - Math.max(8, islandSafeArea.left ?? 0) - Math.max(8, islandSafeArea.right ?? 0))
-    const panelWidth = Math.min(narrow ? 440 : 430, safeWidth)
-    const shiftX = fitsIsland ? 0 : computeChatPanelShiftX(pillRect, panelWidth, vp.width, 8, islandSafeArea)
-    const cap = narrow ? computeNarrowChatCap(vp.height) : 460
-    const maxH = computeChatPanelMaxHeight(panelAnchor, vp.height, upward, cap, (narrow ? 8 : 14) + edgeInset)
+    const defaultAnchor = !floating && chatIsland.dataset.sized !== 'true'
+    const panelWidth = defaultAnchor || fitsIsland ? pillRect.width : Math.min(Math.max(pillRect.width, 430), safeWidth)
+    const shiftX = defaultAnchor || fitsIsland ? 0 : computeChatPanelShiftX(pillRect, panelWidth, vp.width, 8, islandSafeArea)
+    const widePanel = panelWidth >= 540
+    const cap = widePanel ? 320 : narrow ? computeNarrowChatCap(vp.height) : 460
+    const maxH = computeChatPanelMaxHeight(pillRect, vp.height, upward, cap, (narrow ? 8 : 14) + edgeInset)
 
-    chatPanel.style.setProperty('--chat-panel-shift-x', `${shiftX}px`)
+    chatIsland.style.setProperty('--chat-panel-width', `${panelWidth}px`)
+    chatIsland.style.setProperty('--chat-panel-shift-x', `${shiftX}px`)
     chatPanel.style.setProperty('--chat-panel-max-h', `${maxH}px`)
     chatPanel.classList.toggle('is-compact', maxH <= 250)
+    chatPanel.classList.toggle('is-wide', widePanel)
 
     const danmakuWidth = Math.min(360, safeWidth)
     const danmakuShiftX = fitsIsland ? 0 : computeChatPanelShiftX(pillRect, danmakuWidth, vp.width, 8, islandSafeArea)

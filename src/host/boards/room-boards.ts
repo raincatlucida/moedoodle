@@ -28,6 +28,24 @@ export class RoomBoards {
     private readonly onComplete: (actor: string, stroke: DrawingStroke) => void,
   ) {}
 
+  appendCompleted(actor: string, key: BoardKey, marks: Mark[]) {
+    const seat = this.seat(actor)
+    const board = this.openBoard(key)
+    if (seat.active) throw new Error('请先结束当前笔画')
+    const points = marks.reduce((total, mark) => total + mark.points.length, 0)
+    if (board.marks.size + marks.length > maxMarks || board.points + points > maxBoardPoints) {
+      throw new Error('画板剩余空间不足，无法放入完整画作')
+    }
+    if (new Set(marks.map(mark => mark.id)).size !== marks.length || marks.some(mark => board.marks.has(mark.id))) {
+      throw new Error('这些笔迹已在画板中')
+    }
+    seat.redo = []
+    seat.redoBoard = key
+    for (const mark of marks) {
+      this.add(board, key, { ...mark, owner: actor, complete: true })
+    }
+  }
+
   apply(actor: string, key: BoardKey, command: BoardMutation) {
     const board = this.openBoard(key)
     const seat = this.seat(actor)

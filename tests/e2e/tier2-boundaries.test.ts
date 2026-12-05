@@ -5,6 +5,7 @@ import { filterPublicRooms, paginateRooms } from '../../src/browser/main.js'
 import type { RoomSummary } from '../../src/shared/protocol.js'
 import {
   createClient,
+  expireHistory,
   fetchServedSite,
   makeLargeMarks,
   makeMarks,
@@ -40,7 +41,7 @@ describe('Tier 2 — Feature 1 Boundaries: /api/reviews/submit', () => {
       title: '超大请求',
       reason: hugeReason,
       answer: null,
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     assert.equal(res.status, 413)
   })
@@ -53,7 +54,7 @@ describe('Tier 2 — Feature 1 Boundaries: /api/reviews/submit', () => {
         title: `rl_${i}`,
         reason: 'r',
         answer: null,
-        marks: makeMarks(1),
+        marks: makeMarks(5),
       })
       assert.equal(ok.status, 201)
     }
@@ -61,7 +62,7 @@ describe('Tier 2 — Feature 1 Boundaries: /api/reviews/submit', () => {
       title: 'rl_16',
       reason: 'r',
       answer: null,
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     assert.equal(blocked.status, 429)
   })
@@ -73,7 +74,7 @@ describe('Tier 2 — Feature 1 Boundaries: /api/reviews/submit', () => {
       title: '非法模式',
       reason: 'test',
       answer: null,
-      marks: makeMarks(1),
+      marks: makeMarks(5),
       mode: 'invalid_mode',
     })
     assert.equal(res.status, 400)
@@ -85,7 +86,7 @@ describe('Tier 2 — Feature 1 Boundaries: /api/reviews/submit', () => {
       title: '未登录投稿',
       reason: 'test',
       answer: null,
-      marks: makeMarks(1),
+      marks: makeMarks(5),
     })
     assert.equal(unauth.status, 401)
 
@@ -93,7 +94,7 @@ describe('Tier 2 — Feature 1 Boundaries: /api/reviews/submit', () => {
     await u.login('t2_f1_mode', 'Password123!')
     const csrf = await u.post(
       '/api/reviews/submit',
-      { title: '跨站', reason: 'test', answer: null, marks: makeMarks(1) },
+      { title: '跨站', reason: 'test', answer: null, marks: makeMarks(5) },
       { originOverride: 'https://evil.example' },
     )
     assert.equal(csrf.status, 403)
@@ -110,7 +111,7 @@ describe('Tier 2 — Feature 1 Boundaries: /api/reviews/submit', () => {
     })
     assert.equal(empty.status, 400)
 
-    const dup = makeMarks(2)
+    const dup = makeMarks(5)
     dup[1].id = dup[0].id
     const dupRes = await u.post('/api/reviews/submit', {
       title: '重复ID',
@@ -122,28 +123,26 @@ describe('Tier 2 — Feature 1 Boundaries: /api/reviews/submit', () => {
   })
 })
 
-describe('Tier 2 — Feature 2 Boundaries: trimReviews & solo retention', () => {
+describe('Tier 2 — Feature 2 Boundaries: history expiry', () => {
   let env: E2EHost
   before(async () => { env = await startE2EHost() })
   after(async () => { await env.close() })
 
-  test('F2.B1 maxSoloCloudReviews=1 retains multiple pending submissions while trimming drafts', async () => {
+  test('F2.B1 expiry retains multiple pending submissions while removing an old ordinary save', async () => {
     const admin = createClient(env.origin)
     await admin.setupAdmin('t2_f2_admin', 'AdminPass123!')
-    await admin.post('/api/admin/settings', {
-      maxRooms: 50, maxCloudReviews: 50, maxSoloCloudReviews: 1, maxLocalReviews: 10, showRooms: true, showFeatured: true,
-    })
 
     const artist = createClient(env.origin)
     await artist.register('t2_f2_art', 'Password123!')
     const s1 = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '待审1', reason: 'r', answer: null, marks: makeMarks(1),
+      title: '待审1', reason: 'r', answer: null, marks: makeMarks(5),
     })
     const s2 = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '待审2', reason: 'r', answer: null, marks: makeMarks(1),
+      title: '待审2', reason: 'r', answer: null, marks: makeMarks(5),
     })
-    const d1 = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews', { title: '草稿1', answer: null, marks: makeMarks(1) })
-    const d2 = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews', { title: '草稿2', answer: null, marks: makeMarks(1) })
+    const d1 = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews', { title: '草稿1', answer: null, marks: makeMarks(5) })
+    const d2 = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews', { title: '草稿2', answer: null, marks: makeMarks(5) })
+    await expireHistory(env, admin, [s1.data.review.id, s2.data.review.id, d1.data.review.id])
 
     assert.equal((await artist.get(`/api/reviews/${s1.data.review.id}`)).status, 200)
     assert.equal((await artist.get(`/api/reviews/${s2.data.review.id}`)).status, 200)
@@ -151,56 +150,54 @@ describe('Tier 2 — Feature 2 Boundaries: trimReviews & solo retention', () => 
     assert.equal((await artist.get(`/api/reviews/${d2.data.review.id}`)).status, 200)
   })
 
-  test('F2.B2 review-rejected work (submitted=0) becomes eligible for trimReviews eviction', async () => {
+  test('F2.B2 review-rejected work (submitted=0) becomes eligible for history expiry', async () => {
     const admin = createClient(env.origin)
     await admin.login('t2_f2_admin', 'AdminPass123!')
     const artist = createClient(env.origin)
     await artist.login('t2_f2_art', 'Password123!')
 
     const sub = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '将被驳回的作品', reason: '测试', answer: null, marks: makeMarks(1),
+      title: '将被驳回的作品', reason: '测试', answer: null, marks: makeMarks(5),
     })
     const rej = await admin.post('/api/admin/action', { type: 'review-reject', id: sub.data.review.id })
     assert.equal(rej.status, 200)
 
-    await artist.post('/api/reviews', { title: '新草稿触发清理', answer: null, marks: makeMarks(1) })
+    await expireHistory(env, admin, [sub.data.review.id])
     const check = await artist.get(`/api/reviews/${sub.data.review.id}`)
-    assert.equal(check.status, 404, 'rejected solo work (submitted=0) should be trimmed once newer draft exceeds cap=1')
+    assert.equal(check.status, 404, 'expired rejected solo work (submitted=0) is removed')
   })
 
-  test('F2.B3 admin settings rejects out-of-range maxSoloCloudReviews (0 and 501)', async () => {
+  test('F2.B3 admin settings rejects out-of-range historyRetentionDays (0 and 3651)', async () => {
     const admin = createClient(env.origin)
     await admin.login('t2_f2_admin', 'AdminPass123!')
     const low = await admin.post('/api/admin/settings', {
-      maxRooms: 50, maxCloudReviews: 50, maxSoloCloudReviews: 0, maxLocalReviews: 10, showRooms: true, showFeatured: true,
+      maxRooms: 50, historyRetentionDays: 0, maxLocalReviews: 10, showRooms: true, showFeatured: true,
     })
     assert.equal(low.status, 400)
     const high = await admin.post('/api/admin/settings', {
-      maxRooms: 50, maxCloudReviews: 50, maxSoloCloudReviews: 501, maxLocalReviews: 10, showRooms: true, showFeatured: true,
+      maxRooms: 50, historyRetentionDays: 3651, maxLocalReviews: 10, showRooms: true, showFeatured: true,
     })
     assert.equal(high.status, 400)
   })
 
-  test('F2.B4 POST /api/reviews rejects empty marks (400) without triggering trim error', async () => {
+  test('F2.B4 POST /api/reviews rejects empty marks (400)', async () => {
     const artist = createClient(env.origin)
     await artist.login('t2_f2_art', 'Password123!')
     const res = await artist.post('/api/reviews', { title: '空草稿', answer: null, marks: [] })
     assert.equal(res.status, 400)
   })
 
-  test('F2.B5 multiplayer submitted=1 review survives low maxCloudReviews trim', async () => {
+  test('F2.B5 multiplayer pending work survives history expiry', async () => {
     const admin = createClient(env.origin)
     await admin.login('t2_f2_admin', 'AdminPass123!')
     const artist = createClient(env.origin)
     await artist.login('t2_f2_art', 'Password123!')
 
     const mSub = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '联机投稿保留', reason: '共画精品', answer: null, marks: makeMarks(1), mode: 'together',
+      title: '联机投稿保留', reason: '共画精品', answer: null, marks: makeMarks(5), mode: 'together',
     })
     assert.equal(mSub.status, 201)
-    await admin.post('/api/admin/settings', {
-      maxRooms: 50, maxCloudReviews: 1, maxSoloCloudReviews: 1, maxLocalReviews: 10, showRooms: true, showFeatured: true,
-    })
+    await expireHistory(env, admin, [mSub.data.review.id])
     const check = await artist.get(`/api/reviews/${mSub.data.review.id}`)
     assert.equal(check.status, 200)
   })
@@ -225,7 +222,7 @@ describe('Tier 2 — Feature 3 Boundaries: authorId migration & GET /api/reviews
     await other.register('t2_f3_other', 'Password123!')
 
     const sub = await owner.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '私密待审', reason: '内部理由', answer: null, marks: makeMarks(1),
+      title: '私密待审', reason: '内部理由', answer: null, marks: makeMarks(5),
     })
     const res = await other.get(`/api/reviews/${sub.data.review.id}`)
     assert.equal(res.status, 404)
@@ -237,7 +234,7 @@ describe('Tier 2 — Feature 3 Boundaries: authorId migration & GET /api/reviews
     const owner = createClient(env.origin)
     await owner.login('t2_f3_owner', 'Password123!')
     const sub = await owner.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '精选不泄私密备注', reason: '敏感投稿备注', answer: null, marks: makeMarks(1),
+      title: '精选不泄私密备注', reason: '敏感投稿备注', answer: null, marks: makeMarks(5),
     })
     await admin.post('/api/admin/action', { type: 'feature', id: sub.data.review.id, enabled: true })
 
@@ -283,12 +280,12 @@ describe('Tier 2 — Feature 4 Boundaries: Gallery SQL filtering & pagination', 
     emptyAuthorId = (await a2.register('t2_f4_a2', 'Password123!', '无精选')).id
 
     const s = await a1.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '唯一精选', reason: 'r', answer: '竹子', marks: makeMarks(1), tags: ['风景'],
+      title: '唯一精选', reason: 'r', answer: '竹子', marks: makeMarks(5), tags: ['风景'],
     })
     await admin.post('/api/admin/action', { type: 'feature', id: s.data.review.id, enabled: true })
     // Unfeatured pending submission for emptyAuthorId must not show in featured=1&authorId=
     await a2.post('/api/reviews/submit', {
-      title: '未精选', reason: 'r', answer: null, marks: makeMarks(1), tags: ['风景'],
+      title: '未精选', reason: 'r', answer: null, marks: makeMarks(5), tags: ['风景'],
     })
   })
   after(async () => { await env.close() })
@@ -350,10 +347,10 @@ describe('Tier 2 — Feature 5 Boundaries: mine=1 & DELETE /api/reviews/:id', ()
     await createClient(env.origin).register('t2_f5_stranger', 'Password123!')
 
     const s1 = await owner.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '他人不可删', reason: 'r', answer: null, marks: makeMarks(1),
+      title: '他人不可删', reason: 'r', answer: null, marks: makeMarks(5),
     })
     const s2 = await owner.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '精选不可删', reason: 'r', answer: null, marks: makeMarks(1),
+      title: '精选不可删', reason: 'r', answer: null, marks: makeMarks(5),
     })
     ownerReviewId = s1.data.review.id
     featuredReviewId = s2.data.review.id
@@ -499,10 +496,10 @@ describe('Tier 2 — Feature 7 Boundaries: Admin observability & review-reject',
     const member = createClient(env.origin)
     await member.login('t2_f7_member', 'Password123!')
     const s1 = await member.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '批量驳回1', reason: 'r', answer: null, marks: makeMarks(1),
+      title: '批量驳回1', reason: 'r', answer: null, marks: makeMarks(5),
     })
     const s2 = await member.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '批量驳回2', reason: 'r', answer: null, marks: makeMarks(1),
+      title: '批量驳回2', reason: 'r', answer: null, marks: makeMarks(5),
     })
     await admin.post('/api/admin/action', { type: 'feature', id: s2.data.review.id, enabled: true })
 
@@ -863,7 +860,7 @@ describe('Tier 2 — Features 8–29 Boundaries: Browser Modules, Canvas, Palett
     const u = createClient(env.origin)
     await u.register('t2_f14_mine', 'Password123!')
     for (let i = 1; i <= 4; i++) {
-      await u.post('/api/reviews/submit', { title: `mine_${i}`, reason: 'r', answer: null, marks: makeMarks(1) })
+      await u.post('/api/reviews/submit', { title: `mine_${i}`, reason: 'r', answer: null, marks: makeMarks(5) })
     }
     const page = await u.get<{ reviews: ReviewSummaryDto[]; total: number; hasMore: boolean }>('/api/reviews?mine=1&limit=2&offset=1')
     assert.equal(page.status, 200)
@@ -1370,7 +1367,7 @@ describe('Tier 2 — Features 8–29 Boundaries: Browser Modules, Canvas, Palett
     const artist = createClient(hostEnv.origin)
     await artist.register('f21b2_art', 'Password123!')
     const sub = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '单张精选', reason: 'test', answer: null, marks: makeMarks(1),
+      title: '单张精选', reason: 'test', answer: null, marks: makeMarks(5),
     })
     await admin.post('/api/admin/action', { type: 'feature', id: sub.data.review.id, enabled: true })
 
@@ -1387,7 +1384,7 @@ describe('Tier 2 — Features 8–29 Boundaries: Browser Modules, Canvas, Palett
     await artist.register('f21b3_art', 'Password123!')
     for (let i = 1; i <= 7; i++) {
       const sub = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-        title: `多图_${i}`, reason: 'test', answer: null, marks: makeMarks(1),
+        title: `多图_${i}`, reason: 'test', answer: null, marks: makeMarks(5),
       })
       await admin.post('/api/admin/action', { type: 'feature', id: sub.data.review.id, enabled: true })
     }
@@ -1460,7 +1457,7 @@ describe('Tier 2 — Features 8–29 Boundaries: Browser Modules, Canvas, Palett
     const artist = createClient(hostEnv.origin)
     await artist.register('f22b4_art', 'Password123!')
     const sub = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '隐藏精选', reason: 'test', answer: null, marks: makeMarks(2),
+      title: '隐藏精选', reason: 'test', answer: null, marks: makeMarks(5),
     })
     await admin.post('/api/admin/action', { type: 'feature', id: sub.data.review.id, enabled: true })
     await admin.post('/api/admin/settings', {
@@ -1662,10 +1659,10 @@ describe('Tier 2 — Features 8–29 Boundaries: Browser Modules, Canvas, Palett
     const artist = createClient(hostEnv.origin)
     await artist.register('f25b3_art', 'Password123!')
     const s1 = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '风景画', reason: 'r', answer: null, marks: makeMarks(1), tags: ['风景'],
+      title: '风景画', reason: 'r', answer: null, marks: makeMarks(5), tags: ['风景'],
     })
     const s2 = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '萌宠画', reason: 'r', answer: null, marks: makeMarks(1), tags: ['萌宠'],
+      title: '萌宠画', reason: 'r', answer: null, marks: makeMarks(5), tags: ['萌宠'],
     })
     await admin.post('/api/admin/action', { type: 'review-batch-feature', ids: [s1.data.review.id, s2.data.review.id], enabled: true })
 
@@ -1738,9 +1735,9 @@ describe('Tier 2 — Features 8–29 Boundaries: Browser Modules, Canvas, Palett
     await admin.setupAdmin('f26b3_admin', 'AdminPass123!')
     const artist = createClient(hostEnv.origin)
     await artist.register('f26b3_art', 'Password123!')
-    await artist.post('/api/reviews/submit', { title: '柠檬茶', reason: 'r', answer: null, marks: makeMarks(1) })
+    await artist.post('/api/reviews/submit', { title: '柠檬茶', reason: 'r', answer: null, marks: makeMarks(5) })
     const feat = await artist.post<{ review: ReviewSummaryDto }>('/api/reviews/submit', {
-      title: '柠檬派', reason: 'r', answer: null, marks: makeMarks(1),
+      title: '柠檬派', reason: 'r', answer: null, marks: makeMarks(5),
     })
     await admin.post('/api/admin/action', { type: 'feature', id: feat.data.review.id, enabled: true })
 
@@ -1899,13 +1896,9 @@ describe('Tier 2 — Features 8–29 Boundaries: Browser Modules, Canvas, Palett
   })
 
   // F28 boundaries (Inline #voice-bar inside #chat-panel)
-  test('F28.B1 served HTML disables/hides #voice-mute and #voice-leave before joining voice', () => {
-    const muteTag = /<button[^>]*id="voice-mute"[^>]*>/.exec(bundle.html)?.[0] ?? ''
-    const leaveTag = /<button[^>]*id="voice-leave"[^>]*>/.exec(bundle.html)?.[0] ?? ''
-    assert(muteTag.length > 0 && (/\bhidden\b/.test(muteTag) || /\bdisabled\b/.test(muteTag)),
-      'expected #voice-mute initially hidden or disabled before join')
-    assert(leaveTag.length > 0 && (/\bhidden\b/.test(leaveTag) || /\bdisabled\b/.test(leaveTag)),
-      'expected #voice-leave initially hidden or disabled before join')
+  test('F28.B1 served HTML starts the mode button closed and hides exit options before joining voice', () => {
+    assert.match(bundle.html, /<button[^>]*id="voice-mode-button"[^>]*aria-label="闭麦[^"]*"/)
+    assert.match(bundle.html, /<details[^>]*id="voice-options"[^>]*\bhidden\b[^>]*>[\s\S]*?id="voice-leave"/)
   })
 
   test('F28.B2 served JS handles microphone permission/availability errors via #voice-status / onError', () => {

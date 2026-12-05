@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import type { AppearancePluginCatalog } from '../src/shared/appearance-plugins.js'
 import { builtInTrack, type AdminAudioCatalog, type AudioCatalog } from '../src/shared/audio.js'
@@ -134,13 +136,120 @@ test('unified plugin center checks administrator, origin, identity and ZIP kind 
   assert.deepEqual(successful(await admin.get<PluginCenterCatalog>(center)), initial.data)
 })
 
-const aiArchive = (provider: string, version = '1.0.0', name = '本机草图') => zip([
+const aiArchive = (provider: string, version = '1.0.0', name = '本机草图', id = sharedId) => zip([
   ['manifest.json', Buffer.from(JSON.stringify({
-    schemaVersion: 1, apiVersion: 1, kind: 'ai', id: sharedId, name,
+    schemaVersion: 1, apiVersion: 1, kind: 'ai', id, name,
     entry: 'assistant.json', version,
   }))],
   ['assistant.json', Buffer.from(JSON.stringify({ provider, style: 'brief' }))],
 ])
+
+test('GitHub release installs and updates through the same plugin-center lifecycle', { timeout: 10_000 }, async t => {
+  const host = await startE2EHost({}, t)
+  const admin = createClient(host.origin)
+  await admin.setupAdmin()
+  const member = createClient(host.origin)
+  const player = await member.register('plugin_github_member', 'FixturePassword3!')
+  const github = center + '/github'
+  const configuration = { kind: 'ai', repository: 'Owner/Plugins', assetName: 'sketch.zip' }
+  const update = installedPath('ai') + '/github'
+  const endpoint = 'https://api.github.com/repos/owner/plugins/releases'
+  const cdn = 'https://release-assets.githubusercontent.com/plugin.zip'
+  let tag = 'v1.0.0'
+  let payload = aiArchive('local')
+  let digestMatches = true
+  let downloadTarget = cdn
+  let calls = 0
+  let resumeDownload: ReturnType<typeof Promise.withResolvers<void>> | undefined
+  let downloading: ReturnType<typeof Promise.withResolvers<void>> | undefined
+  const realFetch = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input)
+    if (url.startsWith(host.origin)) return realFetch(input, init)
+    calls++
+    if (url === endpoint + '/latest') {
+      assert.equal(init?.redirect, 'error')
+      const digest = digestMatches ? createHash('sha256').update(payload).digest('hex') : '0'.repeat(64)
+      return Response.json({
+        tag_name: tag, draft: false, prerelease: false,
+        assets: [{ id: 11, name: 'sketch.zip', state: 'uploaded', size: payload.length, digest: 'sha256:' + digest }],
+      })
+    }
+    if (url === endpoint + '/assets/11') {
+      assert.equal(init?.redirect, 'manual')
+      return new Response(null, { status: 302, headers: { Location: downloadTarget } })
+    }
+    assert.equal(url, cdn, 'unexpected download fetched')
+    assert.equal(init?.redirect, 'error')
+    downloading?.resolve()
+    if (resumeDownload) await resumeDownload.promise
+    return new Response(new Uint8Array(payload))
+  })
+  assert.equal((await member.post(github, configuration)).status, 403)
+  assert.equal((await admin.post(github, configuration, { headers: { [identityHeader]: player.id } })).status, 409)
+  assert.equal((await admin.post(github, { ...configuration, repository: 'https://evil.example/other/repo' })).status, 400)
+  assert.equal(calls, 0)
+  assert.equal((await admin.post(update, {})).status, 404)
+
+  const imported = installed(successful(await admin.post<PluginCenterCatalog>(github, configuration)), 'ai')
+  assert.equal(imported.enabled, false)
+  assert.deepEqual(imported.releaseSource, { repository: 'owner/plugins', assetName: 'sketch.zip', tag })
+  assert.equal((await admin.patch(installedPath('ai'), { enabled: true })).status, 200)
+  tag = 'v2.0.0'
+  payload = aiArchive('local', '2.0.0')
+  const upgraded = installed(successful(await admin.post<PluginCenterCatalog>(update, {})), 'ai')
+  assert.equal(upgraded.enabled, true)
+  assert.equal(upgraded.version, '2.0.0')
+  assert.equal(upgraded.releaseSource?.tag, tag)
+  const latest = successful(await admin.post<PluginCenterCatalog>(update, {}))
+  assert.deepEqual(installed(latest, 'ai'), upgraded)
+  assert.equal(latest.activity.filter(event => event.kind === 'ai' && event.action === 'upgrade').length, 1)
+
+  tag = 'v3.0.0'
+  payload = aiArchive('local', '3.0.0')
+  digestMatches = false
+  assert.equal((await admin.post(update, {})).status, 422)
+  digestMatches = true
+  downloadTarget = 'https://example.invalid/asset'
+  assert.equal((await admin.post(update, {})).status, 502)
+  downloadTarget = cdn
+  assert.equal(installed(successful(await admin.get<PluginCenterCatalog>(center)), 'ai').version, '2.0.0')
+  payload = aiArchive('local', '3.0.0', '其他插件', 'wrong-id')
+  assert.equal((await admin.post(update, {})).status, 409)
+  payload = aiArchive('local', '3.0.0')
+
+  const db = new DatabaseSync(host.dbPath)
+  try {
+    db.exec(`CREATE TRIGGER reject_release_source BEFORE INSERT ON plugin_release_sources
+      BEGIN SELECT raise(FAIL, 'fixture rejects Github source'); END;`)
+    assert.equal((await admin.post(update, {})).status, 500)
+    assert.equal(installed(successful(await admin.get<PluginCenterCatalog>(center)), 'ai').version, '2.0.0')
+    assert.equal(db.prepare('SELECT tag FROM plugin_release_sources WHERE kind = ? AND id = ?').get('ai', sharedId)?.tag, 'v2.0.0')
+  } finally {
+    db.exec('DROP TRIGGER IF EXISTS reject_release_source')
+    db.close()
+  }
+
+  downloading = Promise.withResolvers<void>()
+  resumeDownload = Promise.withResolvers<void>()
+  const pending = admin.post(update, {})
+  await downloading.promise
+  try {
+    assert.equal((await admin.post(update, {})).status, 429)
+    assert.equal((await upload(admin, 'ai', aiArchive('local', '4.0.0'), { replace: true })).status, 201)
+  } finally {
+    resumeDownload.resolve()
+  }
+  assert.equal((await pending).status, 409)
+  assert.equal(installed(successful(await admin.get<PluginCenterCatalog>(center)), 'ai').version, '4.0.0')
+  await admin.del(installedPath('ai'))
+  assert.equal((await upload(admin, 'ai', aiArchive('local', '2.0.0'))).status, 201)
+  assert.equal((await admin.post(update, {})).status, 404)
+  payload = aiArchive('local', '2.0.0')
+  const attached = installed(successful(await admin.post<PluginCenterCatalog>(github, { ...configuration, pluginId: sharedId })), 'ai')
+  assert.equal(attached.version, '2.0.0')
+  assert.equal(attached.releaseSource?.tag, tag)
+})
 
 test('enabled AI sketches use ordinary editable marks and save through the existing draft APIs', async t => {
   const host = await startE2EHost({}, t)

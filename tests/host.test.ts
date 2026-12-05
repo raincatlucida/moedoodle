@@ -94,6 +94,10 @@ async function selectRoomWord(socket: Awaited<ReturnType<typeof openSocket>>, ro
   socket.send({ type: 'choose', index: 0, choiceSetId: state.choiceSetId })
 }
 
+function reviewMarks<T extends { id: string }>(mark: T) {
+  return Array.from({ length: 5 }, (_, index) => index === 0 ? mark : { ...mark, id: randomUUID() })
+}
+
 function expectGuessPoints(points: number | undefined) {
   assert.equal(points, 5)
 }
@@ -509,6 +513,12 @@ test('keeps the answer with the artist until reveal and scopes reviews to partic
   artist.send({ type: 'begin', id, point: [0.5, 0.5, 1], pen: { brush: 'fine', color: '#000000', width: 1 } })
   artist.send({ type: 'end', id })
   assert.equal((await guesser.event('end')).id, id)
+  const more = reviewMarks({ id }).slice(1)
+  for (const mark of more) {
+    artist.send({ type: 'begin', id: mark.id, point: [0.5, 0.5, 1], pen: { brush: 'fine', color: '#000000', width: 1 } })
+    artist.send({ type: 'end', id: mark.id })
+  }
+  await guesser.event('end', event => event.id === more.at(-1)?.id)
   guesser.send({ type: 'chat', text: answer })
   const reveal = await guesser.event('state', event => event.state.phase === 'reveal')
   assert.equal(reveal.state.prompt, answer)
@@ -563,9 +573,17 @@ test('finalizes the previous tab’s stroke at takeover and saves a free-drawing
   replacement.send({ type: 'end', id: secondId })
   assert.equal((await replacement.event('end')).id, secondId)
   replacement.send({ type: 'save' })
+  assert.match((await replacement.event('error')).message, /5/)
+  const remainingIds = Array.from({ length: 3 }, () => randomUUID())
+  for (const id of remainingIds) {
+    replacement.send({ type: 'begin', id, pen, point: [0.4, 0.5, 1] })
+    replacement.send({ type: 'end', id })
+  }
+  await replacement.event('end', event => event.id === remainingIds.at(-1))
+  replacement.send({ type: 'save' })
   await replacement.event('message', event => event.line.text.includes('保存了画板复盘'))
   replacement.send({ type: 'save' })
-  assert.match((await replacement.event('error')).message, /暂无新的已完成笔画/)
+  assert.match((await replacement.event('error')).message, /有新内容/)
 
   const list = await request<{ reviews: Review[] }>(host.origin, '/api/reviews', { cookie: alice.cookie })
   assert.equal(list.data.reviews.length, 1)
@@ -573,7 +591,7 @@ test('finalizes the previous tab’s stroke at takeover and saves a free-drawing
   const details = await request<{ review: { marks: Mark[] } }>(
     host.origin, `/api/reviews/${list.data.reviews[0].id}`, { cookie: alice.cookie },
   )
-  assert.deepEqual(details.data.review.marks.map(mark => mark.id), [firstId, secondId])
+  assert.deepEqual(details.data.review.marks.map(mark => mark.id), [firstId, secondId, ...remainingIds])
 })
 
 test('enforces a majority room removal and declines subsequent joins from the removed player', { timeout: 7000 }, async t => {
@@ -830,6 +848,53 @@ test('resumes the next round when a reserved player rejoins after the reveal tim
   const scoreBefore = reveal.state.players.find(player => player.id === second.user.id)?.score
   expectGuessPoints(scoreBefore)
   assert.equal(next.state.players.find(player => player.id === second.user.id)?.score, scoreBefore)
+})
+
+test('room reload resumes an authenticated reserved seat and its board without a password', async t => {
+  const host = await startHost(':memory:', 'dist/site')
+  t.after(() => host.close())
+  const artist = await guest(host.origin, '画手')
+  const guesser = await guest(host.origin, '猜手')
+  const stranger = await guest(host.origin, '陌生访客')
+  const password = 'private-room'
+  const { data } = await request<{ room: RoomSummary }>(host.origin, '/api/rooms', {
+    cookie: artist.cookie, body: { title: '断线恢复', mode: 'guess', password, wordSource: 'private', privateWords: [{ word: '小猫' }] },
+  })
+  const room = data.room.id
+  const painter = await openSocket(t, host.origin, artist.cookie)
+  const watcher = await openSocket(t, host.origin, guesser.cookie)
+  painter.send({ type: 'join', room, password })
+  await painter.event('state')
+  watcher.send({ type: 'join', room, password })
+  await watcher.event('state')
+  painter.send({ type: 'start' })
+  await selectRoomWord(painter)
+  const baseline = await painter.event('state', event => event.state.phase === 'drawing')
+  const line = randomUUID()
+  painter.send({ type: 'begin', id: line, point: [0.2, 0.4, 0.5], pen: { brush: 'round', color: '#123456', width: 4 } })
+  painter.send({ type: 'points', id: line, points: [[0.4, 0.6, 0.5]] })
+  painter.send({ type: 'end', id: line })
+  await watcher.event('end', event => event.id === line)
+  painter.ws.close()
+  await watcher.event('state', event => event.state.players.some(player => player.id === artist.user.id && !player.online))
+
+  const unrelated = await openSocket(t, host.origin, stranger.cookie)
+  unrelated.send({ type: 'join', room, password, resume: artist.user.id })
+  assert.match((await unrelated.event('error')).message, /账号已切换/)
+  unrelated.send({ type: 'join', room, password, resume: stranger.user.id })
+  assert.match((await unrelated.event('error')).message, /重连窗口/)
+  const restored = await openSocket(t, host.origin, artist.cookie)
+  restored.send({ type: 'join', room, password: '', resume: artist.user.id })
+  const board = await restored.event('board')
+  const { state } = await restored.event('state')
+  assert.equal(state.phase, 'drawing')
+  assert.equal(state.round, baseline.state.round)
+  assert.equal(state.deadline, baseline.state.deadline)
+  assert.equal(state.prompt, '小猫')
+  assert.equal(state.canDraw, true)
+  assert.deepEqual(board.marks.map(mark => ({ id: mark.id, complete: mark.complete, points: mark.points })), [
+    { id: line, complete: true, points: [[0.2, 0.4, 0.5], [0.4, 0.6, 0.5]] },
+  ])
 })
 
 test('keeps word choices private and persists scores and a single flower per round', { timeout: 8000 }, async t => {
@@ -1188,13 +1253,14 @@ test('uploads private solo reviews, retains featured art, and exports only revie
     body: { username: 'studio-admin', password: 'test-admin-password' },
   })
   const adminCookie = sessionCookie(admin.response)
-  const cap = { maxRooms: 100, maxCloudReviews: 50, maxSoloCloudReviews: 1, maxLocalReviews: 20, showRooms: true, showFeatured: true }
+  const cap = { maxRooms: 100, maxCloudReviews: 50, maxSoloCloudReviews: 1, maxLocalReviews: 20,
+    showRooms: true, showFeatured: true, historyRetentionDays: 1 }
   assert.equal((await request(host.origin, '/api/admin/settings', { cookie: adminCookie, body: cap })).response.status, 200)
   const mark = { id: randomUUID(), owner: stranger.user.id, pen: { brush: 'round', color: '#102030', width: 4 }, points: [[.2, .3, .4]], complete: true }
-  const body = { title: '单人画', answer: '山峰', marks: [mark] }
+  const body = { title: '单人画', answer: '山峰', marks: reviewMarks(mark) }
   assert.equal((await request(host.origin, '/api/reviews', { body })).response.status, 401)
   assert.equal((await request(host.origin, '/api/reviews', {
-    cookie: artist.cookie, body: { ...body, marks: [mark, mark] },
+    cookie: artist.cookie, body: { ...body, marks: [mark, mark, ...body.marks.slice(2)] },
   })).response.status, 400)
   const upload = () => request<{ review: Review }>(host.origin, '/api/reviews', { cookie: artist.cookie, body })
   const first = await upload()
@@ -1207,13 +1273,19 @@ test('uploads private solo reviews, retains featured art, and exports only revie
   await request(host.origin, '/api/admin/action', { cookie: adminCookie, body: { type: 'feature', id: firstId, enabled: true } })
   const second = await upload()
   const third = await upload()
+  const db = new DatabaseSync(database)
+  try {
+    db.prepare('UPDATE web_reviews SET createdAt = ? WHERE id IN (?, ?)')
+      .run(Date.now() - 2 * 86_400_000, firstId, second.data.review.id)
+  } finally { db.close() }
+  assert.equal((await request(host.origin, '/api/admin/settings', { cookie: adminCookie, body: cap })).response.status, 200)
   assert.equal((await request(host.origin, '/api/reviews/' + firstId)).response.status, 200)
   assert.equal((await request(host.origin, '/api/reviews/' + second.data.review.id, { cookie: artist.cookie })).response.status, 404)
   assert.equal((await request(host.origin, '/api/reviews/' + third.data.review.id, { cookie: artist.cookie })).response.status, 200)
   const stats = await request<{ soloReviews: number }>(host.origin, '/api/admin/overview', { cookie: adminCookie })
   assert.equal(stats.data.soloReviews, 2)
   const snapshot = await request<{ reviews: Record<string, unknown>[]; settings: object }>(host.origin, '/api/admin/data/export', { cookie: adminCookie })
-  assert.deepEqual(snapshot.data.settings, cap)
+  assert.deepEqual(snapshot.data.settings, { ...cap, guestCleanupEnabled: true, guestRetentionDays: 30 })
   assert(snapshot.data.reviews.every(review => !('marks' in review) && !('answer' in review)))
 })
 
@@ -1303,7 +1375,7 @@ test('keeps gallery submission reason private to admin and publishes when featur
       title: '星空下的猫',
       reason: '这是我的秘密投稿理由',
       answer: '小猫',
-      marks: [{ id: randomUUID(), pen: { brush: 'round', color: '#152633', width: 6 }, points: [[0.1, 0.2, 0.5]], complete: true }],
+      marks: reviewMarks({ id: randomUUID(), pen: { brush: 'round', color: '#152633', width: 6 }, points: [[0.1, 0.2, 0.5]], complete: true }),
     },
   })
   assert.equal(submitRes.response.status, 201)
@@ -1315,7 +1387,7 @@ test('keeps gallery submission reason private to admin and publishes when featur
     body: {
       title: '普通本地同步复盘',
       answer: '苹果',
-      marks: [{ id: randomUUID(), pen: { brush: 'round', color: '#152633', width: 6 }, points: [[0.2, 0.3, 0.5]], complete: true }],
+      marks: reviewMarks({ id: randomUUID(), pen: { brush: 'round', color: '#152633', width: 6 }, points: [[0.2, 0.3, 0.5]], complete: true }),
     },
   })
   assert.equal(ordinaryRes.response.status, 201)
@@ -1391,7 +1463,7 @@ test('persists user profile settings and supports gallery tags, likes, views, an
   assert.equal(updateProfile.data.profile.showOnline, false)
 
   // 投稿两幅带不同标签的作品并设为精选
-  const marks = [{ id: randomUUID(), pen: { brush: 'round', color: '#152633', width: 6 }, points: [[0.1, 0.2, 0.5]], complete: true }]
+  const marks = reviewMarks({ id: randomUUID(), pen: { brush: 'round', color: '#152633', width: 6 }, points: [[0.1, 0.2, 0.5]], complete: true })
   const sub1 = await request<{ review: Review }>(host.origin, '/api/reviews/submit', {
     cookie: userCookie,
     body: { title: '动漫少女', reason: '练习', answer: '少女', marks, tags: ['动漫', '素描'] },
@@ -1432,7 +1504,7 @@ test('persists user profile settings and supports gallery tags, likes, views, an
   assert.equal(byTag.data.reviews[0].id, id1)
 })
 
-test('supports >16KB review submissions, preserves mode, enforces rate limit, and keeps pending works across trimReviews', async t => {
+test('supports >16KB review submissions, preserves mode, enforces rate limit, and keeps recent ordinary saves', async t => {
   const token = 'setup-secret-token-for-testing-24chars'
   const host = await startHost(':memory:', 'dist/site', { setupToken: token })
   t.after(() => host.close())
@@ -1486,18 +1558,18 @@ test('supports >16KB review submissions, preserves mode, enforces rate limit, an
       title: '待审单人投稿',
       reason: '不应被自动裁剪',
       answer: '小猫',
-      marks: [largeMarks[0]],
+      marks: largeMarks.slice(0, 5),
       tags: ['萌宠'],
     },
   })
   assert.equal(soloSubmit.response.status, 201)
   assert.equal(soloSubmit.data.review.mode, 'solo')
 
-  // 连续上传 3 次 solo 自动存档，maxSoloCloudReviews=1 不应误删待审投稿
+  // 旧保存数量设置不影响未过期的普通画作或待审投稿。
   for (let i = 0; i < 3; i++) {
     const saved = await request(host.origin, '/api/reviews', {
       cookie: authorCookie,
-      body: { title: `草稿-${i}`, answer: null, marks: [{ ...largeMarks[0], id: randomUUID() }] },
+      body: { title: `草稿-${i}`, answer: null, marks: largeMarks.slice(0, 5) },
     })
     assert.equal(saved.response.status, 201)
   }
@@ -1506,19 +1578,19 @@ test('supports >16KB review submissions, preserves mode, enforces rate limit, an
   assert(mine.data.reviews.some(r => r.id === soloSubmit.data.review.id && r.submitted === 1))
   const overview = await request<{ soloReviews: number; multiReviews: number }>(host.origin, '/api/admin/overview', { cookie: adminCookie })
   assert.equal(overview.data.multiReviews, 1)
-  assert.equal(overview.data.soloReviews, 2)
+  assert.equal(overview.data.soloReviews, 4)
 
   // 验证每用户 15 次/分钟投稿限流（已提交 2 次，再提交 13 次后第 16 次应返回 429）
   for (let i = 0; i < 13; i++) {
     const res = await request(host.origin, '/api/reviews/submit', {
       cookie: authorCookie,
-      body: { title: `限流测试-${i}`, reason: 'ok', answer: null, marks: [{ ...largeMarks[0], id: randomUUID() }] },
+      body: { title: `限流测试-${i}`, reason: 'ok', answer: null, marks: largeMarks.slice(0, 5) },
     })
     assert.equal(res.response.status, 201)
   }
   const rateLimited = await request(host.origin, '/api/reviews/submit', {
     cookie: authorCookie,
-    body: { title: '超出限流', reason: 'too many', answer: null, marks: [{ ...largeMarks[0], id: randomUUID() }] },
+    body: { title: '超出限流', reason: 'too many', answer: null, marks: largeMarks.slice(0, 5) },
   })
   assert.equal(rateLimited.response.status, 429)
 })
@@ -1691,10 +1763,10 @@ test('manages drawing activities, composes gallery periods, and persists explici
     cookie: painter.cookie,
     body: {
       title, reason: '参赛', activityId: activity, tags: ['风景'],
-      marks: [{
+      marks: reviewMarks({
         id: randomUUID(), owner: painter.user.id, pen: { brush: 'round', color: '#123456', width: 6 },
         points: [[0.3, 0.4, 1]], complete: true,
-      }],
+      }),
     },
   })
   assert.equal((await submitWork('未开放主题', 999_999)).response.status, 409)
@@ -1798,11 +1870,11 @@ test('supports mine=1, enriched review detail with view increment, and owner-onl
   const mkMark = (): Mark => ({ id: randomUUID(), owner: aliceRes.data.user.id, pen: { brush: 'pencil', color: '#223344', width: 5 }, points: [[0.3, 0.4, 0.6]], complete: true })
   const pending = await request<{ review: ReviewSummary }>(host.origin, '/api/reviews/submit', {
     cookie: aliceCookie,
-    body: { title: '待撤回作品', reason: '私人投稿理由', answer: '月亮', marks: [mkMark()], tags: ['风景'] },
+    body: { title: '待撤回作品', reason: '私人投稿理由', answer: '月亮', marks: reviewMarks(mkMark()), tags: ['风景'] },
   })
   const featured = await request<{ review: ReviewSummary }>(host.origin, '/api/reviews/submit', {
     cookie: aliceCookie,
-    body: { title: '已精选作品', reason: '另一条理由', answer: '太阳', marks: [mkMark()], tags: ['日常'] },
+    body: { title: '已精选作品', reason: '另一条理由', answer: '太阳', marks: reviewMarks(mkMark()), tags: ['日常'] },
   })
   await request(host.origin, '/api/admin/action', {
     cookie: adminCookie,
@@ -1908,7 +1980,7 @@ test('validates profile fields, syncs WS room members on profile update, enriche
       title: '狐狸代表作',
       reason: '精选展示',
       answer: '狐狸',
-      marks: [{ id: randomUUID(), pen: { brush: 'watercolor', color: '#ef4444', width: 8 }, points: [[0.4, 0.4, 0.9]], complete: true }],
+      marks: reviewMarks({ id: randomUUID(), pen: { brush: 'watercolor', color: '#ef4444', width: 8 }, points: [[0.4, 0.4, 0.9]], complete: true }),
       tags: ['萌宠'],
     },
   })
@@ -1947,10 +2019,12 @@ test('validates profile fields, syncs WS room members on profile update, enriche
   wsA.send({ type: 'start' })
   await selectRoomWord(wsA)
   await wsA.event('state', e => e.state.phase === 'drawing')
-  const strokeId = randomUUID()
-  wsA.send({ type: 'begin', id: strokeId, point: [0.5, 0.5, 1], pen: { brush: 'round', color: '#000000', width: 4 } })
-  wsA.send({ type: 'end', id: strokeId })
-  await wsB.event('end')
+  const strokeIds = Array.from({ length: 5 }, () => randomUUID())
+  for (const id of strokeIds) {
+    wsA.send({ type: 'begin', id, point: [0.5, 0.5, 1], pen: { brush: 'round', color: '#000000', width: 4 } })
+    wsA.send({ type: 'end', id })
+  }
+  await wsB.event('end', event => event.id === strokeIds.at(-1))
   wsB.send({ type: 'flower' })
   wsB.send({ type: 'chat', text: '草莓' })
   await wsB.event('state', e => e.state.phase === 'reveal')
@@ -2172,7 +2246,8 @@ test('exposes admin audit, match logs, review filters, and review-reject without
   }
 
   // 投稿两幅画作并精选其中一幅
-  const mk = (): Mark[] => [{ id: randomUUID(), owner: memberRes.data.user.id, pen: { brush: 'round', color: '#334455', width: 5 }, points: [[0.2, 0.3, 0.8]], complete: true }]
+  const mk = (): Mark[] => reviewMarks<Mark>({ id: randomUUID(), owner: memberRes.data.user.id,
+    pen: { brush: 'round', color: '#334455', width: 5 }, points: [[0.2, 0.3, 0.8]], complete: true })
   const r1 = (await request<{ review: ReviewSummary }>(host.origin, '/api/reviews/submit', {
     cookie: memberCookie, body: { title: '待审核画作', reason: '理由一', answer: '苹果', marks: mk() },
   })).data.review
@@ -2417,10 +2492,12 @@ test('uses updated profile on WS join after pre-join profile update and preserve
   wsAlice.send({ type: 'start' })
   await selectRoomWord(wsAlice)
   await wsAlice.event('state', e => e.state.phase === 'drawing')
-  const strokeId = randomUUID()
-  wsAlice.send({ type: 'begin', id: strokeId, point: [0.5, 0.5, 1], pen: { brush: 'round', color: '#000000', width: 4 } })
-  wsAlice.send({ type: 'end', id: strokeId })
-  await wsBob.event('end')
+  const archiveIds = Array.from({ length: 5 }, () => randomUUID())
+  for (const id of archiveIds) {
+    wsAlice.send({ type: 'begin', id, point: [0.5, 0.5, 1], pen: { brush: 'round', color: '#000000', width: 4 } })
+    wsAlice.send({ type: 'end', id })
+  }
+  await wsBob.event('end', event => event.id === archiveIds.at(-1))
   wsAlice.send({ type: 'leave' })
   await wsBob.event('state', e => e.state.phase === 'reveal')
 
@@ -2437,7 +2514,7 @@ test('uses updated profile on WS join after pre-join profile update and preserve
       title: '审计一致性',
       reason: '测试',
       answer: '西瓜',
-      marks: [{ id: randomUUID(), pen: { brush: 'round', color: '#111111', width: 4 }, points: [[0.2, 0.2, 0.5]], complete: true }],
+      marks: reviewMarks({ id: randomUUID(), pen: { brush: 'round', color: '#111111', width: 4 }, points: [[0.2, 0.2, 0.5]], complete: true }),
     },
   })
   assert.equal((await request(host.origin, '/api/admin/action', {
@@ -2768,10 +2845,12 @@ test('RoomVoiceClient is Node-import-safe and handles join rollback, glare negot
         fftSize: 0,
         smoothingTimeConstant: 0,
         frequencyBinCount: 16,
+        connect() {},
         disconnect() {},
-        getByteTimeDomainData(buf: Uint8Array) { buf.set(sampleBytes) },
+        getByteTimeDomainData(buf: Uint8Array) { buf.fill(sampleBytes[0]) },
       }
     }
+    createMediaStreamDestination() { return { stream: new MockMediaStream() } }
     async close() { audioCtxClosed++ }
   })
 
@@ -2906,7 +2985,9 @@ test('RoomVoiceClient is Node-import-safe and handles join rollback, glare negot
   assert.equal(createdAudioElements[0].hidden, true)
   assert.equal(createdAudioElements[0].attrs.playsinline, '')
 
-  // 说话检测与静音联动：先触发一次高音量帧 -> speaking=true，再静音 -> 强制 speaking=false 且停止发声
+  // 开启持续讲话后，高音量帧触发传声。闭麦立即停止传声。
+  assert.equal(clientA.isMuted(), true)
+  clientA.setMuted(false)
   sampleBytes.fill(200)
   intervalTicks.forEach(fn => fn())
   assert.equal(clientA.getState().speaking, true)
@@ -3116,7 +3197,7 @@ test('RoomVoiceClient handles glare stale-candidate flush, polite createOffer ra
   assert.equal(sent3.some(c => c.type === 'voice-signal' && c.to === 'peer-b' && c.signal.type === 'answer'), true)
   clientEarly.destroy()
 
-  // 4. join() 等待 getUserMedia() 期间调用 setMuted(true)，完成后必须同时发送 voice-join 与 voice-mute(true) 且轨保持禁用
+  // 4. 获取麦克风期间请求闭麦，加入消息直接声明闭麦且音轨保持禁用。
   let resolveMic!: (stream: MockMediaStream) => void
   const delayedStream = new MockMediaStream()
   getUserMediaImpl = () => new Promise<MockMediaStream>(resolve => { resolveMic = resolve })
@@ -3130,7 +3211,7 @@ test('RoomVoiceClient handles glare stale-candidate flush, polite createOffer ra
   assert.equal(clientMuteRace.isJoined(), true)
   assert.equal(clientMuteRace.isMuted(), true)
   assert.equal(delayedStream.getAudioTracks()[0].enabled, false)
-  assert.deepEqual(sent4, [{ type: 'voice-join' }, { type: 'voice-mute', muted: true }])
+  assert.deepEqual(sent4, [{ type: 'voice-join', muted: true }])
   clientMuteRace.destroy()
 })
 
@@ -3383,8 +3464,9 @@ test('F29: configures SQLite WAL/PRAGMAs/indexes and performs bounded pruneExpir
     const guestSess = store.session(guestWithSession.id)
 
     const now = Date.now()
-    internalDb.prepare('UPDATE accounts SET createdAt = ? WHERE id IN (?, ?, ?, ?)').run(
-      now - 120_000, oldGuest1.id, oldGuest2.id, oldGuest3.id, guestWithSession.id,
+    const expiredGuestAge = 31 * 86_400_000
+    internalDb.prepare('UPDATE accounts SET createdAt = ?, lastLoginAt = ? WHERE id IN (?, ?, ?, ?)').run(
+      now - expiredGuestAge, now - expiredGuestAge, oldGuest1.id, oldGuest2.id, oldGuest3.id, guestWithSession.id,
     )
     internalDb.prepare('UPDATE accounts SET createdAt = ? WHERE id = ?').run(now - 5_000, freshGuest.id)
 
@@ -3414,7 +3496,7 @@ test('F29: configures SQLite WAL/PRAGMAs/indexes and performs bounded pruneExpir
     assert.equal(secondBatch.verifications, 0)
     assert.equal(secondBatch.guests, 1)
 
-    // Active sessions, fresh <60s guest, and guest with active session must be preserved
+    // Active sessions and guests younger than the configured retention window must be preserved.
     assert.equal(store.isSessionActive(activeSess.token), true)
     assert.equal(store.isSessionActive(guestSess.token), true)
     assert(internalDb.prepare('SELECT 1 FROM accounts WHERE id = ?').get(freshGuest.id))

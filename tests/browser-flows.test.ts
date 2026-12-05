@@ -411,7 +411,8 @@ test('index.html, main.ts, admin.ts, studio-layout.ts, and style.css satisfy all
     'replay-author', 'replay-tags', 'replay-like', 'replay-submit', 'replay-remix', 'replay-png', 'replay-pdf',
     // Chat island + voice, movable floating panels, invite & voting
     'chat-island', 'chat-panel', 'chat-pin', 'chat-collapse', 'chat-voice-pill',
-    'voice-bar', 'voice-join', 'voice-mute', 'voice-leave', 'voice-members', 'voice-status',
+    'voice-bar', 'voice-mode-button', 'voice-options', 'voice-leave', 'voice-members', 'voice-status',
+    'settings-voice-threshold', 'settings-voice-meter',
     'messages', 'chat-form', 'chat-input', 'chat-send', 'copy-invite', 'chat-toggle', 'island-danmaku',
     'studio-layout-btn', 'studio-layout-editor', 'layout-side-left', 'layout-side-right', 'layout-swap-cards', 'layout-reset-all',
     'studio-enter-immersion', 'studio-exit-immersion',
@@ -508,7 +509,8 @@ test('index.html, main.ts, admin.ts, studio-layout.ts, and style.css satisfy all
 
   // Practice undo-safe clear, submit mode, voice integration, voting & self-mute sync, a11y
   assert.ok(mainSrc.includes('painter.loadBoard([])'))
-  assert.ok(mainSrc.includes('mode: pendingSubmission.mode'))
+  assert.ok(mainSrc.includes('mode: submission.mode'))
+  assert.ok(mainSrc.includes('reviews/submit-image'))
   assert.ok(mainSrc.includes('RoomVoiceClient'))
   assert.ok(mainSrc.includes("event.type === 'voice-state'"))
   assert.ok(mainSrc.includes("event.type === 'voice-signal'"))
@@ -539,6 +541,8 @@ test('index.html, main.ts, admin.ts, studio-layout.ts, and style.css satisfy all
   assert.ok(cssSrc.includes('grid-template-columns: minmax(0, 1fr);'))
   assert.ok(cssSrc.includes('.voice-bar {'))
   assert.ok(cssSrc.includes('.chat-island-panel {'))
+  assert.match(cssSrc, /\.chat-island-panel\s*\{[^}]*top: calc\(100% - 1px\)/)
+  assert.match(cssSrc, /\.chat-island\.expand-upward \.chat-island-panel\s*\{[^}]*bottom: calc\(100% - 1px\)/)
   assert.ok(cssSrc.includes('.card-drag-handle {'))
   assert.ok(cssSrc.includes('.layout-snap-guide {'))
   assert.ok(cssSrc.includes('@media (max-width: 900px)'))

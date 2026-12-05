@@ -12,4 +12,6 @@
 
 更新时先下载完整备份，再停止旧服务。将新版完整解压到另一个目录，在新版目录执行 `Restore.cmd "备份文件路径" "新版目录\data\moewdoodle-web.sqlite"`，随后运行新版 `Start.cmd`。旧目录完整保留，便于切回。
 
+已配置 AI 插件时，备份和恢复也要保留原数据库旁的 `.ai-key` 文件。首次启动恢复库前，将密钥复制到恢复库旁，文件名为恢复库文件名加 `.ai-key`。如果用 `MOEW_AI_PERSONAL_MASTER_KEY` 配置密钥，恢复后沿用原值。
+
 应用许可证见 `LICENSE`。随包分发的 Node.js 许可证见 `runtime/LICENSE`，其余依赖的许可证在各依赖目录内。

@@ -5,7 +5,10 @@ import { DatabaseSync } from 'node:sqlite'
 import test, { type TestContext } from 'node:test'
 import { crc32, deflateRawSync } from 'node:zlib'
 import { AudioStore } from '../src/host/plugins/audio/store.js'
-import { audioArchiveLimit, audioTrackLimit, builtInTrack, type AdminAudioCatalog, type AudioCatalog, type AudioPluginManifest } from '../src/shared/audio.js'
+import {
+  audioArchiveLimit, audioTrackLimit, builtInTrack, neteasePlayerUrl, neteaseRecommendedTrackId,
+  type AdminAudioCatalog, type AudioCatalog, type AudioPluginManifest,
+} from '../src/shared/audio.js'
 import type { ChatLine } from '../src/shared/protocol.js'
 import { createClient, openWs, startE2EHost, type AdminAuditEntryDto, type RoomEventDto } from './e2e/helpers.js'
 
@@ -116,6 +119,26 @@ async function setup(t: TestContext) {
   const account = await admin.setupAdmin('test_audio_admin', 'FixturePassword1!')
   return { host, admin, account }
 }
+
+test('administrators can set an enabled NetEase track as the site recommendation and revoke it', async t => {
+  const { host, admin } = await setup(t)
+  const method = (cookie: string, patch: object) => fetch(host.origin + '/api/admin/plugin-center/netease', {
+    method: 'PUT', headers: { origin: host.origin, cookie, 'content-type': 'application/json' }, body: JSON.stringify(patch),
+  })
+  const publicClient = createClient(host.origin)
+  const settings = { enabled: true, songId: 'https://music.163.com/#/song?id=185728', title: '推荐曲', recommend: true }
+  await assertStatus(await method('', settings), 403)
+  await assertStatus(await method(admin.cookie, { ...settings, songId: 'https://example.org/song?id=185728' }), 400)
+  await assertStatus(await method(admin.cookie, settings), 200)
+  const catalog = (await publicClient.get<AudioCatalog>(catalogPath)).data
+  assert.equal(catalog.neteaseEnabled, true)
+  assert.equal(catalog.defaultTrackId, neteaseRecommendedTrackId)
+  assert.equal(catalog.tracks.find(track => track.id === neteaseRecommendedTrackId)?.url, neteasePlayerUrl('185728'))
+  assert.equal((await admin.patch('/api/admin/plugin-center/audio/bundled/netease-player', { enabled: false })).status, 200)
+  const disabled = (await publicClient.get<AudioCatalog>(catalogPath)).data
+  assert.equal(disabled.defaultTrackId, builtInTrack.id)
+  assert(!disabled.tracks.some(track => track.id === neteaseRecommendedTrackId))
+})
 
 test('audio plugin publication, playback range, administrator permissions and audit lifecycle', async t => {
   const { host, admin, account } = await setup(t)
